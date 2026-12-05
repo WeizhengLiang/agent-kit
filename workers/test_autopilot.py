@@ -425,7 +425,19 @@ def test_stale_ci_alone_cannot_start_review(world, capsys):
 
 
 def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch):
+    import setup_codex_home as setup
+
+    home = world.repo.parent / "worker home"
+    stack = world.repo.parent / "stack.toml"
+    stack.write_text(f'worker_codex_home = "{home}"\n')
+    monkeypatch.setattr(setup, "STACK_PATH", stack)
+    monkeypatch.setenv("CODEX_HOME", str(world.repo.parent / "owner"))
+    codex_runs = []
     def rendered(cmd, **kw):
+        if cmd[0] == "codex":
+            assert Path(kw["env"]["CODEX_HOME"]) == home
+            assert "--ignore-user-config" not in cmd
+            codex_runs.append("review" if "review" in cmd else "fix")
         result = world.run(cmd, **kw)
         if "review" in cmd:
             file = Path(cmd[cmd.index("-o") + 1])
@@ -435,6 +447,7 @@ def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch):
         return result
     monkeypatch.setattr(subprocess, "run", rendered)
     assert world.execute() == 0
+    assert codex_runs == ["review", "fix"]
     assert world.has("git", "push") and not world.has("gh", "pr", "merge")
     assert "Fix empty input" in world.prompts[-1]
 

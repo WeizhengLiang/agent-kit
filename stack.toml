@@ -3,6 +3,8 @@
 # why (one line), conflicts (tools that must not be in this stack).
 # kind = "cli" also needs version_cmd; kind = "skill" also needs trigger and skills/<tool>/SKILL.md.
 schema = 1
+# Prepare this home with `uv run python workers/setup_codex_home.py`.
+worker_codex_home = "/Volumes/DevSSD/dev/production/.codex-workers"
 
 [[row]]
 job = "build"
@@ -49,6 +51,7 @@ job = "agent-method"
 tool = "pstack"
 kind = "plugin"
 version = "0.15.51"
-source = "https://github.com/cursor/plugins/tree/main/pstack"
-why = "Playbooks and skills for Codex workers; trial, installed in Codex's plugin folder, never in a product repo."
+source = "https://github.com/cursor/plugins.git"
+marketplace_ref = "ab87fbc2134ca71833bfb23e44ac4cb398960053"
+why = "Playbooks and skills for Codex workers, installed in the worker Codex home."
 conflicts = ["mattpocock-skills"]

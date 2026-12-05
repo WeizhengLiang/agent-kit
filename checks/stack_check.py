@@ -2,7 +2,7 @@
 
 Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
 Exit 0 when clean. Exit 1 and print one line per problem otherwise.
---installed also runs each cli row's version_cmd on this machine.
+--installed checks each CLI version and the enabled pstack version in the worker Codex home.
 """
 
 from __future__ import annotations
@@ -15,7 +15,11 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
+from setup_codex_home import MARKETPLACE, PSTACK, codex_plugin, worker_home
 
 SCHEMA = 1
 KINDS = {"cli", "skill", "hook", "action", "plugin"}
@@ -54,9 +58,14 @@ def check_rows(data: dict) -> list[str]:
     problems: list[str] = []
     if data.get("schema") != SCHEMA:
         problems.append(f"schema must be {SCHEMA}")
-    unknown_top = set(data) - {"schema", "row"}
+    unknown_top = set(data) - {"schema", "row", "worker_codex_home"}
     if unknown_top:
         problems.append(f"unknown top-level keys: {sorted(unknown_top)}")
+    if "worker_codex_home" in data:
+        try:
+            worker_home(data)
+        except ValueError as exc:
+            problems.append(str(exc))
     rows = data.get("row", [])
     if not isinstance(rows, list) or not rows:
         return problems + ["stack.toml needs at least one [[row]]"]
@@ -69,6 +78,11 @@ def check_rows(data: dict) -> list[str]:
         where = f"row {i} ({row.get('job', '?')})"
         kind = row.get("kind")
         extra = EXTRA_BY_KIND.get(kind, {}) if isinstance(kind, str) else {}
+        if kind == "plugin" and row.get("tool") == "pstack":
+            extra = {"marketplace_ref": str}
+            ref = row.get("marketplace_ref")
+            if isinstance(ref, str) and not SHA.fullmatch(ref):
+                problems.append(f"{where}: marketplace_ref must be a 40-char commit sha")
         allowed = REQUIRED | extra
         for field, ftype in allowed.items():
             if field not in row:
@@ -175,11 +189,20 @@ def _is_code(path: Path) -> bool:
         return handle.read(2) == b"#!"
 
 
-def check_installed(rows: list[dict], run: Runner | None = None) -> list[str]:
-    """Run each cli row's version_cmd and compare its output to the pin."""
-    run = run or _run
+def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None) -> list[str]:
+    home = home or worker_home()
+    run = run or partial(_run, home=home)
     problems: list[str] = []
     for row in rows:
+        if row.get("kind") == "plugin" and row.get("tool") == "pstack":
+            try:
+                installed = codex_plugin(home, "list", "--marketplace", MARKETPLACE)["installed"]
+                active = next((p["version"] for p in installed if p["pluginId"] == PSTACK and p["enabled"]), None)
+                if active != row["version"]:
+                    problems.append(f"pstack: pinned {row['version']}, active in {home}: {active or 'none'}")
+            except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
+                problems.append(f"pstack: cannot check installation in {home}: {exc}")
+            continue
         cmd = row.get("version_cmd")
         if row.get("kind") != "cli" or not isinstance(cmd, str):
             continue
@@ -196,8 +219,9 @@ def check_installed(rows: list[dict], run: Runner | None = None) -> list[str]:
     return problems
 
 
-def _run(argv: list[str]) -> str:
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
+def _run(argv: list[str], home: Path) -> str:
+    env = dict(os.environ, CODEX_HOME=str(home)) if Path(argv[0]).name == "codex" else None
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True, env=env)
     return done.stdout + done.stderr
 
 
@@ -215,8 +239,9 @@ def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
 
     rows = [r for r in data.get("row", []) if isinstance(r, dict)] if isinstance(data.get("row"), list) else []
     problems = check_rows(data) + check_tree(args.path.resolve().parent, rows)
-    if args.installed:
-        problems += check_installed(rows, run)
+    if args.installed and not problems:
+        home = worker_home(data) if "worker_codex_home" in data else worker_home()
+        problems += check_installed(rows, run, home)
     for problem in problems:
         print(f"stack_check: {problem}")
     if problems:

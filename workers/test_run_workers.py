@@ -85,7 +85,14 @@ def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
 
 
 def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
-    owner = {"GH_CONFIG_DIR": str(tmp_path / "owner"), "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
+    import setup_codex_home as setup
+
+    worker_home = tmp_path / "worker home"
+    stack = tmp_path / "stack.toml"
+    stack.write_text(f'worker_codex_home = "{worker_home}"\n')
+    monkeypatch.setattr(setup, "STACK_PATH", stack)
+    owner = {"CODEX_HOME": str(tmp_path / "owner-codex"), "GH_CONFIG_DIR": str(tmp_path / "owner"),
+             "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
     for key, value in owner.items():
         monkeypatch.setenv(key, value)
     worker_dirs = []
@@ -95,6 +102,7 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
         if cmd[:2] == ["codex", "exec"]:
             assert {key: os.environ.get(key) for key in owner} == owner
             env = kw["env"]
+            assert Path(env["CODEX_HOME"]) == worker_home
             config = Path(env["GH_CONFIG_DIR"])
             assert config != Path(owner["GH_CONFIG_DIR"])
             assert list(config.iterdir()) == []
