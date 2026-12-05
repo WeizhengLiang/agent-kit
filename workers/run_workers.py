@@ -2,7 +2,7 @@
 
 Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--pstack ISSUE] [--dry-run] [--allow-overlap]
 
-Parallel runs require disjoint repo-relative globs on each open issue's "Allowed paths:" line.
+Use the issue form's Allowed paths field or an "Allowed paths:" line in older issues.
 Separate globs with commas or spaces. Backticks can quote a path containing either.
 Use *, ?, and bracket classes within a name, and ** for recursive directory matching.
 
@@ -22,20 +22,17 @@ import re
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-HEADER = """You are one worker on issue #{n} of the repository in the current folder.
-Rules for this run:
-- Read the issue and any documents it names.
-- You have no GitHub access. Do not try to obtain it.
-- Change only the allowed paths that the issue lists.
-- Write the tests first where practical. Before you finish, run the project's tests and lint if they exist.
-- Do not commit, push, merge or open pull requests. Leave your changes in the working tree.
-- Finish with a short report: what changed, the commands you ran with their results, and open questions.
+HEADER = """Read any documents the issue names. Edit only its allowed paths.
+Do not seek GitHub access, commit, push, merge or open pull requests.
+Write tests first where practical. Run the project's tests and lint if available.
+Briefly report changes, commands, results and open questions.
 
 Issue #{n}: {title}
 
@@ -70,7 +67,8 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    kw.setdefault("text", True)
+    return subprocess.run(cmd, capture_output=True, **kw)
 
 
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
@@ -79,22 +77,33 @@ def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
 
 
 def _allowed_paths(body: str) -> list[str]:
+    heading = re.search(r"(?im)^### Allowed paths[ \t]*\r?$", body)
+    if heading:
+        field = re.split(r"(?m)^#{1,6}[ \t]", body[heading.end():], maxsplit=1)[0].strip()
+        values = [re.sub(r"(?i)^Allowed paths[ \t]*:", "", field).strip()]
+    else:
+        values = re.findall(r"(?im)^[ \t]*Allowed paths[ \t]*:(.*)$", body)
+
     paths = []
-    for line in body.splitlines():
-        label, _, value = line.partition(":")
-        if label.strip().lower() == "allowed paths":
-            words = shlex.shlex(value, posix=True)
-            words.whitespace_split = True
-            words.whitespace += ","
-            words.quotes += "`"
-            words.commenters = words.escape = ""
-            paths.extend(word for word in words if word)
-    if not paths:
-        raise ValueError("parallel runs require a non-empty Allowed paths: line")
+    for value in values:
+        if value.strip() == "_No response_":
+            continue
+        words = shlex.shlex(value, posix=True)
+        words.whitespace_split = True
+        words.whitespace += ","
+        words.quotes += "`"
+        words.commenters = words.escape = ""
+        paths.extend(word for word in words if word)
+    if values and not paths:
+        raise ValueError("supply repo-relative globs in Allowed paths:")
+    for pattern in paths:
+        if posixpath.isabs(pattern) or posixpath.normpath(pattern).split("/")[0] == "..":
+            raise ValueError(f"Allowed paths: use a repo-relative glob in place of {pattern!r}")
     return paths
 
 
-def _globs_intersect(left: list[str], right: list[str], star: str, compatible: Callable[[str, str], bool]) -> bool:
+def _globs_intersect(left: list[str], right: list[str], star: str, compatible: Callable[[str, str], bool],
+                     *, literal_left: bool = False) -> bool:
     """Walk pairs of token positions. A star can advance empty or consume a unit and stay."""
     pending = [(0, 0)]
     seen = set()
@@ -105,7 +114,7 @@ def _globs_intersect(left: list[str], right: list[str], star: str, compatible: C
         seen.add((i, j))
         if i == len(left) and j == len(right):
             return True
-        left_star = i < len(left) and left[i] == star
+        left_star = not literal_left and i < len(left) and left[i] == star
         right_star = j < len(right) and right[j] == star
         if left_star:
             pending.append((i + 1, j))
@@ -148,11 +157,27 @@ def _parts(pattern: str) -> list[str]:
 
 def _check_paths(n: int, body: str, previous: list[tuple[int, str]]) -> None:
     paths = _allowed_paths(body)
+    if not paths:
+        raise ValueError("parallel runs require a non-empty Allowed paths: line")
     for path in paths:
         for other, pattern in previous:
             if _globs_intersect(_parts(path), _parts(pattern), "**", _segments_overlap):
                 raise ValueError(f"allowed path {path} overlaps #{other}'s {pattern}")
     previous.extend((n, path) for path in paths)
+
+
+def _changed_paths(wt: Path, run: Run, *revisions: str) -> list[str]:
+    diff = run(["git", "diff", *revisions, "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "--"],
+               cwd=wt, check=True, text=False)
+    return os.fsdecode(diff.stdout).split("\0")[:-1]
+
+
+def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
+    patterns = [_parts(pattern) for pattern in allowed]
+    for path in paths:
+        parts = path.split("/")
+        if not any(_globs_intersect(parts, pattern, "**", fnmatchcase, literal_left=True) for pattern in patterns):
+            raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed)}")
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
@@ -162,6 +187,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         issue = _read_issue(n, repo, run)
     if issue["state"] != "OPEN":
         return f"#{n}: skipped, issue is {issue['state']}"
+    allowed = _allowed_paths(issue["body"])
     branch = f"{n}-{slug(issue['title'])}"
     root = repo.parent / f"{repo.name}-wt"
     wt, logs = root / branch, root / "logs"
@@ -184,12 +210,23 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
                               text=True, timeout=TIMEOUT_S)
     if done.returncode != 0:
         return f"#{n}: codex exited {done.returncode}, see {log}"
-    if not run(["git", "status", "--porcelain"], cwd=wt, check=True).stdout.strip():
+
+    current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
+    head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
+                        cwd=wt, check=True).stdout.splitlines()
+    if current != branch or head != initial:
+        raise ValueError(f"leave changes uncommitted on branch {branch} at {initial}")
+    run(["git", "add", "-A"], cwd=wt, check=True)
+    staged = _changed_paths(wt, run, "--cached")
+    if not staged:
         return f"#{n}: codex made no changes, see {result}"
+    if allowed:
+        _check_changed_paths(staged, allowed)
 
     mode = "codex exec, fast mode" + (", pstack poteto-mode" if pstack else "")
-    run(["git", "add", "-A"], cwd=wt, check=True)
     run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
+    if allowed:
+        _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n## Worker report\n\n{report}"
@@ -208,6 +245,10 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
+    for n, count in Counter(args.issues).items():
+        if count > 1:
+            print(f"#{n}: failed: supply each issue once")
+            return 1
 
     issues = {}
     if len(args.issues) > 1 and not args.allow_overlap:

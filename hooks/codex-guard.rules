@@ -1,6 +1,4 @@
-# Codex execpolicy rules: forbid destructive commands for every Codex worker.
-# Install: copy to ~/.codex/rules/agent-kit.rules. Codex matches the first words of a command.
-# Workers never push or merge: workers/run_workers.py pushes, and the owner merges.
+# Install as ~/.codex/rules/agent-kit.rules.
 prefix_rule(pattern=["git", "push"], decision="forbidden")
 prefix_rule(pattern=["git", "reset", "--hard"], decision="forbidden")
 prefix_rule(pattern=["git", "clean"], decision="forbidden")

@@ -1,56 +1,47 @@
-schema = 1
+schema = 2
 
 [[rule]]
 id = "merge-checked-head"
-rule = "Merge a PR only after the required check succeeds on its exact head commit."
 source = "2026-12-05 #9: A green check on an earlier commit could allow an unchecked head to merge."
 enforced_by = ["workers/merge_pr.py", "workers/test_merge_pr.py"]
 
 [[rule]]
 id = "worker-no-github-login"
-rule = "Run workers without a GitHub login."
 source = "2026-12-05 #10: Workers inherited the launcher's GitHub credentials."
 enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
 
 [[rule]]
 id = "worker-worktree"
-rule = "Confine each worker's repository edits to its own worktree."
 source = "2026-12-05 #3: Parallel workers needed separate writable worktrees."
 enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
 
 [[rule]]
 id = "disjoint-allowed-paths"
-rule = "Run issues in parallel only when their allowed paths are disjoint."
 source = "2026-12-05 #5: Parallel issues could claim the same files."
 enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
 
 [[rule]]
 id = "fetch-once"
-rule = "Fetch the base branch once before launching workers and start every worktree from that commit."
 source = "2026-12-05 #13: Each parallel worker fetched the base branch separately."
 enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
 
 [[rule]]
 id = "product-neutral-brief"
-rule = "Keep the kit's worker brief product-neutral."
 source = "2026-12-05 #7: The shared brief included poker-specific instructions and a product plan filename."
 enforced_by = ["workers/test_run_workers.py"]
 
 [[rule]]
 id = "brief-header-length"
-rule = "Keep the worker brief header to at most 12 lines."
 source = "2026-12-05 #15: New prose rules were accumulating in the worker brief."
-enforced_by = ["workers/test_run_workers.py"] # test_brief_header_is_at_most_12_lines
+enforced_by = ["workers/test_run_workers.py"]
 
 [[rule]]
 id = "forbid-destructive-commands"
-rule = "Forbid destructive commands in worker sessions."
 source = "2026-12-05 #3: The guard blocked a hard reset in a scratch repo and preserved uncommitted changes."
 enforced_by = ["hooks/codex-guard.rules", "hooks/test_codex_guard.py"]
 
 [[rule]]
 id = "one-pinned-tool-per-job"
-rule = "Assign one tool to each stack job and pin its exact version."
 source = "2026-12-05 #1: The stack needed a check for duplicate jobs and loose version pins."
 enforced_by = ["checks/stack_check.py", "checks/test_stack_check.py"]
 
@@ -60,3 +51,33 @@ rule = "The coordinator edits a worker's PR branch only to resolve merge conflic
 source = "2026-12-05 #15: Branch ownership needed an exception for coordinator conflict resolution."
 judgment = true
 review_by = "2026-12-31"
+
+[[rule]]
+id = "one-worker-per-issue"
+source = "2026-12-05 #17: Repeating an issue number scheduled two workers for one branch."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "worker-original-branch-and-head"
+source = "2026-12-05 #17: A changed worker HEAD could pass as a clean worktree."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "repo-relative-allowed-paths"
+source = "2026-12-05 #17: Single-issue launches accepted empty and absolute path declarations."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "published-paths-within-issue-scope"
+source = "2026-12-05 #17: Checking overlap before launch missed out-of-scope changes in the index."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "agent-guides-in-skills"
+source = "2026-12-05 #17: A worker guide outside skills/ passed the stack check."
+enforced_by = ["checks/stack_check.py", "checks/test_stack_check.py"]
+
+[[rule]]
+id = "rule-text-for-judgments"
+source = "2026-12-05 #17: The rule table required prose even for rows pointing to executable checks."
+enforced_by = ["checks/rules_check.py", "checks/test_rules_check.py"]
