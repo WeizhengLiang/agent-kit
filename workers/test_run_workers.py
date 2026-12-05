@@ -13,6 +13,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
+from test_setup_codex_home import break_worker_home, ready_worker_home
+
+pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
 SHA = "a" * 40
 
@@ -84,13 +87,7 @@ def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
     assert not any(c[0] == "git" for c in calls)
 
 
-def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
-    import setup_codex_home as setup
-
-    worker_home = tmp_path / "worker home"
-    stack = tmp_path / "stack.toml"
-    stack.write_text(f'worker_codex_home = "{worker_home}"\n')
-    monkeypatch.setattr(setup, "STACK_PATH", stack)
+def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch, ready_worker_home):
     owner = {"CODEX_HOME": str(tmp_path / "owner-codex"), "GH_CONFIG_DIR": str(tmp_path / "owner"),
              "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
     for key, value in owner.items():
@@ -102,7 +99,7 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
         if cmd[:2] == ["codex", "exec"]:
             assert {key: os.environ.get(key) for key in owner} == owner
             env = kw["env"]
-            assert Path(env["CODEX_HOME"]) == worker_home
+            assert Path(env["CODEX_HOME"]) == ready_worker_home
             config = Path(env["GH_CONFIG_DIR"])
             assert config != Path(owner["GH_CONFIG_DIR"])
             assert list(config.iterdir()) == []
@@ -123,13 +120,42 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
     assert all(not config.exists() for config in worker_dirs)
 
 
+@pytest.mark.parametrize("fault", ["auth.json", "pstack", "model", "model_reasoning_effort"])
+def test_launcher_refuses_unready_home(tmp_path, monkeypatch, capsys, ready_worker_home, fault):
+    break_worker_home(ready_worker_home, fault, monkeypatch)
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    output = capsys.readouterr()
+    message = output.out + output.err
+    assert fault in message and "workers/setup_codex_home.py" in message
+    assert f"CODEX_HOME='{ready_worker_home}' codex login" in message
+    assert not calls
+
+
+def test_home_lost_during_fetch_refuses_worker(tmp_path, monkeypatch, capsys, ready_worker_home):
+    run, calls = fake()
+
+    def lose_login(cmd, **kw):
+        if cmd[:2] == ["git", "fetch"]:
+            (ready_worker_home / "auth.json").unlink()
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", lose_login)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    output = capsys.readouterr()
+    assert "codex login" in output.out + output.err
+    assert not any(cmd[:2] == ["codex", "exec"] for cmd in calls)
+
+
 def test_closed_issue_is_skipped(tmp_path: Path):
     run, _ = fake(state="CLOSED")
     line = run_workers.work(3, tmp_path, pstack=False, dry=True, run=run, start_point="main")
     assert line == "#3: skipped, issue is CLOSED"
 
 
-def test_disjoint_issues_run_together(tmp_path: Path, capsys):
+def test_disjoint_issues_run_together(tmp_path: Path, capsys, ready_worker_home):
+    (ready_worker_home / "auth.json").unlink()
     run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "### Allowed paths\n\nhooks/**\n\n### Blocked by\n\nnone"})
     both_workers = Barrier(2)
 

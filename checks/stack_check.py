@@ -2,7 +2,7 @@
 
 Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
 Exit 0 when clean. Exit 1 and print one line per problem otherwise.
---installed checks each CLI version and the enabled pstack version in the worker Codex home.
+--installed checks CLI versions, the active pstack version and the worker home's build settings.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
-from setup_codex_home import MARKETPLACE, PSTACK, codex_plugin, worker_home
+from setup_codex_home import MODEL_KEYS, check_model_pins, check_pstack, worker_home
 
 SCHEMA = 1
 KINDS = {"cli", "skill", "hook", "action", "plugin"}
@@ -78,6 +78,8 @@ def check_rows(data: dict) -> list[str]:
         where = f"row {i} ({row.get('job', '?')})"
         kind = row.get("kind")
         extra = EXTRA_BY_KIND.get(kind, {}) if isinstance(kind, str) else {}
+        if row.get("job") == "build" and row.get("tool") == "codex" and kind == "cli":
+            extra = extra | dict.fromkeys(MODEL_KEYS, str)
         if kind == "plugin" and row.get("tool") == "pstack":
             extra = {"marketplace_ref": str}
             ref = row.get("marketplace_ref")
@@ -89,6 +91,8 @@ def check_rows(data: dict) -> list[str]:
                 problems.append(f"{where}: missing field '{field}'")
             elif not isinstance(row[field], ftype):
                 problems.append(f"{where}: '{field}' must be {ftype.__name__}")
+            elif field in MODEL_KEYS and not row[field].strip():
+                problems.append(f"{where}: '{field}' must be a non-empty string")
         for field in sorted(set(row) - set(allowed)):
             problems.append(f"{where}: unknown field '{field}' for kind '{kind}'")
         if kind not in KINDS:
@@ -195,14 +199,10 @@ def check_installed(rows: list[dict], run: Runner | None = None, home: Path | No
     problems: list[str] = []
     for row in rows:
         if row.get("kind") == "plugin" and row.get("tool") == "pstack":
-            try:
-                installed = codex_plugin(home, "list", "--marketplace", MARKETPLACE)["installed"]
-                active = next((p["version"] for p in installed if p["pluginId"] == PSTACK and p["enabled"]), None)
-                if active != row["version"]:
-                    problems.append(f"pstack: pinned {row['version']}, active in {home}: {active or 'none'}")
-            except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
-                problems.append(f"pstack: cannot check installation in {home}: {exc}")
+            problems.extend(check_pstack(home, row["version"]))
             continue
+        if row.get("job") == "build" and row.get("tool") == "codex" and row.get("kind") == "cli":
+            problems.extend(check_model_pins(home, row))
         cmd = row.get("version_cmd")
         if row.get("kind") != "cli" or not isinstance(cmd, str):
             continue

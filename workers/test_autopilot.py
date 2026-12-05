@@ -1,5 +1,6 @@
 """Exercise the queue, item workers and stop conditions without a GitHub login."""
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import autopilot as ap
+from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -198,7 +200,7 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+def world(tmp_path, monkeypatch, ready_worker_home):
     w = World(tmp_path, monkeypatch)
     monkeypatch.setenv("GH_TOKEN", "owner")
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
@@ -207,7 +209,38 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys):
+@pytest.mark.parametrize(("action", "fault"), [
+    ("launch", "auth.json"), ("fix", "pstack"), ("review", "model"),
+    ("needs-owner", "model_reasoning_effort"),
+])
+def test_unready_home_stops_before_labels_or_dispatch(world, ready_worker_home, monkeypatch, capsys, action, fault):
+    if action == "launch":
+        world.prs = []
+    elif action == "fix":
+        world.checks = [check(conclusion="failure")]
+    elif action == "needs-owner":
+        world.prs[0]["labels"] = labels("autopilot-fix-2")
+    break_worker_home(ready_worker_home, fault, monkeypatch)
+    assert world.execute() == 1
+    output = capsys.readouterr()
+    message = output.out + output.err
+    assert fault in message and "workers/setup_codex_home.py" in message
+    assert f"CODEX_HOME='{ready_worker_home}' codex login" in message
+    assert not world.declared and not world.has("gh", "pr", "edit") and not world.has("gh", "issue", "edit")
+    assert not world.prompts and world.clock == 0
+
+
+def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
+    world.verdict = {"verdict": "changes", "findings": ["fix parser"]}
+    world.after_review = (ready_worker_home / "auth.json").unlink
+    assert world.execute() == 1
+    assert len(world.prompts) == 1 and not world.has("gh", "pr", "edit")
+    output = capsys.readouterr()
+    assert "codex login" in output.out + output.err
+
+
+def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker_home):
+    (ready_worker_home / "auth.json").unlink()
     world.issues = [issue(1), issue(2, "src/x"), issue(3, "docs/", "#90, #91"),
                     issue(4, "doc.md", "#90"), issue(5, "x", tags=()),
                     issue(6, "y", tags=("autopilot", "needs-owner")), issue(7, "z"),
@@ -424,18 +457,12 @@ def test_stale_ci_alone_cannot_start_review(world, capsys):
     assert not world.prompts
 
 
-def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch):
-    import setup_codex_home as setup
-
-    home = world.repo.parent / "worker home"
-    stack = world.repo.parent / "stack.toml"
-    stack.write_text(f'worker_codex_home = "{home}"\n')
-    monkeypatch.setattr(setup, "STACK_PATH", stack)
+def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch, ready_worker_home):
     monkeypatch.setenv("CODEX_HOME", str(world.repo.parent / "owner"))
     codex_runs = []
     def rendered(cmd, **kw):
         if cmd[0] == "codex":
-            assert Path(kw["env"]["CODEX_HOME"]) == home
+            assert Path(kw["env"]["CODEX_HOME"]) == ready_worker_home
             assert "--ignore-user-config" not in cmd
             codex_runs.append("review" if "review" in cmd else "fix")
         result = world.run(cmd, **kw)
@@ -459,6 +486,11 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
 
     repo = tmp_path / "project"
     repo.mkdir()
+    write_test_stack(tmp_path)
+    workers = tmp_path / "workers"
+    workers.mkdir()
+    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "merge_pr.py"):
+        shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check()]}]}.items():
@@ -502,6 +534,9 @@ elif tool == "gh":
         print(json.dumps(data(args[0])))
     else:
         raise AssertionError(args)
+elif tool == "codex" and args[:2] == ["plugin", "list"]:
+    assert Path(os.environ["CODEX_HOME"]) == root / "worker home"
+    print('{"installed":[{"pluginId":"pstack@cursor-plugins","version":"1.2.3","enabled":true}]}')
 elif tool == "codex":
     assert "read-only" in args and "review" in args and "GH_TOKEN" not in os.environ
     (root / "reviewing").touch()
@@ -517,13 +552,13 @@ else:
     for name in ("git", "gh", "codex", "claude"):
         (bin_dir / name).symlink_to(fake)
     env = dict(os.environ, PATH=str(bin_dir), FIXTURE=str(tmp_path), GH_TOKEN="test")
-    result = subprocess.run([sys.executable, ap.__file__, "--repo", str(repo), "--interval", "0.02",
+    result = subprocess.run([sys.executable, workers / "autopilot.py", "--repo", str(repo), "--interval", "0.02",
                              "--hours", "0.01"], env=env, text=True, capture_output=True, timeout=15)
     logs = repo.parent / "project-wt/logs"
     rows = next(logs.glob("*.tsv")).read_text()
     assert result.returncode == 0, (result.stderr, rows)
     calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
-    assert sum(c[0] == "codex" for c in calls) == 1
+    assert sum(c[:2] == ["codex", "exec"] for c in calls) == 1
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
     assert not list(logs.glob("item-*"))
 
