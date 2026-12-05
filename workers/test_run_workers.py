@@ -77,3 +77,9 @@ def test_main_reports_a_failed_worker(tmp_path: Path, capsys):
 
     assert run_workers.main(["--repo", str(tmp_path), "1"], run=broken) == 1
     assert "#1: failed" in capsys.readouterr().out
+
+
+def test_base_branch_is_used_for_start_and_pr(tmp_path: Path, capsys):
+    run, _ = fake()
+    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "--base", "1-skeleton", "2"], run=run) == 0
+    assert "from 1-skeleton:" in capsys.readouterr().out

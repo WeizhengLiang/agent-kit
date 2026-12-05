@@ -2,7 +2,7 @@
 
 Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--pstack ISSUE] [--dry-run]
 
-Each worker gets a fresh worktree on branch <n>-<slug> from origin/main and one `codex exec` run in fast mode
+Each worker gets a fresh worktree on branch <n>-<slug> from origin/<base> (default main) and one `codex exec` run in fast mode
 (workspace-write sandbox, network on). Codex leaves its changes uncommitted. Then this script commits them,
 pushes the branch and opens a PR that closes the issue. The owner merges.
 """
@@ -63,7 +63,7 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run) -> str:
+def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main") -> str:
     """Run one worker from issue to PR. Returns one summary line."""
     issue = json.loads(run(["gh", "issue", "view", str(n), "--json", "title,body,state"], cwd=repo, check=True).stdout)
     if issue["state"] != "OPEN":
@@ -75,11 +75,11 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run) -> str:
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
     codex = codex_cmd(wt, result, uv_cache)
     if dry:
-        return f"#{n}: would run in {wt} on {branch}: {' '.join(codex)}"
+        return f"#{n}: would run in {wt} on {branch} from {base}: {' '.join(codex)}"
 
     logs.mkdir(parents=True, exist_ok=True)
-    run(["git", "fetch", "-q", "origin", "main"], cwd=repo, check=True)
-    run(["git", "worktree", "add", "-q", "-b", branch, str(wt), "origin/main"], cwd=repo, check=True)
+    run(["git", "fetch", "-q", "origin", base], cwd=repo, check=True)
+    run(["git", "worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}"], cwd=repo, check=True)
     text = brief(n, issue["title"], issue["body"], pstack)
     (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
     with log.open("w", encoding="utf-8") as out:
@@ -95,7 +95,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run) -> str:
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n## Worker report\n\n{report}"
-    pr = run(["gh", "pr", "create", "--base", "main", "--head", branch, "--title", issue["title"], "--body", body],
+    pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body", body],
              cwd=wt, check=True).stdout.strip()
     return f"#{n}: {pr}"
 
@@ -105,13 +105,14 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("issues", nargs="+", type=int)
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--pstack", type=int, action="append", default=[], help="issue that starts with poteto-mode")
+    parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
 
     def one(n: int) -> str:
         try:
-            return work(n, repo, n in args.pstack, args.dry_run, run)
+            return work(n, repo, n in args.pstack, args.dry_run, run, args.base)
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
             detail = getattr(exc, "stderr", "") or ""
             return f"#{n}: failed: {exc} {detail}".strip()
