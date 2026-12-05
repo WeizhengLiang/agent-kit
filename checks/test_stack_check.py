@@ -112,7 +112,7 @@ def test_field_of_other_kind_fails():
 
 
 def test_bad_kind_fails():
-    assert any("kind must be" in p for p in problems([cli_row(kind="plugin")]))
+    assert any("kind must be" in p for p in problems([cli_row(kind="extension")]))
 
 
 @pytest.mark.parametrize("version", ["", "latest", "^1.2.3", "~1.2", ">=1.0", "1.x", "1"])
@@ -192,7 +192,7 @@ def test_code_in_skills_fails(tmp_path: Path, name: str, content: str, mode: int
     ]
 
 
-@pytest.mark.parametrize("folder", ["checks", "hooks"])
+@pytest.mark.parametrize("folder", ["checks", "hooks", "workers"])
 def test_code_without_test_fails(tmp_path: Path, folder: str):
     (tmp_path / folder).mkdir()
     (tmp_path / folder / "guard.py").write_text("x = 1\n")
@@ -274,3 +274,10 @@ def test_main_missing_file_exits_1(tmp_path: Path):
 def test_rows_that_are_not_tables_fail(tmp_path: Path):
     (tmp_path / "stack.toml").write_text('schema = 1\nrow = ["x"]\n')
     assert stack_check.main([str(tmp_path / "stack.toml")]) == 1
+
+
+def test_plugin_row_needs_an_exact_pin():
+    row = cli_row(job="method", tool="pstack", kind="plugin", version="0.15.51")
+    del row["version_cmd"]
+    assert problems([row]) == []
+    assert any("not an exact pin" in p for p in problems([row | {"version": "latest"}]))

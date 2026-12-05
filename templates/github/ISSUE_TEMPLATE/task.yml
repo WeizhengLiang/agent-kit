@@ -1,0 +1,39 @@
+name: Task
+description: One unit of work for one agent, one branch and one PR.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What is wrong, or what we want. One or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done check
+      description: Checks that pass or fail. "Make it better" is not a check.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Proof to show
+      description: Command output, a screenshot, a stored value, or a before-and-after number.
+  - type: textarea
+    id: known
+    attributes:
+      label: What we know
+      description: Plan sections, files, symptoms, links.
+  - type: textarea
+    id: limits
+    attributes:
+      label: Limits and allowed paths
+      description: Constraints, and the only paths this task may change.
+    validations:
+      required: true
+  - type: input
+    id: blocked
+    attributes:
+      label: Blocked by
+      description: Issue numbers that must merge first, or "none".
