@@ -28,7 +28,8 @@ ISSUE_FIELDS = "number,title,body,state,labels,url"
 PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,baseRefOid,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
 FIX_LABELS = ("autopilot-fix-1", "autopilot-fix-2")
-REVIEW_LABELS = ("autopilot-review-1", "autopilot-review-2")
+# Legacy autopilot-review-N labels counted every invocation and carry no verdict information.
+INVALID_REVIEW_LABELS = ("autopilot-invalid-review-1", "autopilot-invalid-review-2")
 VERDICT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -162,7 +163,7 @@ class Job:
     def record(self, action, reason, evidence=None):
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
 
-    def live(self, *, escalating=False):
+    def live(self, *, escalating=False, check_revisions=True):
         n = self.issue["number"]
         issue = gh(self.repo, "issue", "view", str(n), "--repo", self.remote, "--json", ISSUE_FIELDS)
         if issue["state"] != "OPEN" or "autopilot" not in tags(issue) or (
@@ -171,14 +172,15 @@ class Job:
         if self.pr:
             current = gh(self.repo, "pr", "view", str(self.pr["number"]), "--repo", self.remote,
                          "--json", PR_FIELDS)
-            for key in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid",
-                        "isCrossRepository", "isDraft", "closingIssuesReferences"):
+            fields = ("state", "headRefName", "baseRefName", "isCrossRepository",
+                      "isDraft", "closingIssuesReferences")
+            if check_revisions:
+                fields += ("headRefOid", "baseRefOid")
+            for key in fields:
                 if current[key] != self.pr[key]:
                     raise Stale(f"PR {key} changed")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
-            if escalating and tags(current).isdisjoint((FIX_LABELS[-1], REVIEW_LABELS[-1])):
-                raise Stale("attempt-limit label changed")
             return issue, current
         prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--state", "open",
                  "--limit", LIST_LIMIT, "--json", "closingIssuesReferences")
@@ -263,7 +265,7 @@ class Job:
             raise Stale("branch moved before checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
 
-    def review(self, wt, env, scratch):
+    def review(self, wt, scratch):
         head = self.pr["headRefOid"]
         schema = json.dumps(VERDICT_SCHEMA)
         prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
@@ -285,43 +287,53 @@ class Job:
                    "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
                    "-o", str(result)]
             input_args = {"stdin": subprocess.DEVNULL}
-        attempt = self.reserve_attempt(REVIEW_LABELS)
-        completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, **input_args)
-        raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
-        print(raw, flush=True)
+        _, current = self.live()
+        if INVALID_REVIEW_LABELS[-1] in tags(current):
+            raise Stale("two invalid reviews already recorded")
+        env = launcher.worker_env(scratch / "gh")
         try:
+            completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, **input_args)
+            raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
+            print(raw, flush=True)
             return parse_review(raw, self.reviewer)
-        except ValueError:
-            if attempt == REVIEW_LABELS[-1]:
-                self.escalate()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
+                self.escalate(INVALID_REVIEW_LABELS)
             raise
 
-    def escalate(self):
-        issue, pr = self.live(escalating=True)
+    def escalate(self, rounds):
+        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
+        if rounds[-1] not in tags(pr):
+            raise Stale(f"{rounds[-1]} label changed")
         if "needs-owner" not in tags(pr):
             self.label("pr", "needs-owner")
-        if FIX_LABELS[-1] in tags(pr) and "needs-owner" not in tags(issue):
+        if rounds == FIX_LABELS and "needs-owner" not in tags(issue):
             self.label("issue", "needs-owner")
 
-    def reserve_attempt(self, rounds):
-        _, current = self.live()
+    def record_attempt(self, rounds):
+        # Invalid verdicts accrue to the PR even if a revision moved during review.
+        _, current = self.live(check_revisions=rounds == FIX_LABELS)
         labels = tags(current)
         if rounds[-1] in labels:
             raise Stale(f"{rounds[-1]} already used")
         label = rounds[1] if rounds[0] in labels else rounds[0]
-        self.label("pr", label)  # reserve this attempt even if the worker crashes
+        self.label("pr", label)
         return label
 
     @contextmanager
     def fix_round(self):
-        label = self.reserve_attempt(FIX_LABELS)
+        label = self.record_attempt(FIX_LABELS)  # reserve the fix even if its worker crashes
         try:
             yield label
-        finally:
+        except Exception:
             if label == FIX_LABELS[-1]:
-                self.escalate()
+                self.escalate(FIX_LABELS)
+            raise
 
     def fix(self, wt, scratch, details, conflict=False):
+        if FIX_LABELS[-1] in tags(self.pr):
+            self.escalate(FIX_LABELS)
+            return
         allowed = launcher._allowed_paths(self.issue["body"])
         baseline = head = self.pr["headRefOid"]
         if conflict:
@@ -376,7 +388,7 @@ class Job:
 
     def perform(self, scratch):
         if self.action == "needs-owner":
-            self.escalate()
+            self.escalate(INVALID_REVIEW_LABELS if INVALID_REVIEW_LABELS[-1] in tags(self.pr) else FIX_LABELS)
             return
         self.live()
         if self.action == "launch":
@@ -410,11 +422,9 @@ class Job:
                 details += f"{check['name']} ({check['details_url']}):\n{log}\n"
         wt = scratch / "worktree"
         self.checkout(wt)
-        gh_config = scratch / "gh"
-        gh_config.mkdir()
+        (scratch / "gh").mkdir()
         if self.action == "review":
-            env = launcher.worker_env(gh_config)
-            verdict = self.review(wt, env, scratch)
+            verdict = self.review(wt, scratch)
             self.live()
             if verdict["verdict"] == "approve":
                 self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
@@ -527,7 +537,7 @@ class Queue:
         if not self.labels_ready:
             existing = {l["name"] for l in gh(self.repo, "label", "list", "--repo", remote,
                                               "--limit", LIST_LIMIT, "--json", "name")}
-            for name in ("autopilot", "needs-owner", *FIX_LABELS, *REVIEW_LABELS):
+            for name in ("autopilot", "needs-owner", *FIX_LABELS, *INVALID_REVIEW_LABELS):
                 if name not in existing:
                     self.record("create-label", name)
                     if not self.args.dry_run:
@@ -592,12 +602,13 @@ class Queue:
         for pr in sorted(prs, key=lambda p: p["number"]):
             numbers = refs(pr, url)
             fixes_exhausted = FIX_LABELS[-1] in tags(pr)
+            reviews_exhausted = INVALID_REVIEW_LABELS[-1] in tags(pr)
             candidates = [issues[n] for n in numbers if n in issues and "autopilot" in tags(issues[n])]
             if not candidates:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
-            if any(paused) and (not fixes_exhausted or all(paused)):
+            if any(paused) and (not fixes_exhausted or reviews_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
                 continue
             if len(pr["closingIssuesReferences"]) != 1:
@@ -608,15 +619,17 @@ class Queue:
                 continue
             if job.issue["number"] in self.running:
                 continue
-            if fixes_exhausted:
+            if reviews_exhausted:
+                job.action, reason = "needs-owner", "two invalid reviews"
+            elif any(paused):
                 job.action, reason = "needs-owner", "two fix rounds used"
-            elif REVIEW_LABELS[-1] in tags(pr):
-                job.action, reason = "needs-owner", "two review attempts used"
             elif pr["mergeStateStatus"] in {"BEHIND", "DIRTY"} or pr["mergeable"] == "CONFLICTING":
                 job.action, reason = "update", "behind or conflicting with main"
             else:
                 job.checks = job.head_checks(pr)
                 job.action, reason = ci_state(job.checks)
+                if job.action == "fix" and fixes_exhausted:
+                    job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
                     job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")
                     active = True
