@@ -109,7 +109,7 @@ enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_mer
 
 [[rule]]
 id = "worker-codex-home"
-source = "2026-12-05 #22: Worker plugins and guard rules in the owner's Codex home affected personal sessions."
+source = "2026-12-05 #22 isolated worker plugins and guard rules from personal sessions. #25 found the worker home lacked build pins and dispatch skipped readiness checks."
 enforced_by = [
     "workers/setup_codex_home.py", "workers/test_setup_codex_home.py",
     "workers/run_workers.py", "workers/test_run_workers.py",

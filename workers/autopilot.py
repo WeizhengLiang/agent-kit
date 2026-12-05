@@ -147,6 +147,7 @@ class Job:
             raise Stale("an open PR already closes this issue")
 
     def label(self, kind, name):
+        launcher.require_ready_home()
         item = self.pr if kind == "pr" else self.issue
         run(["gh", kind, "edit", str(item["number"]), "--repo", self.remote, "--add-label", name],
             cwd=self.repo)
@@ -278,7 +279,7 @@ class Job:
             if label == FIX_LABELS[-1]:
                 self.escalate()
 
-    def fix(self, wt, env, scratch, details, conflict=False):
+    def fix(self, wt, scratch, details, conflict=False):
         allowed = launcher._allowed_paths(self.issue["body"])
         baseline = head = self.pr["headRefOid"]
         if conflict:
@@ -293,6 +294,7 @@ class Job:
             else:
                 baseline = run(["git", "write-tree"], cwd=wt).stdout.strip()
 
+        env = launcher.worker_env(scratch / "gh")
         with self.fix_round() as label:
             prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False)
             prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
@@ -368,8 +370,8 @@ class Job:
         self.checkout(wt)
         gh_config = scratch / "gh"
         gh_config.mkdir()
-        env = launcher.worker_env(gh_config)
         if self.action == "review":
+            env = launcher.worker_env(gh_config)
             verdict = self.review(wt, env, scratch)
             self.live()
             if verdict["verdict"] == "approve":
@@ -377,7 +379,7 @@ class Job:
                 return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)
-        self.fix(wt, env, scratch, details, conflict=self.action == "update")
+        self.fix(wt, scratch, details, conflict=self.action == "update")
 
 
 def failed(checks):
@@ -397,6 +399,11 @@ def ci_state(checks):
 def worker(job, scratch):
     try:
         job.perform(scratch)
+    except launcher.HomeNotReady as exc:
+        # The coordinator must stop even if the home is repaired before its next poll.
+        (scratch / "home-refusal").write_text(str(exc), encoding="utf-8")
+        job.record("stop", str(exc))
+        return 1
     except Stale as exc:
         job.record("skip", str(exc))
     except ERRORS as exc:
@@ -449,6 +456,9 @@ class Queue:
             result = proc.poll()
             if result is not None:
                 finished = True
+                refusal = Path(scratch.name) / "home-refusal"
+                if result and refusal.is_file():
+                    raise launcher.HomeNotReady(refusal.read_text(encoding="utf-8"))
                 if result and job.action == "launch":
                     self.failed_launches.add(n)
                 scratch.cleanup()
@@ -644,7 +654,16 @@ def main(argv=None, *, start_job=start_job):
         stack.callback(queue.stop)
         empty = 0
         while monotonic() < deadline:
-            finished = queue.collect()
+            try:
+                finished = queue.collect()
+                if not args.dry_run:
+                    launcher.require_ready_home(timeout=max(0, deadline - monotonic()))
+            except launcher.HomeNotReady as exc:
+                if monotonic() >= deadline:
+                    break
+                queue.record("stop", str(exc))
+                print(exc, file=sys.stderr)
+                return 1
             if queue.failures < 3:
                 try:
                     active = queue.tick()

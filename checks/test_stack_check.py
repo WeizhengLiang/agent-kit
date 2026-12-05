@@ -18,7 +18,7 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 
 def cli_row(**over: object) -> dict:
     row = {
-        "job": "build",
+        "job": "test-cli",
         "tool": "codex",
         "kind": "cli",
         "version": "1.2.3",
@@ -296,6 +296,34 @@ def test_plugin_row_needs_an_exact_pin():
     assert problems([row]) == []
     assert any("not an exact pin" in p for p in problems([row | {"version": "latest"}]))
     assert any("marketplace_ref" in p for p in problems([row | {"marketplace_ref": "main"}]))
+
+
+@pytest.mark.parametrize("field", ["model", "model_reasoning_effort"])
+def test_build_row_requires_nonempty_model_pins(field):
+    row = cli_row(job="build", model="test-model", model_reasoning_effort="high")
+    assert problems([row]) == []
+    del row[field]
+    assert any(field in p for p in problems([row]))
+    assert any(field in p for p in problems([row | {field: " "}]))
+
+
+@pytest.mark.parametrize(("model", "effort"), [
+    ("test-model", "high"), ("other-model", "high"), ("test-model", "low"), (None, None),
+])
+def test_installed_compares_both_build_settings(tmp_path, capsys, model, effort):
+    row = cli_row(job="build", model="test-model", model_reasoning_effort="high")
+    path = kit(tmp_path, [row])
+    home = tmp_path / "workers"
+    home.mkdir()
+    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
+    config = f'model = "{model}"\nmodel_reasoning_effort = "{effort}"\n' if model else ""
+    (home / "config.toml").write_text(config)
+    problems = [(key, actual) for key, actual in [("model", model), ("model_reasoning_effort", effort)]
+                if actual != row[key]]
+    assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == int(bool(problems))
+    message = capsys.readouterr().out
+    for key, actual in problems:
+        assert key in message and row[key] in message and (actual or "missing") in message
 
 
 @pytest.mark.parametrize(("installed", "result"), [

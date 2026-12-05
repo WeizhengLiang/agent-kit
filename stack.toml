@@ -12,8 +12,10 @@ tool = "codex"
 kind = "cli"
 version = "0.172.0"
 version_cmd = "codex --version"
+model = "gpt-6.2-astra"
+model_reasoning_effort = "xhigh"
 source = "https://github.com/openai/codex"
-why = "Phase 1 worker: builds one issue on one branch and opens one PR."
+why = "All 18 iteration 1 worker PRs merged with this model and effort without a rework round."
 conflicts = []
 
 [[row]]
