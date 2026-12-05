@@ -27,11 +27,10 @@ from pathlib import Path
 
 HEADER = """You are one worker on issue #{n} of the repository in the current folder.
 Rules for this run:
-- Read the issue below, and the plan sections it names in docs/plan.md.
+- Read the issue and any documents it names.
 - Change only the allowed paths that the issue lists.
 - Write the tests first where practical. Before you finish, run the project's tests and lint if they exist.
 - Do not commit, push, merge or open pull requests. Leave your changes in the working tree.
-- Never send input to a poker client or a live table.
 - Finish with a short report: what changed, the commands you ran with their results, and open questions.
 
 Issue #{n}: {title}

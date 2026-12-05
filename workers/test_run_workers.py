@@ -39,8 +39,14 @@ def test_slug_is_short_and_safe():
 def test_brief_carries_rules_and_issue():
     text = run_workers.brief(4, "Title", "Body text", pstack=False)
     assert "issue #4" in text and "Body text" in text
-    assert "Do not commit, push, merge" in text and "live table" in text
+    assert "Read the issue and any documents it names." in text
+    assert "Do not commit, push, merge" in text
     assert not text.startswith("$pstack")
+
+
+@pytest.mark.parametrize("term", ["poker", "plan.md"])
+def test_brief_header_is_product_neutral(term):
+    assert term not in run_workers.HEADER.lower()
 
 
 def test_brief_with_pstack_starts_poteto_mode():
