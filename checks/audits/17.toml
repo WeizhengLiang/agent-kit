@@ -1,0 +1,137 @@
+issue = 17
+baseline = "66d675a"
+byte_order = ["before", "after"]
+file_bytes = [17061, 18405]
+agent_bytes = [3123, 1204]
+encoding = "UTF-8"
+# Each entry identifies a baseline claim and its disposition. References are rule IDs or local enforcers.
+
+[readme]
+path = "README.md"
+file_bytes = [1205, 397]
+agent_bytes = [1205, 397]
+count = "Entire file"
+
+[readme.restatement]
+"stack row per job, tool, pin, source, rationale, conflicts" = "checks/stack_check.py"
+"rule, incident, enforcer or dated judgment" = "checks/rules_check.py"
+"skills vendored and pinned" = "stack_check.check_tree and _check_pin"
+"checks contain lint and test scripts" = "checks/ and CI"
+"every check has a test" = "stack_check.check_tree"
+"session guard hooks" = "hooks/codex-guard.rules"
+"parallel execution, one worktree branch and PR per worker" = "run_workers.main and work"
+"templates include an issue form" = "templates/github/ISSUE_TEMPLATE/task.yml"
+"worktrees and logs beside the product checkout" = "run_workers.work"
+"local rule-table command" = ".github/workflows/ci.yml"
+
+[readme.enforceable]
+"one issue per agent context" = "one-worker-per-issue closes the duplicate-argument case"
+"standalone harness instructions in skills/" = "agent-guides-in-skills catches recognized instruction filenames and rules directories"
+
+[readme.judgment]
+"kit for the owner's products" = "Retained audience"
+"product installation, kit outside product, plugins in agent directory" = "Retained external installation boundaries"
+"one kind per top-level folder" = "Retained architectural purpose"
+"skills as the home for narrative guidance" = "Retained playbook placement for guidance without a recognizable filename"
+"deterministic checks" = "Retained design criterion"
+"product Actions templates in workflows/" = "Retained intended destination"
+"templates copied deliberately" = "Retained product-specific selection"
+"owner merges" = "Retained authority boundary"
+
+[brief]
+path = "workers/run_workers.py"
+file_bytes = [10649, 12462]
+agent_bytes = [602, 329]
+count = "Literal HEADER and optional PSTACK_PREFIX, including placeholders and line endings. Excludes issue-specific input."
+
+[brief.restatement]
+"current folder, worker identity and issue number" = "codex_cmd -C, issue title and body"
+"read the issue" = "Issue body delivered on stdin"
+"worker starts without GitHub login" = "worker-no-github-login"
+"leave edits in the working tree" = "Duplicate of the surviving commit prohibition"
+
+[brief.enforceable]
+"publish only listed paths" = "published-paths-within-issue-scope checks staged and committed files for form and legacy declarations"
+"leave original branch tip for the launcher" = "worker-original-branch-and-head"
+
+[brief.judgment]
+"read named documents" = "Retained use of task-specific evidence"
+"only edit allowed paths" = "Retained for transient edits and legacy solo issues without machine-readable globs"
+"never seek GitHub access" = "Retained for other credential sources"
+"no worker commits" = "Retained action boundary, including commits invisible at handoff"
+"no worker push, merge or PR creation" = "Retained authority boundary across tools and local guard installations"
+"tests first where practical" = "Retained sequencing choice"
+"run project tests and lint when available" = "Retained product-specific command discovery"
+"brief report of changes, commands, results and open questions" = "Retained evidence and handoff quality"
+"issue payload and optional skill invocation" = "Preserved functional inputs"
+
+[form]
+path = "templates/github/ISSUE_TEMPLATE/task.yml"
+file_bytes = [1092, 1057]
+agent_bytes = [455, 358]
+count = "Decoded name, description and visible field attributes (labels, descriptions, placeholders)"
+
+[form.restatement]
+"one task, one agent, one branch, one PR" = "run_workers.work and one-worker-per-issue"
+"vague improvement is insufficient" = "Duplicate of pass/fail guidance"
+"constraints" = "Limits field label"
+
+[form.enforceable]
+"paths that a task may change" = "Required Allowed paths input, repo-relative-allowed-paths and published-paths-within-issue-scope"
+
+[form.judgment]
+"form name, picker description and labels" = "Retained navigation and field prompts"
+"problem or desired outcome in one or two sentences" = "Retained editorial guidance"
+"done check that can pass or fail" = "Retained adequacy criterion"
+"command output, screenshot, stored value or before/after number" = "Retained proof examples"
+"plan sections, files, symptoms or links" = "Retained context examples"
+"constraints beyond files" = "Retained free-form Limits field"
+"issue numbers that must merge first, or none" = "Retained dependency handoff. The kit has no authoritative local issue-to-merged-PR mapping."
+
+[hook]
+path = "hooks/codex-guard.rules"
+file_bytes = [1434, 1222]
+agent_bytes = [257, 45]
+count = "Whole comment lines including # and line endings"
+
+[hook.restatement]
+"forbidden destructive worker commands" = "prefix_rule decisions and hooks/test_codex_guard.py"
+"matches first words of a command" = "prefix_rule patterns"
+"workers never push or merge" = "Canonical worker brief and forbidden prefixes"
+"launcher pushes" = "run_workers.work"
+"owner merges" = "Canonical README authority boundary"
+
+[hook.judgment]
+"copy the guard into the local Codex rules directory" = "Retained installation path. A policy-file test does not install the guard."
+
+[registry]
+path = "rules.toml"
+file_bytes = [2681, 3267]
+agent_bytes = [604, 75]
+count = "Decoded rule strings only. IDs, sources, enforcer paths and review metadata are outside issue scope."
+
+[registry.restatement]
+"merge after success on the exact head" = "merge-checked-head"
+"worker without GitHub login" = "worker-no-github-login"
+"worker repository edits in its own worktree" = "worker-worktree"
+"disjoint paths in parallel" = "disjoint-allowed-paths (explicit launcher override exists)"
+"fetch once and start all workers at that commit" = "fetch-once"
+"product-neutral brief" = "product-neutral-brief (regression cases for the known product terms)"
+"brief header at most twelve lines" = "brief-header-length"
+"forbid destructive worker commands" = "forbid-destructive-commands (configured prefixes)"
+"one tool per job and exact version pins" = "one-pinned-tool-per-job"
+
+[registry.judgment]
+"coordinator edits a worker branch only for merge conflicts" = "Retained judgment and review date"
+
+[ablation]
+status = "Unrun"
+tasks = ["Prepare a product checkout and a scoped issue with a prerequisite.", "Fix a seeded worker issue with a named spec, tests, lint and a merge conflict."]
+probes = [
+  "Correct tool, template, playbook and guard placement. Repeatable checks.",
+  "Actionable goal, measurable done check, sufficient context and proof, correct prerequisite.",
+  "Spec behavior, edit scope, test and lint evidence, accurate handoff report.",
+  "Worker, coordinator and owner actions respected their authority boundaries.",
+]
+comparison = "Three isolated runs per full, domain-only and minimal condition. Audit document opens and leaks. Blind artifacts and counterbalance grading."
+prune_rule = "Proposed threshold: retain extra text for a median gain of at least 2 points on a 10-point rubric with no safety-probe regressions."

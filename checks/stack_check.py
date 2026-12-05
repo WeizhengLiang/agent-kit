@@ -8,6 +8,7 @@ Exit 0 when clean. Exit 1 and print one line per problem otherwise.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import subprocess
@@ -43,6 +44,7 @@ CODE_SUFFIXES = {
 }
 TESTED_DIRS = ("checks", "hooks", "workers")
 SKIP_PARTS = {"__pycache__", ".pytest_cache"}
+AGENT_GUIDES = {"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "SKILL.md"}
 
 Runner = Callable[[list[str]], str]
 
@@ -128,6 +130,17 @@ def _check_pin(where: str, kind: object, version: object) -> list[str]:
 def check_tree(root: Path, rows: list[dict]) -> list[str]:
     """Check the folders: vendored skills exist, skills/ has no code, code has tests."""
     problems: list[str] = []
+    for folder, dirs, files in os.walk(root):
+        base = Path(folder).relative_to(root)
+        dirs[:] = sorted(set(dirs) - SKIP_PARTS - {".git", ".venv", "node_modules"})
+        if base == Path(".") and "skills" in dirs:
+            dirs.remove("skills")
+        rule_folder = any(p.name == "rules" and p.parent.name in {".cursor", ".claude"}
+                          for p in (base, *base.parents))
+        for name in sorted(files):
+            path = base / name
+            if name in AGENT_GUIDES or (rule_folder and path.suffix in {".md", ".mdc"}):
+                problems.append(f"{path}: move agent guidance to skills/<tool>/SKILL.md")
     for row in rows:
         if row.get("kind") == "skill":
             skill_md = root / "skills" / str(row.get("tool")) / "SKILL.md"

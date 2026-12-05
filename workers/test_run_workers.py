@@ -14,6 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
 
+SHA = "a" * 40
+
 
 def fake(state: str = "OPEN", bodies: dict[int, str] | None = None):
     calls: list[list[str]] = []
@@ -25,6 +27,14 @@ def fake(state: str = "OPEN", bodies: dict[int, str] | None = None):
             out = json.dumps({"title": "Replay a hand: PokerKit!", "body": body, "state": state})
         elif cmd[:3] == ["uv", "cache", "dir"]:
             out = "/tmp/uv-cache\n"
+        elif cmd == ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"]:
+            out = SHA + "\n"
+        elif cmd[:3] == ["git", "rev-parse", "HEAD"]:
+            out = f"{SHA}\n{SHA}\n"
+        elif cmd == ["git", "branch", "--show-current"]:
+            out = kw["cwd"].name + "\n"
+        elif cmd[:2] == ["git", "diff"]:
+            out = b"workers/file.py\0" if kw["cwd"].name.startswith("1-") else b"hooks/file.py\0"
         else:
             out = ""
         return subprocess.CompletedProcess(cmd, 0, out, "")
@@ -39,10 +49,9 @@ def test_slug_is_short_and_safe():
 
 def test_brief_carries_rules_and_issue():
     text = run_workers.brief(4, "Title", "Body text", pstack=False)
-    assert "issue #4" in text and "Body text" in text
-    assert "Read the issue and any documents it names." in text
-    assert "You have no GitHub access. Do not try to obtain it." in text
-    assert "Do not commit, push, merge" in text
+    assert "Issue #4: Title\n\nBody text" in text
+    assert "Read any documents the issue names." in text
+    assert "Do not seek GitHub access, commit, push, merge or open pull requests." in text
     assert not text.startswith("$pstack")
 
 
@@ -95,8 +104,6 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
         elif cmd[0] == "gh":
             env = kw.get("env", os.environ)
             assert {key: env.get(key) for key in owner} == owner
-        elif cmd[:2] == ["git", "status"]:
-            return subprocess.CompletedProcess(cmd, 0, " M file.py\n", "")
         return run(cmd, **kw)
 
     monkeypatch.setattr(subprocess, "run", subprocess_run)
@@ -115,7 +122,7 @@ def test_closed_issue_is_skipped(tmp_path: Path):
 
 
 def test_disjoint_issues_run_together(tmp_path: Path, capsys):
-    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "### Allowed paths\n\nhooks/**\n\n### Blocked by\n\nnone"})
     both_workers = Barrier(2)
 
     def synchronized_run(cmd, **kw):
@@ -141,8 +148,6 @@ def test_parallel_workers_start_from_one_fetched_commit(tmp_path: Path, monkeypa
             result.stdout = sha + "\n"
         elif cmd == ["uv", "cache", "dir"]:
             both_workers.wait(timeout=5)
-        elif cmd[:2] == ["git", "status"]:
-            result.stdout = " M file.py\n"
         return result
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -151,7 +156,7 @@ def test_parallel_workers_start_from_one_fetched_commit(tmp_path: Path, monkeypa
 
     fetches = [cmd for cmd in calls if cmd[:2] == ["git", "fetch"]]
     assert fetches == [["git", "fetch", "-q", "origin", "release"]]
-    resolutions = [cmd for cmd in calls if cmd[:2] == ["git", "rev-parse"]]
+    resolutions = [cmd for cmd in calls if cmd[:2] == ["git", "rev-parse"] and "FETCH_HEAD^{commit}" in cmd]
     assert len(resolutions) == 1
     assert calls.index(fetches[0]) < calls.index(resolutions[0]) < calls.index(["uv", "cache", "dir"])
     starts = [cmd[-1] for cmd in calls if cmd[:3] == ["git", "worktree", "add"]]
@@ -230,3 +235,109 @@ def test_base_branch_is_used_for_start_and_pr(tmp_path: Path, capsys):
     run, _ = fake()
     assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "--base", "1-skeleton", "2"], run=run) == 0
     assert "from 1-skeleton:" in capsys.readouterr().out
+
+
+def test_duplicate_issue_refused_even_with_allow_overlap(tmp_path, capsys):
+    run, calls = fake()
+    args = ["--repo", str(tmp_path), "--allow-overlap", "--dry-run", "1", "1"]
+    assert run_workers.main(args, run=run) == 1
+    assert "#1" in capsys.readouterr().out
+    assert not calls
+
+
+@pytest.mark.parametrize("declaration", [
+    "Allowed paths:", "Allowed paths: /src/**", "Allowed paths: ../src/**",
+    "### Allowed paths\n\n### Blocked by\n\nnone", "### Allowed paths\n\n_No response_",
+])
+def test_invalid_scope_refused_even_for_one_issue(tmp_path, capsys, declaration):
+    run, calls = fake(bodies={1: declaration})
+    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1"], run=run) == 1
+    assert "Allowed paths:" in capsys.readouterr().out
+    assert not any(c[0] == "codex" for c in calls)
+
+
+@pytest.mark.parametrize(("paths", "unexpected"), [
+    (["src/x.py", "src/a/b/new.py", "notes/with spaces"], None),
+    (["src/file.md"], "src/file.md"),
+    (["private/old.py", "src/new.py"], "private/old.py"),  # rename across the boundary
+    (["notes/with spaces", "notes/with\nspaces"], "notes/with\nspaces"),
+    (["[abc].txt"], "[abc].txt"),  # metacharacters in an actual filename are literal
+    (["src"], "src"),  # src/** denotes files below src
+])
+def test_only_declared_changes_reach_commit(tmp_path, monkeypatch, capsys, paths, unexpected):
+    body = ("### What we know\n\nAn old issue used this example.\nAllowed paths: private/**\n\n"
+            "### Allowed paths\n\nsrc/**/*.py, `notes/with spaces`, a.txt\n\n### Blocked by\n\nnone")
+    run, calls = fake(bodies={1: body})
+
+    def stage(cmd, **kw):
+        reply = run(cmd, **kw)
+        if cmd[:2] == ["git", "diff"]:
+            assert "-z" in cmd and "--no-renames" in cmd
+            reply.stdout = os.fsencode("\0".join(paths) + "\0")
+        return reply
+
+    monkeypatch.setattr(subprocess, "run", stage)
+    code = run_workers.main(["--repo", str(tmp_path / "repo"), "--allow-overlap", "1"])
+    if unexpected:
+        assert code == 1 and repr(unexpected) in capsys.readouterr().out
+        assert not any(c[:2] in (["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
+    else:
+        assert code == 0 and any(c[:3] == ["gh", "pr", "create"] for c in calls)
+
+
+@pytest.mark.parametrize(("head", "branch"), [(SHA, "another-branch"), ("b" * 40, None)])
+def test_worker_must_leave_original_branch_and_head(tmp_path, monkeypatch, capsys, head, branch):
+    run, calls = fake()
+
+    def moved(cmd, **kw):
+        reply = run(cmd, **kw)
+        if cmd[:3] == ["git", "rev-parse", "HEAD"]:
+            reply.stdout = f"{head}\n{SHA}\n"
+        elif cmd == ["git", "branch", "--show-current"] and branch:
+            reply.stdout = branch
+        return reply
+
+    monkeypatch.setattr(subprocess, "run", moved)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    assert "branch" in capsys.readouterr().out
+    assert not any(c[:2] in (["git", "add"], ["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
+
+
+def test_lone_worker_rejects_real_staged_file(tmp_path, monkeypatch):
+    run, calls = fake()
+    git = subprocess.run
+    unexpected = "src/line\rbreak.py"
+
+    def local(cmd, **kw):
+        if cmd[:3] == ["git", "worktree", "add"]:
+            wt = Path(cmd[-2])
+            git(["git", "init", "-q", str(wt)], check=True)
+            (wt / "src").mkdir()
+            (wt / unexpected).touch()
+            (wt / "src/ok.py").touch()
+        elif cmd[:2] in (["git", "add"], ["git", "diff"]):
+            return git(cmd, capture_output=True, **kw)
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    issue = {"state": "OPEN", "title": "Task", "body": "Allowed paths: src/ok.py"}
+    with pytest.raises(ValueError) as exc:
+        run_workers.work(1, tmp_path / "repo", False, False, local, start_point=SHA, issue=issue)
+    assert repr(unexpected) in str(exc.value)
+    assert not any(c[:2] in (["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
+
+
+def test_commit_hook_cannot_publish_an_extra_file(tmp_path, monkeypatch, capsys):
+    run, calls = fake(bodies={1: "Allowed paths: workers/**"})
+
+    def with_hook(cmd, **kw):
+        reply = run(cmd, **kw)
+        if cmd[:2] == ["git", "diff"] and "--cached" not in cmd:
+            assert cmd[2:4] == [SHA, "1-replay-a-hand-pokerkit"]
+            reply.stdout = b"workers/file.py\0private.txt\0"
+        return reply
+
+    monkeypatch.setattr(subprocess, "run", with_hook)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    assert "private.txt" in capsys.readouterr().out
+    assert not any(c[:2] in (["git", "push"], ["gh", "pr"]) for c in calls)

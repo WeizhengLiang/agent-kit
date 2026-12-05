@@ -14,8 +14,8 @@ ENFORCED = BASE | {"enforced_by": ["guard.py"]}
 JUDGMENT = BASE | {"judgment": True, "review_by": "9999-12-31"}
 
 
-def table(*rows):
-    lines = ["schema = 1"]
+def table(*rows, schema=1):
+    lines = [f"schema = {schema}"]
     for row in rows:
         lines.append("[[rule]]")
         lines.extend(f"{key} = {json.dumps(value)}" for key, value in row.items())
@@ -44,7 +44,7 @@ def rejected(result, message):
 
 @pytest.mark.parametrize(("contents", "message"), [
     (table(ENFORCED).removeprefix("schema = 1\n"), "schema"),
-    (table(ENFORCED).replace("schema = 1", "schema = 2"), "schema"),
+    (table(ENFORCED).replace("schema = 1", "schema = 3"), "schema"),
     (table(ENFORCED).replace("schema = 1", "schema = true"), "schema"),
     ("unknown = 4\n" + table(ENFORCED), "unknown"),
     ("schema = 1", "[[rule]]"),
@@ -126,3 +126,13 @@ def test_five_judgments_pass_but_six_fail(check):
     result = check(table(enforced, *rows[:5]))
     assert result.returncode == 0, (result.stdout, result.stderr)
     rejected(check(table(enforced, *rows)), "maximum is 5")
+
+
+def test_v2_uses_enforcer_paths_or_a_written_judgment(check):
+    enforced = {k: v for k, v in ENFORCED.items() if k != "rule"}
+    judgment = JUDGMENT | {"id": "coordinator"}
+    result = check(table(enforced, judgment, schema=2))
+    assert result.returncode == 0, result.stdout
+    rejected(check(table(ENFORCED, schema=2)), "enforced_by")
+    rejected(check(table({k: v for k, v in judgment.items() if k != "rule"}, schema=2)), "rule")
+    rejected(check(table(enforced | {"enforced_by": ["missing.py"]}, schema=2)), "missing.py")

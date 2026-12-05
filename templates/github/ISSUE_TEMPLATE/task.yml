@@ -1,39 +1,43 @@
 name: Task
-description: One unit of work for one agent, one branch and one PR.
+description: Request a product change.
 body:
   - type: textarea
     id: goal
     attributes:
       label: Goal
-      description: What is wrong, or what we want. One or two sentences.
+      description: State the problem or desired outcome in one or two sentences.
     validations:
       required: true
   - type: textarea
     id: done
     attributes:
       label: Done check
-      description: Checks that pass or fail. "Make it better" is not a check.
+      description: Give a pass/fail condition.
     validations:
       required: true
   - type: textarea
     id: proof
     attributes:
       label: Proof to show
-      description: Command output, a screenshot, a stored value, or a before-and-after number.
+      placeholder: Output, screenshot, stored value or before/after measurement
   - type: textarea
     id: known
     attributes:
       label: What we know
-      description: Plan sections, files, symptoms, links.
+      placeholder: Plan sections, files, symptoms or links
   - type: textarea
     id: limits
     attributes:
-      label: Limits and allowed paths
-      description: Constraints, and the only paths this task may change.
+      label: Limits
+  - type: input
+    id: paths
+    attributes:
+      label: Allowed paths
+      placeholder: 'src/**, `docs/with spaces/**`'
     validations:
       required: true
   - type: input
     id: blocked
     attributes:
       label: Blocked by
-      description: Issue numbers that must merge first, or "none".
+      description: List issues that must merge first, or "none".

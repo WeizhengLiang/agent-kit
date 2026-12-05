@@ -7,8 +7,8 @@ import tomllib
 from datetime import date
 from pathlib import Path
 
-REQUIRED = {"id", "rule", "source"}
-FIELDS = REQUIRED | {"enforced_by", "judgment", "review_by"}
+REQUIRED = {"id", "source"}
+FIELDS = REQUIRED | {"rule", "enforced_by", "judgment", "review_by"}
 DATE = re.compile(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b")
 MAX_JUDGMENTS = 5
 
@@ -43,7 +43,7 @@ def repo_path_exists(root: Path, value: object) -> bool:
         return False
 
 
-def check_rule(row: dict, root: Path, today: date) -> None:
+def check_rule(row: dict, root: Path, today: date, schema: int = 1) -> None:
     unknown = row.keys() - FIELDS
     if unknown:
         raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
@@ -53,9 +53,12 @@ def check_rule(row: dict, root: Path, today: date) -> None:
 
     if not isinstance(row["id"], str) or not row["id"].strip():
         raise ValueError("id must be a non-empty string")
-    text = row["rule"]
-    if not isinstance(text, str) or not text.strip() or text.splitlines() != [text] or len(text) > 160:
-        raise ValueError("rule must be one non-empty line of at most 160 characters")
+    if schema == 1 or "enforced_by" not in row:
+        text = row.get("rule")
+        if not isinstance(text, str) or not text.strip() or text.splitlines() != [text] or len(text) > 160:
+            raise ValueError("rule must be one non-empty line of at most 160 characters")
+    elif "rule" in row:
+        raise ValueError("use enforced_by alone for an executable rule")
     if not has_incident(row["source"]):
         raise ValueError("source must include a YYYY-MM-DD date and an incident")
 
@@ -80,8 +83,8 @@ def check_rule(row: dict, root: Path, today: date) -> None:
 
 
 def check_table(data: dict, root: Path, today: date) -> None:
-    if type(data.get("schema")) is not int or data["schema"] != 1:
-        raise ValueError("schema must be the integer 1")
+    if type(data.get("schema")) is not int or data["schema"] not in (1, 2):
+        raise ValueError("schema must be the integer 1 or 2")
     unknown = data.keys() - {"schema", "rule"}
     if unknown:
         raise ValueError(f"unknown top-level fields: {', '.join(sorted(unknown))}")
@@ -95,7 +98,7 @@ def check_table(data: dict, root: Path, today: date) -> None:
         if not isinstance(row, dict):
             raise ValueError(f"entry {number} must be a [[rule]] table")
         try:
-            check_rule(row, root, today)
+            check_rule(row, root, today, data["schema"])
             if row["id"] in seen:
                 raise ValueError("duplicate id")
         except ValueError as exc:

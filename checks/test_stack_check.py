@@ -178,6 +178,15 @@ def test_vendored_skill_passes(tmp_path: Path):
     assert stack_check.check_tree(path.parent, [skill_row()]) == []
 
 
+@pytest.mark.parametrize("guide", ["AGENTS.md", "workers/CLAUDE.md", ".cursor/rules/worker.mdc", ".claude/rules/api/worker.md",
+                                   ".cursor/skills/team/SKILL.md"])
+def test_agent_guides_belong_in_skills(tmp_path, guide):
+    path = tmp_path / guide
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text("Read the task before starting.\n")
+    assert stack_check.check_tree(tmp_path, []) == [f"{guide}: move agent guidance to skills/<tool>/SKILL.md"]
+
+
 @pytest.mark.parametrize(
     ("name", "content", "mode"),
     [("hook.sh", "echo hi\n", 0o644), ("run", "#!/bin/sh\necho hi\n", 0o644), ("tool", "x\n", 0o755)],
