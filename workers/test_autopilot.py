@@ -1,0 +1,575 @@
+"""Exercise the queue, item workers and stop conditions without a GitHub login."""
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import autopilot as ap
+
+HEAD = "a" * 40
+BASE = "b" * 40
+COMMIT = "c" * 40
+REPO = "octo/project"
+URL = "https://github.com/" + REPO
+
+
+def labels(*names):
+    return [{"name": name} for name in names]
+
+
+def issue(n=1, paths="src/**", blocked="none", tags=("autopilot",)):
+    return dict(number=n, title=f"Task {n}", body=f"### Done check\nMust work {n}.\n"
+                f"### Allowed paths\n{paths}\n### Blocked by\n{blocked}", state="OPEN",
+                labels=labels(*tags), url=f"{URL}/issues/{n}")
+
+
+def pr(n=20, closes=1, **fields):
+    return dict(dict(number=n, state="OPEN", baseRefName="main", headRefName=f"topic-{n}",
+                     headRefOid=HEAD, baseRefOid=BASE, labels=[], statusCheckRollup=[], isCrossRepository=False,
+                     mergeStateStatus="CLEAN", mergeable="MERGEABLE", isDraft=False,
+                     url=f"{URL}/pull/{n}", closingIssuesReferences=[
+                         {"number": closes, "url": f"{URL}/issues/{closes}"}]), **fields)
+
+
+def check(status="completed", conclusion="success", head=HEAD):
+    return dict(head_sha=head, name="unit", id=456, status=status, conclusion=conclusion,
+                details_url=f"{URL}/actions/runs/123/job/456")
+
+
+def inline_job(job, scratch):
+    code = ap.worker(job, scratch)
+    return SimpleNamespace(poll=lambda: code)
+
+
+class World:
+    def __init__(self, tmp, monkeypatch):
+        self.repo = tmp / "project"
+        self.repo.mkdir()
+        self.issues = [issue()]
+        self.prs = [pr()]
+        self.checks = [check()]
+        self.worktrees = ""
+        self.calls = []
+        self.prompts = []
+        self.verdict = {"verdict": "approve", "findings": []}
+        self.after_review = lambda: None
+        self.after_fix = lambda: None
+        self.staged = b"src/change\0"
+        self.committed = self.staged
+        self.local_commits = set()
+        self.resolved = False
+        self.conflicts = b"src/change\0"
+        self.declared = set()
+        self.clock = 0.
+        monkeypatch.setattr(subprocess, "run", self.run)
+
+    def run(self, cmd, **kw):
+        cmd = list(map(str, cmd))
+        self.calls.append(cmd)
+        out = ""
+        rc = 0
+        if cmd[0] == "gh":
+            if cmd[1:3] == ["repo", "view"]:
+                out = dict(nameWithOwner=REPO, url=URL)
+            elif cmd[1:3] == ["issue", "list"]:
+                out = [i for i in self.issues if i["state"] == "OPEN"]
+            elif cmd[1:3] == ["pr", "list"]:
+                out = [p for p in self.prs if p["state"] == "OPEN"]
+            elif cmd[1:3] in (["issue", "view"], ["pr", "view"]):
+                items = self.issues if cmd[1] == "issue" else self.prs
+                out = next(i for i in items if str(i["number"]) == cmd[3])
+            elif cmd[1:3] == ["label", "list"]:
+                out = labels(*self.declared)
+            elif cmd[1:3] == ["label", "create"]:
+                self.declared.add(cmd[3])
+            elif cmd[2:3] == ["edit"]:
+                items = self.issues if cmd[1] == "issue" else self.prs
+                item = next(i for i in items if str(i["number"]) == cmd[3])
+                name = cmd[cmd.index("--add-label") + 1]
+                assert name in self.declared
+                item["labels"].extend(labels(name))
+            elif cmd[1:3] == ["pr", "update-branch"]:
+                rc = int(self.prs[0]["mergeable"] == "CONFLICTING")
+            elif cmd[1:3] == ["pr", "merge"]:
+                assert cmd[cmd.index("--match-head-commit") + 1] == self.prs[0]["headRefOid"]
+                self.prs[0]["state"] = "MERGED"
+                self.issues[0]["state"] = "CLOSED"
+            elif cmd[1:3] == ["run", "view"]:
+                assert "456" in cmd and "--log-failed" in cmd
+                out = "unit: assertion failed in parser"
+            elif cmd[1] == "api" and "check-runs" in " ".join(cmd):
+                assert HEAD in " ".join(cmd)
+                out = [{"check_runs": self.checks}]
+            elif cmd[1:3] == ["pr", "create"]:
+                self.prs.append(pr())
+                out = self.prs[-1]["url"]
+            else:
+                pytest.fail(f"unexpected gh command {cmd}")
+        elif cmd[0] == "git":
+            if cmd[1:3] == ["worktree", "list"]:
+                out = self.worktrees
+            elif cmd[1:3] == ["worktree", "add"]:
+                Path(cmd[-2]).mkdir(parents=True)
+            elif cmd[1:3] == ["remote", "get-url"]:
+                out = URL + ".git"
+            elif cmd[1] == "clone":
+                (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
+            elif cmd[1] == "rev-parse":
+                refs = [v for v in cmd[2:] if not v.startswith("-")]
+                def resolve(ref):
+                    if ref.startswith(("main", "origin/main", "MERGE_HEAD")):
+                        return BASE
+                    if ref.startswith(("HEAD", "FETCH_HEAD")) and kw["cwd"] in self.local_commits:
+                        return COMMIT
+                    return HEAD
+                out = "\n".join(map(resolve, refs)) + "\n"
+            elif cmd[1] == "branch":
+                out = self.prs[0]["headRefName"] if self.prs else "1-task-1"
+            elif cmd[1] == "diff" and "-z" in cmd:
+                if "--diff-filter=U" in cmd:
+                    out = b"" if self.resolved else self.conflicts
+                else:
+                    out = self.staged if "--cached" in cmd else self.committed
+            elif cmd[1] == "diff":
+                out = "+ implementation in this PR"
+            elif cmd[1] == "commit":
+                self.local_commits.add(kw["cwd"])
+            elif cmd[1] == "merge":
+                self.resolved = False
+                rc = 1
+            elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch"}:
+                pytest.fail(f"unexpected git command {cmd}")
+        elif cmd[0] in {"codex", "claude"}:
+            env = kw["env"]
+            assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
+            assert Path(env["GH_CONFIG_DIR"]).is_dir()
+            if cmd[0] == "codex" and "review" in cmd:
+                option = next(v for v in cmd if v.startswith("developer_instructions="))
+                instruction = json.loads(option.split("=", 1)[1])
+                prompt = Path(instruction.split("instructions in ", 1)[1]).read_text()
+            else:
+                prompt = kw["input"]
+            self.prompts.append(prompt)
+            if "review" in cmd or cmd[0] == "claude":
+                if cmd[0] == "codex":
+                    assert cmd[cmd.index("--base") + 1] == "main" and "read-only" in cmd
+                else:
+                    tools = cmd[cmd.index("--tools") + 1]
+                    assert set(tools.split(",")) <= {"Read", "Grep", "Glob"}
+                out = json.dumps(self.verdict)
+                self.after_review()
+            else:
+                out = "fixed"
+                self.resolved = True
+                self.after_fix()
+            if "-o" in cmd:
+                Path(cmd[cmd.index("-o") + 1]).write_text(out)
+        elif cmd[:3] == ["uv", "cache", "dir"]:
+            out = "/tmp/cache"
+        else:
+            pytest.fail(f"unexpected command {cmd}")
+        if isinstance(out, (dict, list)):
+            out = json.dumps(out)
+        if not kw.get("text", False) and isinstance(out, str):
+            out = out.encode()
+        if rc and kw.get("check"):
+            raise subprocess.CalledProcessError(rc, cmd, stderr="merge conflict")
+        return subprocess.CompletedProcess(cmd, rc, out, "merge conflict" if rc else "")
+
+    def has(self, *prefix):
+        return any(cmd[:len(prefix)] == list(prefix) for cmd in self.calls)
+
+    def dry(self, *more):
+        return ap.main(["--repo", str(self.repo), "--dry-run", *more])
+
+    def execute(self):
+        """Use the normal scheduler, running its item jobs inline for deterministic timing."""
+        return ap.main(["--repo", str(self.repo), "--interval", "1"], start_job=inline_job)
+
+    def rows(self):
+        logs = self.repo.parent / "project-wt" / "logs"
+        return [line.split("\t") for path in logs.glob("*.tsv") for line in path.read_text().splitlines()]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    monkeypatch.setenv("GH_TOKEN", "owner")
+    monkeypatch.setenv("GITHUB_TOKEN", "owner")
+    monkeypatch.setattr(ap, "monotonic", lambda: w.clock)
+    monkeypatch.setattr(ap, "sleep", lambda s: setattr(w, "clock", w.clock + s))
+    return w
+
+
+def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys):
+    world.issues = [issue(1), issue(2, "src/x"), issue(3, "docs/", "#90, #91"),
+                    issue(4, "doc.md", "#90"), issue(5, "x", tags=()),
+                    issue(6, "y", tags=("autopilot", "needs-owner")), issue(7, "z"),
+                    issue(8, "a"), issue(9, "a/x"), issue(10, "b"), issue(90), issue(91, tags=())]
+    world.issues[-2]["state"] = "CLOSED"
+    world.worktrees = "worktree /tmp/elsewhere\nbranch refs/heads/8-task-8\n\n"
+    world.prs = [pr(closes=7, labels=labels("needs-owner"))]
+    assert world.dry() == 0
+    rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
+    launched = [r[1] for r in rows if len(r) == 5 and r[2] == "launch"]
+    assert launched == ["issue#1", "issue#4"]  # the existing worker occupies the third slot
+    reads = {("repo", "view"), ("issue", "list"), ("pr", "list"), ("issue", "view"),
+             ("pr", "view"), ("label", "list")}
+    assert all((c[0] == "gh" and tuple(c[1:3]) in reads) or
+               (c[0] == "git" and c[1:3] in (["worktree", "list"], ["remote", "get-url"]))
+               for c in world.calls)
+    assert list(world.repo.parent.iterdir()) == [world.repo]
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_review_to_merge_on_reviewed_head(world, reviewer):
+    rc = ap.main(["--repo", str(world.repo), "--interval", "1", "--reviewer", reviewer],
+                 start_job=inline_job)
+    assert rc == 0 and world.has("gh", "pr", "merge")
+    assert len(world.prompts) == 1 and "Must work 1" in world.prompts[0]
+    assert world.has(reviewer) and not any("--admin" in cmd for cmd in world.calls)
+    assert all(len(r) == 5 and r[4] for r in world.rows())
+    assert any(r[2] == "merge" and HEAD in " ".join(r) for r in world.rows())
+
+
+@pytest.mark.parametrize("change", ["head", "owner"])
+def test_review_becomes_stale(world, change):
+    def change_queue():
+        if change == "head":
+            world.prs[0]["headRefOid"] = COMMIT
+        else:
+            world.issues[0]["labels"].extend(labels("needs-owner"))
+    world.after_review = change_queue
+    ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0002"], start_job=inline_job)
+    assert not world.has("gh", "pr", "merge")
+
+
+@pytest.mark.parametrize("kind", ["changes", "ci", "conflict"])
+def test_fix_round_gets_item_evidence_and_pushes_only_scoped_changes(world, kind):
+    if kind == "changes":
+        world.verdict = {"verdict": "changes", "findings": ["handle the empty list"]}
+        evidence = "handle the empty list"
+    elif kind == "ci":
+        world.checks = [check(conclusion="failure")]
+        evidence = "assertion failed in parser"
+    else:
+        world.prs[0].update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+        evidence = "conflict"
+    # Stop the test queue after the first completed round.
+    original = world.run
+    def run(cmd, **kw):
+        result = original(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(subprocess, "run", run)
+        world.execute()
+    assert world.has("git", "push") and not world.has("gh", "pr", "merge")
+    assert "autopilot-fix-1" in [x["name"] for x in world.prs[0]["labels"]]
+    assert "Must work 1" in world.prompts[-1] and evidence in world.prompts[-1]
+    assert any("refs/heads/topic-20" in c[-1] for c in world.calls if c[:2] == ["git", "push"])
+    assert not any("--admin" in c for c in world.calls)
+    if kind == "conflict":
+        assert world.has("gh", "pr", "update-branch") and world.has("git", "merge")
+
+
+@pytest.mark.parametrize("fault", ["staged", "committed", "owner"])
+def test_fix_cannot_publish_after_scope_or_owner_change(world, fault):
+    world.checks = [check(conclusion="failure")]
+    if fault == "owner":
+        world.after_fix = lambda: world.prs[0]["labels"].extend(labels("needs-owner"))
+    else:
+        setattr(world, fault, b"private.txt\0")
+    world.execute()
+    assert not world.has("git", "push") and not world.has("gh", "pr", "merge")
+
+
+def test_round_limit_marks_both_items_even_after_restart(world):
+    world.prs[0]["labels"] = labels("autopilot-fix-2")
+    assert world.execute() == 0
+    assert all("needs-owner" in [x["name"] for x in i["labels"]]
+               for i in [world.issues[0], world.prs[0]])
+    assert not world.prompts
+
+
+def test_empty_ticks_and_distinct_run_logs(world):
+    world.prs = world.issues = []
+    for _ in range(2):
+        assert world.execute() == 0
+    assert sum(c[:3] == ["gh", "pr", "list"] for c in world.calls) == 4
+    assert len(list((world.repo.parent / "project-wt/logs").glob("autopilot-*.tsv"))) == 2
+    assert {"autopilot", "needs-owner"} <= world.declared
+
+
+def test_three_consecutive_failures_stop(world, monkeypatch):
+    def offline(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "list"]:
+            world.calls.append(cmd)
+            raise subprocess.CalledProcessError(1, cmd, stderr="offline")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", offline)
+    assert world.execute() == 1
+    assert sum(c[:3] == ["gh", "pr", "list"] for c in world.calls) == 3
+
+
+def test_deadline_while_waiting_for_ci(world):
+    world.checks = [check(status="in_progress", conclusion=None)]
+    assert ap.main(["--repo", str(world.repo), "--hours", "0.001", "--interval", "2"],
+                   start_job=inline_job) == 0
+    assert world.clock == pytest.approx(3.6) and not world.prompts
+    assert any("time limit" in r[3] for r in world.rows())
+
+
+def test_ready_launch_goes_through_existing_launcher(world):
+    world.prs = []
+    assert world.execute() == 0
+    assert world.has("git", "worktree", "add") and world.has("gh", "pr", "create")
+    assert "Issue #1: Task 1" in world.prompts[0]
+    assert world.has("git", "push", "-q", "-u", "origin", "1-task-1")
+
+
+def test_head_race_inside_merge_helper_refuses_publication(world, monkeypatch):
+    def moved(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "view"] and cmd[-1] == "headRefOid":
+            world.prs[0]["headRefOid"] = COMMIT
+        if cmd[1:2] == ["api"] and COMMIT in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"check_runs": [check(head=COMMIT)]}]))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", moved)
+    ap.main(["--repo", str(world.repo), "--hours", "0.0002"], start_job=inline_job)
+    assert world.prs[0]["headRefOid"] == COMMIT and not world.has("gh", "pr", "merge")
+    assert any("different head" in r[3] for r in world.rows())
+
+
+def test_dry_prs_plan_fix_review_update_and_owner_without_writes(world, capsys):
+    world.issues = [issue(n, f"file-{n}") for n in range(1, 6)]
+    world.prs = [pr(20), pr(21, 2, mergeStateStatus="BEHIND"),
+                 pr(22, 3, labels=labels("autopilot-fix-2")), pr(23, 4, headRefName="main"),
+                 pr(24, 5, labels=labels("needs-owner"))]
+    assert world.dry() == 0
+    rows = capsys.readouterr().out
+    assert all(v in rows for v in ["pr#20\treview", "pr#21\tupdate", "pr#22\tneeds-owner",
+                                   "pr#23\tskip", "pr#24\tskip"])
+    world.checks = [check(conclusion="failure")]
+    assert world.dry() == 0
+    assert "pr#20\tfix" in capsys.readouterr().out
+    assert not world.prompts and not world.declared
+    assert all(c[0] == "gh" and c[1] == "api" or
+               c[0] == "gh" and c[2] in {"list", "view"} or
+               c[:3] in (["git", "worktree", "list"], ["git", "remote", "get-url"])
+               for c in world.calls)
+    assert list(world.repo.parent.iterdir()) == [world.repo]
+
+
+def test_partial_escalation_retries_only_the_missing_label(world):
+    world.prs[0]["labels"] = labels("autopilot-fix-2", "needs-owner")
+    assert world.execute() == 0
+    assert world.has("gh", "issue", "edit") and not world.has("gh", "pr", "edit")
+    assert not world.prompts
+
+
+def test_conflict_outside_allowed_paths_never_reaches_worker(world):
+    world.prs[0].update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    world.conflicts = b"other/file\0"
+    assert world.execute() == 1
+    assert not world.prompts and not world.has("git", "push")
+
+
+def test_behind_success_does_not_start_a_conflict_worker(world, monkeypatch):
+    world.prs[0]["mergeStateStatus"] = "BEHIND"
+    def update(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:3] == ["gh", "pr", "update-branch"]:
+            world.prs[0]["mergeStateStatus"] = "CLEAN"
+        return result
+    monkeypatch.setattr(subprocess, "run", update)
+    assert world.execute() == 0
+    assert world.has("gh", "pr", "update-branch") and world.has("gh", "pr", "merge")
+    assert not world.has("git", "push") and len(world.prompts) == 1
+
+
+def test_invalid_verdict_stops_without_a_merge(world):
+    world.verdict = {"verdict": "approve"}
+    assert world.execute() == 1
+    assert len(world.prompts) == 3 and not world.has("gh", "pr", "merge")
+
+
+def test_stale_ci_alone_cannot_start_review(world, capsys):
+    world.checks = [check(head=BASE)]
+    assert world.dry() == 0
+    assert "pr#20\twait" in capsys.readouterr().out
+    assert not world.prompts
+
+
+def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch):
+    def rendered(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if "review" in cmd:
+            file = Path(cmd[cmd.index("-o") + 1])
+            file.write_text(file.read_text() + "\n\nReview comment:\n\n- Fix empty input")
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    monkeypatch.setattr(subprocess, "run", rendered)
+    assert world.execute() == 0
+    assert world.has("git", "push") and not world.has("gh", "pr", "merge")
+    assert "Fix empty input" in world.prompts[-1]
+
+
+def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
+    """Run both coordinator and item interpreter with only fake executables on PATH."""
+    import os
+    import sys
+
+    repo = tmp_path / "project"
+    repo.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check()]}]}.items():
+        (tmp_path / name).write_text(json.dumps(value))
+    fake = bin_dir / "command"
+    fake.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ["FIXTURE"])
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (root / "commands").open("a") as log:
+    log.write(json.dumps([tool, *args]) + "\\n")
+def data(name):
+    return json.loads((root / name).read_text())
+if tool == "git":
+    if args[:2] == ["remote", "get-url"]:
+        print("https://github.com/octo/project.git")
+    elif args[0] == "clone":
+        (Path(args[-1]) / ".git").mkdir(parents=True)
+    elif args[0] == "rev-parse":
+        print("a" * 40 + "\\n" + "b" * 40)
+    else:
+        assert args[0] in {"worktree", "fetch", "checkout"}
+elif tool == "gh":
+    if args[0] == "api":
+        print(json.dumps(data("checks")))
+    elif args[:2] == ["pr", "merge"]:
+        assert args[args.index("--match-head-commit") + 1] == "a" * 40
+        (root / "merged").touch()
+    elif args[:2] == ["repo", "view"]:
+        print('{"url":"https://github.com/octo/project","nameWithOwner":"octo/project"}')
+    elif args[:2] == ["label", "create"]:
+        pass
+    elif args[1] == "list":
+        if args[0] == "pr" and (root / "reviewing").exists():
+            (root / "polled-during-review").touch()
+        items = [] if args[0] == "label" or (root / "merged").exists() else [data(args[0])]
+        print(json.dumps(items))
+    elif args[1] == "view":
+        print(json.dumps(data(args[0])))
+    else:
+        raise AssertionError(args)
+elif tool == "codex":
+    assert "read-only" in args and "review" in args and "GH_TOKEN" not in os.environ
+    (root / "reviewing").touch()
+    deadline = time.monotonic() + 5
+    while not (root / "polled-during-review").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (root / "polled-during-review").exists()
+    Path(args[args.index("-o") + 1]).write_text('{"verdict":"approve","findings":[]}')
+else:
+    raise AssertionError(tool)
+''')
+    fake.chmod(0o755)
+    for name in ("git", "gh", "codex", "claude"):
+        (bin_dir / name).symlink_to(fake)
+    env = dict(os.environ, PATH=str(bin_dir), FIXTURE=str(tmp_path), GH_TOKEN="test")
+    result = subprocess.run([sys.executable, ap.__file__, "--repo", str(repo), "--interval", "0.02",
+                             "--hours", "0.01"], env=env, text=True, capture_output=True, timeout=15)
+    logs = repo.parent / "project-wt/logs"
+    rows = next(logs.glob("*.tsv")).read_text()
+    assert result.returncode == 0, (result.stderr, rows)
+    calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
+    assert sum(c[0] == "codex" for c in calls) == 1
+    assert (tmp_path / "merged").exists() and "two empty ticks" in rows
+    assert not list(logs.glob("item-*"))
+
+
+def test_second_failed_fix_escalates_instead_of_running_a_third_worker(world):
+    world.checks = [check(conclusion="failure")]
+    world.staged = b"outside\0"
+    assert world.execute() == 0
+    assert len(world.prompts) == 2 and not world.has("git", "push")
+    assert all("needs-owner" in ap.tags(item) for item in (world.prs[0], world.issues[0]))
+
+
+def test_fork_fix_publishes_to_the_pr_branch_in_its_own_repository(world, monkeypatch):
+    world.prs[0]["isCrossRepository"] = True
+    world.checks = [check(conclusion="failure")]
+    fork = "https://github.com/fork/project.git"
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "api", f"repos/{REPO}/pulls/20"]:
+            out = {"head": {"sha": HEAD, "ref": "topic-20", "repo": {"clone_url": fork}}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(out))
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert world.has("git", "push", fork, f"{COMMIT}:refs/heads/topic-20")
+
+
+def test_deadline_reaps_an_active_item_process(world):
+    import sys
+    children = []
+    def start(job, scratch):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 start_new_session=True)
+        children.append(child)
+        return child
+    try:
+        assert ap.main(["--repo", str(world.repo), "--hours", "0.001", "--interval", "1"],
+                       start_job=start) == 0
+        assert len(children) == 1 and children[0].returncode is not None
+        assert world.clock == pytest.approx(3.6)
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+
+
+def test_owner_can_pause_an_issue_worker_before_publication(world):
+    world.prs = []
+    world.after_fix = lambda: world.issues[0]["labels"].extend(labels("needs-owner"))
+    assert world.execute() == 0
+    assert world.has("codex", "exec")
+    assert not any(world.has("git", action) for action in ["commit", "push"])
+    assert not world.has("gh", "pr", "create")
+
+
+def test_unapproved_items_stay_idle_with_spare_capacity(world):
+    world.issues = [issue(1, tags=()), issue(2, tags=("needs-owner", "autopilot")), issue(3)]
+    world.prs = [pr(20, 1), pr(21, 2), pr(22, 3, labels=labels("needs-owner"))]
+    assert world.execute() == 0
+    assert not world.prompts and not world.has("git", "fetch")
+    assert not world.has("gh", "pr", "edit") and not world.has("gh", "issue", "edit")
+
+
+@pytest.mark.parametrize(("state", "action"), [("PENDING", "wait"), ("FAILURE", "fix")])
+def test_commit_status_can_veto_green_check_runs(world, capsys, state, action):
+    world.prs[0]["statusCheckRollup"] = [{"__typename": "StatusContext", "context": "integration",
+                                         "state": state, "targetUrl": "https://ci.example/job/1"}]
+    assert world.dry() == 0
+    assert f"pr#20\t{action}" in capsys.readouterr().out
+
+
+def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
+    world.prs = []
+    world.issues = [issue(1, "src/changed.py"), issue(2, "docs/**"), issue(3, "other"),
+                    issue(9, "src/**")]
+    world.worktrees = "worktree /tmp/existing\nbranch refs/heads/9-task-9\n\n"
+    assert world.dry("--max-workers", "2") == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split("\t")[1] for line in lines if "\tlaunch\t" in line] == ["issue#2"]
+    assert any("overlaps #9" in line for line in lines)
