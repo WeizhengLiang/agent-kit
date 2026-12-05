@@ -13,6 +13,7 @@ from test_setup_codex_home import break_worker_home, ready_worker_home, write_te
 HEAD = "a" * 40
 BASE = "b" * 40
 COMMIT = "c" * 40
+SECOND_COMMIT = "d" * 40
 REPO = "octo/project"
 URL = "https://github.com/" + REPO
 
@@ -61,12 +62,16 @@ class World:
         self.after_fix = lambda: None
         self.staged = b"src/change\0"
         self.committed = self.staged
-        self.local_commits = set()
+        self.local_commits = {}
         self.resolved = False
         self.conflicts = b"src/change\0"
         self.declared = set()
         self.clock = 0.
         monkeypatch.setattr(subprocess, "run", self.run)
+
+    def advance_head(self, head):
+        self.prs[0]["headRefOid"] = head
+        self.checks = [check(head=head)]
 
     def run(self, cmd, **kw):
         cmd = list(map(str, cmd))
@@ -95,6 +100,9 @@ class World:
                 item["labels"].extend(labels(name))
             elif cmd[1:3] == ["pr", "update-branch"]:
                 rc = int(self.prs[0]["mergeable"] == "CONFLICTING")
+                if not rc:
+                    self.prs[0]["mergeStateStatus"] = "CLEAN"
+                    self.advance_head(COMMIT)
             elif cmd[1:3] == ["pr", "merge"]:
                 assert cmd[cmd.index("--match-head-commit") + 1] == self.prs[0]["headRefOid"]
                 self.prs[0]["state"] = "MERGED"
@@ -103,7 +111,7 @@ class World:
                 assert "456" in cmd and "--log-failed" in cmd
                 out = "unit: assertion failed in parser"
             elif cmd[1] == "api" and "check-runs" in " ".join(cmd):
-                assert HEAD in " ".join(cmd)
+                assert any(cmd[2].endswith(f"/commits/{p['headRefOid']}/check-runs") for p in self.prs)
                 out = [{"check_runs": self.checks}]
             elif cmd[1:3] == ["pr", "create"]:
                 self.prs.append(pr())
@@ -126,10 +134,9 @@ class World:
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):
                     if ref.startswith(("main", "origin/main", "MERGE_HEAD")):
-                        return BASE
-                    if ref.startswith(("HEAD", "FETCH_HEAD")) and kw["cwd"] in self.local_commits:
-                        return COMMIT
-                    return HEAD
+                        return self.prs[0]["baseRefOid"] if self.prs else BASE
+                    head = self.prs[0]["headRefOid"] if self.prs else HEAD
+                    return self.local_commits.get(kw["cwd"], head)
                 out = "\n".join(map(resolve, refs)) + "\n"
             elif cmd[1] == "branch":
                 out = self.prs[0]["headRefName"] if self.prs else "1-task-1"
@@ -141,7 +148,9 @@ class World:
             elif cmd[1] == "diff":
                 out = "+ implementation in this PR"
             elif cmd[1] == "commit":
-                self.local_commits.add(kw["cwd"])
+                self.local_commits[kw["cwd"]] = SECOND_COMMIT if self.local_commits else COMMIT
+            elif cmd[1] == "push" and self.prs:
+                self.advance_head(cmd[-1].split(":")[0])
             elif cmd[1] == "merge":
                 self.resolved = False
                 rc = 1
@@ -236,9 +245,20 @@ def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home
     world.verdict = {"verdict": "changes", "findings": ["fix parser"]}
     world.after_review = (ready_worker_home / "auth.json").unlink
     assert world.execute() == 1
-    assert len(world.prompts) == 1 and ap.tags(world.prs[0]) == {"autopilot-review-1"}
+    assert len(world.prompts) == 1 and not ap.tags(world.prs[0])
     output = capsys.readouterr()
     assert "codex login" in output.out + output.err
+
+
+def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_home, monkeypatch):
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "diff"]:
+            (ready_worker_home / "auth.json").unlink()
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "claude") == 1
+    assert not world.prompts and not ap.tags(world.prs[0])
 
 
 def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker_home):
@@ -266,6 +286,7 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
 def test_review_to_merge_on_reviewed_head(world, reviewer):
     rc = world.execute("--reviewer", reviewer)
     assert rc == 0 and world.has("gh", "pr", "merge")
+    assert not ap.tags(world.prs[0])
     assert len(world.prompts) == 1 and "Must work 1" in world.prompts[0]
     assert world.has(reviewer) and not any("--admin" in cmd for cmd in world.calls)
     assert all(len(r) == 5 and r[4] for r in world.rows())
@@ -349,10 +370,11 @@ def test_fix_cannot_publish_after_scope_or_owner_change(world, fault):
 
 
 @pytest.mark.parametrize(("last_attempt", "pause_issue"), [
-    ("autopilot-fix-2", True), ("autopilot-review-2", False),
+    ("autopilot-fix-2", True), ("autopilot-invalid-review-2", False),
 ])
 def test_exhausted_pr_is_paused_after_restart(world, last_attempt, pause_issue):
     world.prs[0]["labels"] = labels(last_attempt)
+    world.checks = [check(conclusion="failure")]
     assert world.execute() == 0
     assert "needs-owner" in ap.tags(world.prs[0])
     assert ("needs-owner" in ap.tags(world.issues[0])) == pause_issue
@@ -411,7 +433,7 @@ def test_head_race_inside_merge_helper_refuses_publication(world, monkeypatch):
 def test_dry_prs_plan_fix_review_update_and_owner_without_writes(world, capsys):
     world.issues = [issue(n, f"file-{n}") for n in range(1, 6)]
     world.prs = [pr(20), pr(21, 2, mergeStateStatus="BEHIND"),
-                 pr(22, 3, labels=labels("autopilot-fix-2")), pr(23, 4, headRefName="main"),
+                 pr(22, 3, labels=labels("autopilot-invalid-review-2")), pr(23, 4, headRefName="main"),
                  pr(24, 5, labels=labels("needs-owner"))]
     assert world.dry() == 0
     rows = capsys.readouterr().out
@@ -435,6 +457,17 @@ def test_partial_escalation_retries_only_the_missing_label(world):
     assert not world.prompts
 
 
+def test_cleared_review_limit_allows_review_after_last_fix(world):
+    pull = world.prs[0]
+    pull["labels"] = labels("autopilot-fix-2", "autopilot-invalid-review-2")
+    def start(job, scratch):
+        if job.action == "needs-owner":
+            pull["labels"] = labels("autopilot-fix-2")
+        return inline_job(job, scratch)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    assert pull["state"] == "MERGED" and ap.tags(pull) == {"autopilot-fix-2"}
+
+
 def test_conflict_outside_allowed_paths_never_reaches_worker(world):
     world.prs[0].update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
     world.conflicts = b"other/file\0"
@@ -442,17 +475,39 @@ def test_conflict_outside_allowed_paths_never_reaches_worker(world):
     assert not world.prompts and not world.has("git", "push")
 
 
-def test_behind_success_does_not_start_a_conflict_worker(world, monkeypatch):
-    world.prs[0]["mergeStateStatus"] = "BEHIND"
-    def update(cmd, **kw):
-        result = world.run(cmd, **kw)
-        if cmd[:3] == ["gh", "pr", "update-branch"]:
-            world.prs[0]["mergeStateStatus"] = "CLEAN"
-        return result
-    monkeypatch.setattr(subprocess, "run", update)
+@pytest.mark.parametrize("legacy", [("autopilot-review-1",), ("autopilot-review-1", "autopilot-review-2")])
+def test_approved_pr_that_falls_behind_updates_and_merges(world, legacy):
+    pull = world.prs[0]
+    pull["labels"] = labels(*legacy)
+    def advance_main():
+        if pull["headRefOid"] == HEAD:
+            pull.update(baseRefOid="e" * 40, mergeStateStatus="BEHIND")
+    world.after_review = advance_main
     assert world.execute() == 0
-    assert world.has("gh", "pr", "update-branch") and world.has("gh", "pr", "merge")
-    assert not world.has("git", "push") and len(world.prompts) == 1
+    assert [r[2] for r in world.rows() if r[2] in {"review", "updated", "merge"}] == [
+        "review", "updated", "review", "merge"]
+    assert len(world.prompts) == 2 and COMMIT in world.prompts[1]
+    assert pull["state"] == "MERGED" and ap.tags(pull) == set(legacy)
+    assert not world.has("git", "push")
+
+
+@pytest.mark.parametrize("last_verdict", ["approve", "changes"])
+def test_review_after_two_successful_fixes(world, last_verdict):
+    pull = world.prs[0]
+    world.verdict = {"verdict": "changes", "findings": ["fix parser"]}
+    def finish_fix():
+        if "autopilot-fix-2" in ap.tags(pull):
+            world.verdict = {"verdict": last_verdict, "findings": []}
+    world.after_fix = finish_fix
+    assert world.execute() == 0
+    assert [r[2] for r in world.rows() if r[2] in {"review", "push"}] == [
+        "review", "push", "review", "push", "review"]
+    assert len(world.prompts) == 5 and SECOND_COMMIT in world.prompts[-1]
+    if last_verdict == "approve":
+        assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS)
+    else:
+        assert pull["state"] == "OPEN" and "needs-owner" in ap.tags(pull)
+        assert "needs-owner" in ap.tags(world.issues[0])
 
 
 APPROVAL = '{"verdict":"approve","findings":[{"severity":"info","message":"Check CI."}]}'
@@ -488,10 +543,13 @@ def test_claude_requires_a_valid_structured_field(fields):
 @pytest.mark.parametrize("reviewer", ["claude", "codex"])
 def test_two_invalid_reviews_pause_the_pr_across_restarts(world, reviewer):
     world.verdict = {"verdict": "approve"}  # missing required findings
+    world.after_review = lambda: world.advance_head(COMMIT)
     world.execute("--reviewer", reviewer, "--hours", "0.0002")
-    assert len(world.prompts) == 1 and "needs-owner" not in ap.tags(world.prs[0])
+    assert len(world.prompts) == 1 and ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"}
     assert world.execute("--reviewer", reviewer) == 0
     assert len(world.prompts) == 2 and "needs-owner" in ap.tags(world.prs[0])
+    assert "autopilot-invalid-review-2" in ap.tags(world.prs[0])
+    assert "needs-owner" not in ap.tags(world.issues[0])
     assert not world.has("gh", "pr", "merge") and not world.has("git", "push")
 
 
@@ -500,7 +558,22 @@ def test_valid_second_review_can_merge(world):
     world.after_review = lambda: setattr(world, "verdict", json.loads(APPROVAL))
     assert world.execute("--reviewer", "claude") == 0
     assert len(world.prompts) == 2 and world.has("gh", "pr", "merge")
-    assert "needs-owner" not in ap.tags(world.prs[0])
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"}
+
+
+@pytest.mark.parametrize("failure", ["nonzero-exit", "missing-output"])
+def test_reviewer_without_output_uses_invalid_verdict_budget(world, monkeypatch, failure):
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if "review" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).unlink()
+            if failure == "nonzero-exit":
+                raise subprocess.CalledProcessError(1, cmd)
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert len(world.prompts) == 2
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1", "autopilot-invalid-review-2", "needs-owner"}
 
 
 def test_stale_ci_alone_cannot_start_review(world, capsys):
