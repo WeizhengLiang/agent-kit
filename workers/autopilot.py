@@ -241,7 +241,7 @@ class Job:
             instruction.write_text(prompt + "\nIn the native Codex review format, put the verdict JSON "
                                    "alone in overall_explanation.", encoding="utf-8")
             result = scratch / "verdict.json"
-            cmd = ["codex", "exec", "-s", "read-only", "--ignore-user-config", "review", "--base", "main", "--ephemeral",
+            cmd = ["codex", "exec", "-s", "read-only", "review", "--base", "main", "--ephemeral",
                    "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
                    "-o", str(result)]
             run(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, timeout=launcher.TIMEOUT_S)
@@ -368,9 +368,7 @@ class Job:
         self.checkout(wt)
         gh_config = scratch / "gh"
         gh_config.mkdir()
-        env = dict(os.environ, GH_CONFIG_DIR=str(gh_config))
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-            env.pop(name, None)
+        env = launcher.worker_env(gh_config)
         if self.action == "review":
             verdict = self.review(wt, env, scratch)
             self.live()

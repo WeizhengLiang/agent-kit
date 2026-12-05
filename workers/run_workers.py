@@ -29,6 +29,11 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+if __package__:
+    from .setup_codex_home import worker_home
+else:
+    from setup_codex_home import worker_home
+
 HEADER = """Read any documents the issue names. Edit only its allowed paths.
 Do not seek GitHub access, commit, push, merge or open pull requests.
 Write tests first where practical. Run the project's tests and lint if available.
@@ -69,6 +74,13 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("text", True)
     return subprocess.run(cmd, capture_output=True, **kw)
+
+
+def worker_env(gh_config: str | Path) -> dict[str, str]:
+    env = dict(os.environ, CODEX_HOME=str(worker_home()), GH_CONFIG_DIR=str(gh_config))
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        env.pop(key, None)
+    return env
 
 
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
@@ -202,11 +214,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     text = brief(n, issue["title"], issue["body"], pstack)
     (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
     with TemporaryDirectory(prefix="worker-gh-") as gh_config, log.open("w", encoding="utf-8") as out:
-        env = os.environ.copy()
-        env["GH_CONFIG_DIR"] = gh_config
-        env.pop("GH_TOKEN", None)
-        env.pop("GITHUB_TOKEN", None)
-        done = subprocess.run(codex, env=env, input=text, stdout=out, stderr=subprocess.STDOUT,
+        done = subprocess.run(codex, env=worker_env(gh_config), input=text, stdout=out, stderr=subprocess.STDOUT,
                               text=True, timeout=TIMEOUT_S)
     if done.returncode != 0:
         return f"#{n}: codex exited {done.returncode}, see {log}"

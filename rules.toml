@@ -106,3 +106,13 @@ enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
 id = "product-rules-at-merge"
 source = "2026-12-05 #21: Product CI could not run the private kit's checker, leaving the product rule table unchecked."
 enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_merge_pr.py", "workers/autopilot.py", "workers/test_autopilot.py"]
+
+[[rule]]
+id = "worker-codex-home"
+source = "2026-12-05 #22: Worker plugins and guard rules in the owner's Codex home affected personal sessions."
+enforced_by = [
+    "workers/setup_codex_home.py", "workers/test_setup_codex_home.py",
+    "workers/run_workers.py", "workers/test_run_workers.py",
+    "workers/autopilot.py", "workers/test_autopilot.py",
+    "checks/stack_check.py", "checks/test_stack_check.py",
+]

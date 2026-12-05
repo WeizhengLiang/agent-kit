@@ -285,8 +285,38 @@ def test_rows_that_are_not_tables_fail(tmp_path: Path):
     assert stack_check.main([str(tmp_path / "stack.toml")]) == 1
 
 
-def test_plugin_row_needs_an_exact_pin():
-    row = cli_row(job="method", tool="pstack", kind="plugin", version="0.15.51")
+def pstack_row():
+    row = cli_row(job="method", tool="pstack", kind="plugin", version="0.15.51", marketplace_ref=SHA)
     del row["version_cmd"]
+    return row
+
+
+def test_plugin_row_needs_an_exact_pin():
+    row = pstack_row()
     assert problems([row]) == []
     assert any("not an exact pin" in p for p in problems([row | {"version": "latest"}]))
+    assert any("marketplace_ref" in p for p in problems([row | {"marketplace_ref": "main"}]))
+
+
+@pytest.mark.parametrize(("installed", "result"), [
+    ([], 1), ([("0.15.51", False)], 1), ([("0.15.510", True)], 1), ([("0.15.51", True)], 0),
+])
+def test_installed_checks_enabled_pstack_in_configured_home(tmp_path, monkeypatch, capsys, installed, result):
+    home = tmp_path / "workers"
+    home.mkdir()
+    path = kit(tmp_path, [cli_row(), pstack_row()])
+    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "owner"))
+    def codex(cmd, **kw):
+        assert Path(kw["env"]["CODEX_HOME"]) == home
+        if cmd == ["codex", "--version"]:
+            out = "codex-cli 1.2.3"
+        else:
+            assert cmd[:3] == ["codex", "plugin", "list"] and "--json" in cmd
+            out = json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "version": v, "enabled": on}
+                                            for v, on in installed]})
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+    monkeypatch.setattr(subprocess, "run", codex)
+    assert stack_check.main([str(path), "--installed"]) == result
+    if result:
+        assert "pstack" in capsys.readouterr().out
