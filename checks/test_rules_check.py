@@ -28,10 +28,10 @@ def check(tmp_path):
     repo.mkdir()
     (repo / "guard.py").touch()
 
-    def run(contents):
+    def run(contents, *args):
         path = repo / "rules.toml"
         path.write_text(contents, encoding="utf-8")
-        return subprocess.run([sys.executable, str(CHECK), str(path)], cwd=tmp_path,
+        return subprocess.run([sys.executable, str(CHECK), str(path), *args], cwd=tmp_path,
                               capture_output=True, text=True)
 
     return run
@@ -40,6 +40,15 @@ def check(tmp_path):
 def rejected(result, message):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert message in result.stdout + result.stderr
+
+
+def test_explicit_root_resolves_enforcers_in_the_product(check, tmp_path):
+    product = tmp_path / "product"
+    product.mkdir()
+    (product / "product.py").touch()
+    result = check(table(BASE | {"enforced_by": ["product.py"]}), "--root", "product")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    rejected(check(table(ENFORCED), "--root", "product"), "guard.py")
 
 
 @pytest.mark.parametrize(("contents", "message"), [

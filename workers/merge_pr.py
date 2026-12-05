@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Squash-merge a PR after its named check passes on its current head."""
+"""Squash-merge a PR after its named check and optional product rules pass on its current head."""
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 
@@ -17,18 +20,54 @@ def check_passed(pages: list[dict], head: str, name: str) -> bool:
     return bool(runs) and all(run["status"] == "completed" for run in runs)
 
 
-def merge_pr(repo: str, pr: int, check: str, timeout: int) -> None:
+class RulesRefused(RuntimeError):
+    """The product rules could not be verified at the selected PR head."""
+
+
+def check_rules(rules: Path, head: str, remaining) -> None:
+    def git(*args, **kwargs):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=rules.parent, stderr=subprocess.PIPE,
+                              text=True, timeout=remaining(), **kwargs)
+
+    checker = Path(__file__).resolve().parents[1] / "checks" / "rules_check.py"
+    try:
+        with TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            root.mkdir()
+            table = Path(temp) / "rules.toml"
+            if git("cat-file", "-e", f"{head}^{{commit}}").returncode:
+                git("fetch", "--no-tags", "--no-write-fetch-head", "origin", head, check=True)
+            with table.open("wb") as output:
+                git("show", f"{head}:./{rules.name}", stdout=output, check=True)
+            # Materialize the full tree using a private index. The caller may have
+            # staged changes, untracked enforcers or a sparse checkout.
+            git(f"--work-tree={root}", "-c", "core.sparseCheckout=false",
+                "read-tree", "-m", "-u", "--no-recurse-submodules", head,
+                env=dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index")), check=True)
+            subprocess.run([sys.executable, "-I", str(checker), str(table), "--root", str(root)],
+                           check=True, text=True, capture_output=True, timeout=remaining())
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise RulesRefused(f"{rules.name} at {head}: {detail}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RulesRefused(f"{rules.name} at {head}: {exc}") from exc
+
+
+def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
+             *, run_gh=None) -> None:
     deadline = monotonic() + timeout
+    if run_gh is None:
+        run_gh = subprocess.run
 
     def remaining() -> float:
         seconds = deadline - monotonic()
         if seconds <= 0:
-            raise TimeoutError
+            raise TimeoutError("time limit reached")
         return seconds
 
     def read(*args: str):
-        result = subprocess.run(["gh", *args], stdout=subprocess.PIPE, text=True,
-                                check=True, timeout=remaining())
+        result = run_gh(["gh", *args], stdout=subprocess.PIPE, text=True,
+                        check=True, timeout=remaining())
         return json.loads(result.stdout)
 
     view = ["pr", "view", str(pr), "--repo", repo, "--json"]
@@ -48,8 +87,10 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int) -> None:
             break
         sleep(min(5, seconds))
 
-    subprocess.run(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
-                    "--match-head-commit", head], check=True)
+    if rules is not None:
+        check_rules(rules, head, remaining)
+    run_gh(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
+            "--match-head-commit", head], check=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,13 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--check", required=True, metavar="NAME")
+    parser.add_argument("--rules", type=Path, metavar="PATH",
+                        help="path to the product's rules table, read from the PR head")
     parser.add_argument("--timeout", type=int, default=900, metavar="SECONDS",
                         help="maximum wait for the check and CLEAN merge state (default: 900 seconds)")
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     try:
-        merge_pr(args.repo, args.pr, args.check, args.timeout)
+        merge_pr(args.repo, args.pr, args.check, args.timeout, args.rules)
     except (TimeoutError, subprocess.TimeoutExpired):
         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
               file=sys.stderr)

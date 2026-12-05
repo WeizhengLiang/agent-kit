@@ -113,11 +113,15 @@ def check_table(data: dict, root: Path, today: date) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", nargs="?", default="rules.toml", type=Path)
-    path = parser.parse_args(argv).path
+    parser.add_argument("--root", type=Path, metavar="DIR",
+                        help="resolve enforcer paths in DIR (default: the table's directory)")
+    args = parser.parse_args(argv)
+    path = args.path
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-        check_table(data, path.resolve().parent, date.today())
+        root = args.root.resolve() if args.root is not None else path.resolve().parent
+        check_table(data, root, date.today())
     except (OSError, ValueError) as exc:
         print(f"rules_check: {path}: {exc}")
         return 1

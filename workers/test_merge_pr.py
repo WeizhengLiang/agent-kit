@@ -28,10 +28,13 @@ class Poll:
 
 @pytest.fixture
 def exercise(monkeypatch):
-    def invoke(*polls, timeout=120, push_before_merge=False):
+    real_run = subprocess.run
+
+    def invoke(*polls, timeout=120, push_before_merge=False, rules=None):
         elapsed = 0
         poll = 0
         merges = []
+        head = polls[0].head
 
         def sleep(seconds):
             nonlocal elapsed, poll
@@ -40,20 +43,21 @@ def exercise(monkeypatch):
             poll += 1
 
         def gh(cmd, **kwargs):
-            assert cmd[0] == "gh"
+            if cmd[0] != "gh":
+                return real_run(cmd, **kwargs)
             current = polls[min(poll, len(polls) - 1)]
             if cmd[1:3] == ["pr", "view"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
                 response = {"headRefOid": current.head, "mergeStateStatus": current.state}
             elif cmd[1] == "api":
-                assert f"repos/{REPO}/commits/{HEAD}/check-runs" in cmd
+                assert f"repos/{REPO}/commits/{head}/check-runs" in cmd
                 response = {"check_runs": current.runs}
                 if "--slurp" in cmd:
                     response = [response]
             elif cmd[1:3] == ["pr", "merge"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
                 assert "--squash" in cmd and "--admin" not in cmd
-                assert cmd[cmd.index("--match-head-commit") + 1] == HEAD
+                assert cmd[cmd.index("--match-head-commit") + 1] == head
                 merges.append(poll)
                 if push_before_merge:
                     raise subprocess.CalledProcessError(1, cmd, stderr="head commit changed")
@@ -67,6 +71,8 @@ def exercise(monkeypatch):
         monkeypatch.setattr(merge_pr, "sleep", sleep)
         monkeypatch.setattr(merge_pr.subprocess, "run", gh)
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
+        if rules is not None:
+            args.extend(["--rules", str(rules)])
         return merge_pr.main(args), merges, elapsed
 
     return invoke
@@ -112,3 +118,59 @@ def test_timeout_in_either_wait_refuses_merge(exercise, capsys, stuck):
 def test_push_at_merge_propagates_github_refusal(exercise):
     result, merges, _ = exercise(Poll([run_info()]), push_before_merge=True)
     assert result != 0 and merges == [0]
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("missing-enforcer", "guard.py"),
+    ("overdue", "review_by 2000-01-01 has passed"),
+    ("deleted-table", "rules.toml"),
+    ("clean", ""),
+    ("remote-only-head", ""),
+])
+def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, capsys, case, error):
+    product = tmp_path / "product"
+    product.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=product, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "--quiet")
+    table = product / "rules.toml"
+    guard = product / "guard.py"
+    header = 'schema = 2\n[[rule]]\nid = "guard"\nsource = "2026-12-05 missing check"\n'
+    enforced = header + 'enforced_by = ["guard.py"]\n'
+    if case == "overdue":
+        table.write_text(header + 'rule = "Review the guard."\njudgment = true\nreview_by = 2000-01-01\n')
+    elif case != "deleted-table":
+        table.write_text(enforced)
+    if case != "missing-enforcer":
+        guard.touch()
+    git("add", ".")
+    tree = git("write-tree")
+    head = git("-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+               "commit-tree", tree, "-m", "Synthetic PR head")
+    if case == "remote-only-head":
+        git("update-ref", "refs/pull/9/head", head)
+        origin = product.rename(tmp_path / "origin")
+        product.mkdir()
+        git("init", "--quiet")
+        git("remote", "add", "origin", str(origin))
+
+    # The index and working copy give the opposite answer to the PR tree.
+    table.write_text(enforced if error else "invalid TOML")
+    if not error:
+        guard.unlink(missing_ok=True)
+    else:
+        guard.touch()
+    git("add", ".")
+    dirty_tree = git("write-tree")
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), rules=table)
+    if error:
+        assert result != 0 and not merges
+        assert error in capsys.readouterr().err
+    else:
+        assert result == 0 and merges == [0]
+    assert git("write-tree") == dirty_tree
+    assert not git("diff", "--name-only")
+    assert not git("ls-files", "--others", "--exclude-standard")
