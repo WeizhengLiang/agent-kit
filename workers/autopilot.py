@@ -28,6 +28,15 @@ ISSUE_FIELDS = "number,title,body,state,labels,url"
 PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,baseRefOid,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
 FIX_LABELS = ("autopilot-fix-1", "autopilot-fix-2")
+REVIEW_LABELS = ("autopilot-review-1", "autopilot-review-2")
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes"]},
+        "findings": {"type": "array"},
+    },
+    "required": ["verdict", "findings"],
+}
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
 LIST_LIMIT = "1000000"  # gh paginates up to the requested limit (default 30).
 
@@ -63,6 +72,36 @@ def tags(item):
 
 def approved(issue):
     return issue["state"] == "OPEN" and "autopilot" in tags(issue) and "needs-owner" not in tags(issue)
+
+
+def parse_review(raw, reviewer):
+    def reject_constant(token):
+        raise ValueError(f"{token} is not a JSON number")
+
+    comments = []
+    if reviewer == "claude":
+        result = json.loads(raw, parse_constant=reject_constant)
+        if not isinstance(result, dict) or result.get("is_error") or "structured_output" not in result:
+            raise ValueError("Claude returned no successful structured output")
+        review = result["structured_output"]
+    else:
+        # Codex renders overall_explanation and then appends its native findings.
+        body, *comments = re.split(r"\n\nReview comments?:\n", raw, maxsplit=1)
+        block = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", body.strip(), re.DOTALL)
+        review = json.loads(block[1] if block else body, parse_constant=reject_constant)
+
+    if not isinstance(review, dict):
+        raise ValueError("review must be an object")
+    types = {"string": str, "array": list}
+    for key in VERDICT_SCHEMA["required"]:
+        field = VERDICT_SCHEMA["properties"][key]
+        value = review.get(key)
+        if not isinstance(value, types[field["type"]]) or ("enum" in field and value not in field["enum"]):
+            raise ValueError(f"invalid reviewer {key}")
+    if comments:
+        review["verdict"] = "changes"
+        review["findings"].append(comments[0].strip())
+    return review
 
 
 def refs(pr, repo_url):
@@ -138,8 +177,8 @@ class Job:
                     raise Stale(f"PR {key} changed")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
-            if escalating and FIX_LABELS[-1] not in tags(current):
-                raise Stale("fix-round label changed")
+            if escalating and tags(current).isdisjoint((FIX_LABELS[-1], REVIEW_LABELS[-1])):
+                raise Stale("attempt-limit label changed")
             return issue, current
         prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--state", "open",
                  "--limit", LIST_LIMIT, "--json", "closingIssuesReferences")
@@ -226,16 +265,16 @@ class Job:
 
     def review(self, wt, env, scratch):
         head = self.pr["headRefOid"]
+        schema = json.dumps(VERDICT_SCHEMA)
         prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
-                  'Return only JSON {"verdict":"approve" or "changes","findings":[...]}. '
+                  f"Return a verdict matching this JSON schema: {schema}. "
                   "Request changes for unmet requirements.\n\n"
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
             diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
             cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
-                   "--tools", "Read,Grep,Glob"]
-            raw = run(cmd, cwd=wt, env=env, input=f"{prompt}\n\nDiff:\n{diff}",
-                      timeout=launcher.TIMEOUT_S).stdout
+                   "--tools", "Read,Grep,Glob", "--output-format", "json", "--json-schema", schema]
+            input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
         else:
             # The pinned Codex CLI makes --base and a positional prompt mutually exclusive.
             instruction = wt / ".git" / "autopilot-review-instructions.txt"
@@ -245,34 +284,37 @@ class Job:
             cmd = ["codex", "exec", "-s", "read-only", "review", "--base", "main", "--ephemeral",
                    "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
                    "-o", str(result)]
-            run(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, timeout=launcher.TIMEOUT_S)
-            raw = result.read_text(encoding="utf-8")
+            input_args = {"stdin": subprocess.DEVNULL}
+        attempt = self.reserve_attempt(REVIEW_LABELS)
+        completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, **input_args)
+        raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
         print(raw, flush=True)
-        # Codex renders overall_explanation and then appends its native findings.
-        parts = re.split(r"\n\nReview comments?:\n", raw, maxsplit=1) if self.reviewer == "codex" else [raw]
-        review = json.loads(parts[0])
-        if (not isinstance(review, dict) or review.get("verdict") not in ("approve", "changes")
-                or not isinstance(review.get("findings"), list)):
-            raise ValueError("invalid reviewer verdict or findings")
-        if len(parts) == 2:
-            review["verdict"] = "changes"
-            review["findings"].append(parts[1].strip())
-        return review
+        try:
+            return parse_review(raw, self.reviewer)
+        except ValueError:
+            if attempt == REVIEW_LABELS[-1]:
+                self.escalate()
+            raise
 
     def escalate(self):
         issue, pr = self.live(escalating=True)
-        for kind, item in (("pr", pr), ("issue", issue)):
-            if "needs-owner" not in tags(item):
-                self.label(kind, "needs-owner")
+        if "needs-owner" not in tags(pr):
+            self.label("pr", "needs-owner")
+        if FIX_LABELS[-1] in tags(pr) and "needs-owner" not in tags(issue):
+            self.label("issue", "needs-owner")
+
+    def reserve_attempt(self, rounds):
+        _, current = self.live()
+        labels = tags(current)
+        if rounds[-1] in labels:
+            raise Stale(f"{rounds[-1]} already used")
+        label = rounds[1] if rounds[0] in labels else rounds[0]
+        self.label("pr", label)  # reserve this attempt even if the worker crashes
+        return label
 
     @contextmanager
     def fix_round(self):
-        _, current = self.live()
-        labels = tags(current)
-        if FIX_LABELS[-1] in labels:
-            raise Stale("fix rounds exhausted")
-        label = FIX_LABELS[1] if FIX_LABELS[0] in labels else FIX_LABELS[0]
-        self.label("pr", label)  # reserve this attempt even if the worker crashes
+        label = self.reserve_attempt(FIX_LABELS)
         try:
             yield label
         finally:
@@ -485,7 +527,7 @@ class Queue:
         if not self.labels_ready:
             existing = {l["name"] for l in gh(self.repo, "label", "list", "--repo", remote,
                                               "--limit", LIST_LIMIT, "--json", "name")}
-            for name in ("autopilot", "needs-owner", *FIX_LABELS):
+            for name in ("autopilot", "needs-owner", *FIX_LABELS, *REVIEW_LABELS):
                 if name not in existing:
                     self.record("create-label", name)
                     if not self.args.dry_run:
@@ -549,13 +591,13 @@ class Queue:
 
         for pr in sorted(prs, key=lambda p: p["number"]):
             numbers = refs(pr, url)
-            exhausted = FIX_LABELS[-1] in tags(pr)
+            fixes_exhausted = FIX_LABELS[-1] in tags(pr)
             candidates = [issues[n] for n in numbers if n in issues and "autopilot" in tags(issues[n])]
             if not candidates:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
-            if any(paused) and (not exhausted or all(paused)):
+            if any(paused) and (not fixes_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
                 continue
             if len(pr["closingIssuesReferences"]) != 1:
@@ -566,8 +608,10 @@ class Queue:
                 continue
             if job.issue["number"] in self.running:
                 continue
-            if exhausted:
+            if fixes_exhausted:
                 job.action, reason = "needs-owner", "two fix rounds used"
+            elif REVIEW_LABELS[-1] in tags(pr):
+                job.action, reason = "needs-owner", "two review attempts used"
             elif pr["mergeStateStatus"] in {"BEHIND", "DIRTY"} or pr["mergeable"] == "CONFLICTING":
                 job.action, reason = "update", "behind or conflicting with main"
             else:

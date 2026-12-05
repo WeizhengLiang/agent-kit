@@ -161,10 +161,12 @@ class World:
             if "review" in cmd or cmd[0] == "claude":
                 if cmd[0] == "codex":
                     assert cmd[cmd.index("--base") + 1] == "main" and "read-only" in cmd
+                    out = json.dumps(self.verdict)
                 else:
                     tools = cmd[cmd.index("--tools") + 1]
                     assert set(tools.split(",")) <= {"Read", "Grep", "Glob"}
-                out = json.dumps(self.verdict)
+                    out = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                      "structured_output": self.verdict, "result": ""})
                 self.after_review()
             else:
                 out = "fixed"
@@ -190,9 +192,9 @@ class World:
     def dry(self, *more):
         return ap.main(["--repo", str(self.repo), "--dry-run", *more])
 
-    def execute(self):
+    def execute(self, *options):
         """Use the normal scheduler, running its item jobs inline for deterministic timing."""
-        return ap.main(["--repo", str(self.repo), "--interval", "1"], start_job=inline_job)
+        return ap.main(["--repo", str(self.repo), "--interval", "1", *options], start_job=inline_job)
 
     def rows(self):
         logs = self.repo.parent / "project-wt" / "logs"
@@ -234,7 +236,7 @@ def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home
     world.verdict = {"verdict": "changes", "findings": ["fix parser"]}
     world.after_review = (ready_worker_home / "auth.json").unlink
     assert world.execute() == 1
-    assert len(world.prompts) == 1 and not world.has("gh", "pr", "edit")
+    assert len(world.prompts) == 1 and ap.tags(world.prs[0]) == {"autopilot-review-1"}
     output = capsys.readouterr()
     assert "codex login" in output.out + output.err
 
@@ -262,13 +264,19 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
 
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
 def test_review_to_merge_on_reviewed_head(world, reviewer):
-    rc = ap.main(["--repo", str(world.repo), "--interval", "1", "--reviewer", reviewer],
-                 start_job=inline_job)
+    rc = world.execute("--reviewer", reviewer)
     assert rc == 0 and world.has("gh", "pr", "merge")
     assert len(world.prompts) == 1 and "Must work 1" in world.prompts[0]
     assert world.has(reviewer) and not any("--admin" in cmd for cmd in world.calls)
     assert all(len(r) == 5 and r[4] for r in world.rows())
     assert any(r[2] == "merge" and HEAD in " ".join(r) for r in world.rows())
+    if reviewer == "claude":
+        cmd = next(c for c in world.calls if c[0] == "claude")
+        assert cmd[cmd.index("--output-format") + 1] == "json"
+        schema = json.loads(cmd[cmd.index("--json-schema") + 1])
+        assert set(schema["required"]) == {"verdict", "findings"}
+        assert set(schema["properties"]["verdict"]["enum"]) == {"approve", "changes"}
+        assert schema["properties"]["findings"]["type"] == "array"
 
 
 @pytest.mark.parametrize("revision", [HEAD, BASE], ids=["added-at-head", "deleted-at-head"])
@@ -340,11 +348,14 @@ def test_fix_cannot_publish_after_scope_or_owner_change(world, fault):
     assert not world.has("git", "push") and not world.has("gh", "pr", "merge")
 
 
-def test_round_limit_marks_both_items_even_after_restart(world):
-    world.prs[0]["labels"] = labels("autopilot-fix-2")
+@pytest.mark.parametrize(("last_attempt", "pause_issue"), [
+    ("autopilot-fix-2", True), ("autopilot-review-2", False),
+])
+def test_exhausted_pr_is_paused_after_restart(world, last_attempt, pause_issue):
+    world.prs[0]["labels"] = labels(last_attempt)
     assert world.execute() == 0
-    assert all("needs-owner" in [x["name"] for x in i["labels"]]
-               for i in [world.issues[0], world.prs[0]])
+    assert "needs-owner" in ap.tags(world.prs[0])
+    assert ("needs-owner" in ap.tags(world.issues[0])) == pause_issue
     assert not world.prompts
 
 
@@ -444,10 +455,52 @@ def test_behind_success_does_not_start_a_conflict_worker(world, monkeypatch):
     assert not world.has("git", "push") and len(world.prompts) == 1
 
 
-def test_invalid_verdict_stops_without_a_merge(world):
-    world.verdict = {"verdict": "approve"}
-    assert world.execute() == 1
-    assert len(world.prompts) == 3 and not world.has("gh", "pr", "merge")
+APPROVAL = '{"verdict":"approve","findings":[{"severity":"info","message":"Check CI."}]}'
+FENCED_APPROVAL = "```json\n" + APPROVAL + "\n```\n\n"
+
+
+@pytest.mark.parametrize("output", [APPROVAL, FENCED_APPROVAL], ids=["bare", "pr-27-fence"])
+def test_text_review_verdict(output):
+    assert ap.parse_review(output, "codex") == json.loads(APPROVAL)
+
+
+@pytest.mark.parametrize("output", [
+    FENCED_APPROVAL + FENCED_APPROVAL, "Review:\n" + FENCED_APPROVAL,
+    APPROVAL + "\nLooks good.", APPROVAL.replace("approve", "maybe"),
+    '{"verdict":"approve","findings":[NaN]}',
+], ids=["two-blocks", "leading-prose", "trailing-prose", "wrong-verdict", "invalid-number"])
+def test_invalid_text_verdict(output):
+    with pytest.raises(ValueError):
+        ap.parse_review(output, "codex")
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"structured_output": {"verdict": "maybe", "findings": []}},
+    {"structured_output": {"verdict": "approve", "findings": "none"}},
+    {"is_error": True, "structured_output": json.loads(APPROVAL)},
+])
+def test_claude_requires_a_valid_structured_field(fields):
+    output = json.dumps({"type": "result", "subtype": "success", "result": APPROVAL, **fields})
+    with pytest.raises(ValueError):
+        ap.parse_review(output, "claude")
+
+
+@pytest.mark.parametrize("reviewer", ["claude", "codex"])
+def test_two_invalid_reviews_pause_the_pr_across_restarts(world, reviewer):
+    world.verdict = {"verdict": "approve"}  # missing required findings
+    world.execute("--reviewer", reviewer, "--hours", "0.0002")
+    assert len(world.prompts) == 1 and "needs-owner" not in ap.tags(world.prs[0])
+    assert world.execute("--reviewer", reviewer) == 0
+    assert len(world.prompts) == 2 and "needs-owner" in ap.tags(world.prs[0])
+    assert not world.has("gh", "pr", "merge") and not world.has("git", "push")
+
+
+def test_valid_second_review_can_merge(world):
+    world.verdict = {"verdict": "maybe", "findings": []}
+    world.after_review = lambda: setattr(world, "verdict", json.loads(APPROVAL))
+    assert world.execute("--reviewer", "claude") == 0
+    assert len(world.prompts) == 2 and world.has("gh", "pr", "merge")
+    assert "needs-owner" not in ap.tags(world.prs[0])
 
 
 def test_stale_ci_alone_cannot_start_review(world, capsys):
@@ -525,6 +578,12 @@ elif tool == "gh":
         print('{"url":"https://github.com/octo/project","nameWithOwner":"octo/project"}')
     elif args[:2] == ["label", "create"]:
         pass
+    elif args[:2] == ["pr", "edit"]:
+        pr = data("pr")
+        pr["labels"].append({"name": args[args.index("--add-label") + 1]})
+        updated = root / "pr.tmp"
+        updated.write_text(json.dumps(pr))
+        updated.replace(root / "pr")
     elif args[1] == "list":
         if args[0] == "pr" and (root / "reviewing").exists():
             (root / "polled-during-review").touch()
