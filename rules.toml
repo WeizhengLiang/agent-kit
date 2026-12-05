@@ -1,0 +1,62 @@
+schema = 1
+
+[[rule]]
+id = "merge-checked-head"
+rule = "Merge a PR only after the required check succeeds on its exact head commit."
+source = "2026-12-05 #9: A green check on an earlier commit could allow an unchecked head to merge."
+enforced_by = ["workers/merge_pr.py", "workers/test_merge_pr.py"]
+
+[[rule]]
+id = "worker-no-github-login"
+rule = "Run workers without a GitHub login."
+source = "2026-12-05 #10: Workers inherited the launcher's GitHub credentials."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "worker-worktree"
+rule = "Confine each worker's repository edits to its own worktree."
+source = "2026-12-05 #3: Parallel workers needed separate writable worktrees."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "disjoint-allowed-paths"
+rule = "Run issues in parallel only when their allowed paths are disjoint."
+source = "2026-12-05 #5: Parallel issues could claim the same files."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "fetch-once"
+rule = "Fetch the base branch once before launching workers and start every worktree from that commit."
+source = "2026-12-05 #13: Each parallel worker fetched the base branch separately."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+
+[[rule]]
+id = "product-neutral-brief"
+rule = "Keep the kit's worker brief product-neutral."
+source = "2026-12-05 #7: The shared brief included poker-specific instructions and a product plan filename."
+enforced_by = ["workers/test_run_workers.py"]
+
+[[rule]]
+id = "brief-header-length"
+rule = "Keep the worker brief header to at most 12 lines."
+source = "2026-12-05 #15: New prose rules were accumulating in the worker brief."
+enforced_by = ["workers/test_run_workers.py"] # test_brief_header_is_at_most_12_lines
+
+[[rule]]
+id = "forbid-destructive-commands"
+rule = "Forbid destructive commands in worker sessions."
+source = "2026-12-05 #3: The guard blocked a hard reset in a scratch repo and preserved uncommitted changes."
+enforced_by = ["hooks/codex-guard.rules", "hooks/test_codex_guard.py"]
+
+[[rule]]
+id = "one-pinned-tool-per-job"
+rule = "Assign one tool to each stack job and pin its exact version."
+source = "2026-12-05 #1: The stack needed a check for duplicate jobs and loose version pins."
+enforced_by = ["checks/stack_check.py", "checks/test_stack_check.py"]
+
+[[rule]]
+id = "coordinator-conflict-resolution"
+rule = "The coordinator edits a worker's PR branch only to resolve merge conflicts."
+source = "2026-12-05 #15: Branch ownership needed an exception for coordinator conflict resolution."
+judgment = true
+review_by = "2026-12-31"
