@@ -7,6 +7,7 @@ Each top-level folder is one unit of one kind:
 | Unit | Kind | Holds |
 |---|---|---|
 | `stack.toml` | data | One row per agent job: tool, version pin, source, why, conflicts. |
+| [`rules.toml`](rules.toml) | data | Each rule, the incident behind it, and its enforcer or judgment review date. |
 | `skills/` | language | Vendored, pinned skills. The only place for prose. |
 | `checks/` | code | Deterministic lint and test scripts, each with its tests. |
 | `hooks/` | code | Guard hooks for agent sessions. |
@@ -18,3 +19,5 @@ Work unit: 1 issue = 1 branch = 1 PR = 1 agent context. The owner merges.
 
 The kit never lives inside a product repo. Tools such as pstack install into the agent tool's own folders;
 worker worktrees and logs live beside the product repo (`<repo>-wt/`).
+
+Run `uv run python checks/rules_check.py rules.toml` to check the rule table locally.

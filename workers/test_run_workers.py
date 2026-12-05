@@ -51,6 +51,10 @@ def test_brief_header_is_product_neutral(term):
     assert term not in run_workers.HEADER.lower()
 
 
+def test_brief_header_is_at_most_12_lines():
+    assert len(run_workers.HEADER.splitlines()) <= 12
+
+
 def test_brief_with_pstack_starts_poteto_mode():
     assert run_workers.brief(4, "T", "B", pstack=True).startswith("$pstack:poteto-mode\n")
 
