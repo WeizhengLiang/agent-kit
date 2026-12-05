@@ -43,3 +43,12 @@ version_cmd = "uv --version"
 source = "https://github.com/astral-sh/uv"
 why = "Runs the kit checks and tests, and installs the kit CLI."
 conflicts = []
+
+[[row]]
+job = "agent-method"
+tool = "pstack"
+kind = "plugin"
+version = "0.15.51"
+source = "https://github.com/cursor/plugins/tree/main/pstack"
+why = "Playbooks and skills for Codex workers; trial, installed in Codex's plugin folder, never in a product repo."
+conflicts = ["mattpocock-skills"]

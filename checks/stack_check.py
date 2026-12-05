@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 SCHEMA = 1
-KINDS = {"cli", "skill", "hook", "action"}
+KINDS = {"cli", "skill", "hook", "action", "plugin"}
 REQUIRED: dict[str, type] = {
     "job": str,
     "tool": str,
@@ -32,6 +32,7 @@ EXTRA_BY_KIND: dict[str, dict[str, type]] = {
     "skill": {"trigger": list},
     "hook": {},
     "action": {},
+    "plugin": {},
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 SEMVER = re.compile(r"v?\d+(\.\d+){1,3}([-+][0-9A-Za-z.-]+)?")
@@ -40,7 +41,7 @@ CODE_SUFFIXES = {
     ".sh", ".bash", ".zsh", ".fish", ".py", ".js", ".mjs", ".cjs", ".ts",
     ".rb", ".pl", ".ps1", ".bat", ".cmd", ".exe",
 }
-TESTED_DIRS = ("checks", "hooks")
+TESTED_DIRS = ("checks", "hooks", "workers")
 SKIP_PARTS = {"__pycache__", ".pytest_cache"}
 
 Runner = Callable[[list[str]], str]
