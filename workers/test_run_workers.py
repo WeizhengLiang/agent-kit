@@ -66,7 +66,7 @@ def test_codex_cmd_uses_fast_mode_sandbox_and_stdin():
 
 def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
     run, calls = fake()
-    line = run_workers.work(2, tmp_path / "pokerlab", pstack=False, dry=True, run=run)
+    line = run_workers.work(2, tmp_path / "pokerlab", pstack=False, dry=True, run=run, start_point="main")
     assert line.startswith("#2: would run in") and "2-replay-a-hand-pokerkit" in line
     assert not any(c[0] == "git" for c in calls)
 
@@ -97,7 +97,7 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", subprocess_run)
     for n in (1, 2):
-        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False)
+        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False, start_point="a" * 40)
 
     assert [cmd[1] for cmd in calls if cmd[0] == "gh"] == ["issue", "pr"] * 2
     assert len(set(worker_dirs)) == 2
@@ -106,7 +106,8 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
 
 def test_closed_issue_is_skipped(tmp_path: Path):
     run, _ = fake(state="CLOSED")
-    assert run_workers.work(3, tmp_path, pstack=False, dry=True, run=run) == "#3: skipped, issue is CLOSED"
+    line = run_workers.work(3, tmp_path, pstack=False, dry=True, run=run, start_point="main")
+    assert line == "#3: skipped, issue is CLOSED"
 
 
 def test_disjoint_issues_run_together(tmp_path: Path, capsys):
@@ -122,6 +123,37 @@ def test_disjoint_issues_run_together(tmp_path: Path, capsys):
     out = capsys.readouterr().out.splitlines()
     assert [line[:3] for line in out] == ["#1:", "#2:"]
     assert sorted(cmd[3] for cmd in calls if cmd[:3] == ["gh", "issue", "view"]) == ["1", "2"]
+    assert not any(cmd[0] == "git" for cmd in calls)
+
+
+def test_parallel_workers_start_from_one_fetched_commit(tmp_path: Path, monkeypatch):
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
+    sha = "a" * 40
+    both_workers = Barrier(2)
+
+    def fake_run(cmd, **kw):
+        result = run(cmd, **kw)
+        if cmd == ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"]:
+            result.stdout = sha + "\n"
+        elif cmd == ["uv", "cache", "dir"]:
+            both_workers.wait(timeout=5)
+        elif cmd[:2] == ["git", "status"]:
+            result.stdout = " M file.py\n"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    args = ["--repo", str(tmp_path / "repo"), "--base", "release", "1", "2"]
+    assert run_workers.main(args) == 0
+
+    fetches = [cmd for cmd in calls if cmd[:2] == ["git", "fetch"]]
+    assert fetches == [["git", "fetch", "-q", "origin", "release"]]
+    resolutions = [cmd for cmd in calls if cmd[:2] == ["git", "rev-parse"]]
+    assert len(resolutions) == 1
+    assert calls.index(fetches[0]) < calls.index(resolutions[0]) < calls.index(["uv", "cache", "dir"])
+    starts = [cmd[-1] for cmd in calls if cmd[:3] == ["git", "worktree", "add"]]
+    assert starts == [sha, sha]
+    targets = [cmd[cmd.index("--base") + 1] for cmd in calls if cmd[:3] == ["gh", "pr", "create"]]
+    assert targets == ["release", "release"]
 
 
 def test_shared_path_refuses_whole_batch_but_each_issue_runs_alone(tmp_path, capsys):
@@ -179,8 +211,12 @@ def test_allow_overlap_skips_the_check(tmp_path, capsys):
 
 
 def test_main_reports_a_failed_worker(tmp_path: Path, capsys):
+    run, _ = fake()
+
     def broken(cmd, **kw):
-        raise subprocess.CalledProcessError(1, cmd, stderr="gh: not found")
+        if cmd[0] == "gh":
+            raise subprocess.CalledProcessError(1, cmd, stderr="gh: not found")
+        return run(cmd, **kw)
 
     assert run_workers.main(["--repo", str(tmp_path), "1"], run=broken) == 1
     assert "#1: failed" in capsys.readouterr().out

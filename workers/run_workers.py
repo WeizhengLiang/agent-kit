@@ -6,7 +6,8 @@ Parallel runs require disjoint repo-relative globs on each open issue's "Allowed
 Separate globs with commas or spaces. Backticks can quote a path containing either.
 Use *, ?, and bracket classes within a name, and ** for recursive directory matching.
 
-Each worker gets a fresh worktree on branch <n>-<slug> from origin/<base> (default main) and one `codex exec` run in fast mode
+The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
+worktree on branch <n>-<slug> at that commit and one `codex exec` run in fast mode
 (workspace-write sandbox, network on). Codex leaves its changes uncommitted. Then this script commits them,
 pushes the branch and opens a PR that closes the issue. The owner merges.
 """
@@ -155,7 +156,7 @@ def _check_paths(n: int, body: str, previous: list[tuple[int, str]]) -> None:
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
-         *, issue: dict[str, str] | None = None) -> str:
+         *, start_point: str, issue: dict[str, str] | None = None) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
     if issue is None:
         issue = _read_issue(n, repo, run)
@@ -168,11 +169,10 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
     codex = codex_cmd(wt, result, uv_cache)
     if dry:
-        return f"#{n}: would run in {wt} on {branch} from {base}: {' '.join(codex)}"
+        return f"#{n}: would run in {wt} on {branch} from {start_point}: {' '.join(codex)}"
 
     logs.mkdir(parents=True, exist_ok=True)
-    run(["git", "fetch", "-q", "origin", base], cwd=repo, check=True)
-    run(["git", "worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}"], cwd=repo, check=True)
+    run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
     text = brief(n, issue["title"], issue["body"], pstack)
     (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
     with TemporaryDirectory(prefix="worker-gh-") as gh_config, log.open("w", encoding="utf-8") as out:
@@ -221,9 +221,21 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
                 print(_failure(n, exc))
                 return 1
 
+    start_point = args.base
+    if not args.dry_run:
+        try:
+            run(["git", "fetch", "-q", "origin", args.base], cwd=repo, check=True)
+            start_point = run(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                              cwd=repo, check=True).stdout.strip()
+        except (subprocess.SubprocessError, OSError) as exc:
+            for n in args.issues:
+                print(_failure(n, exc))
+            return 1
+
     def one(n: int) -> str:
         try:
-            return work(n, repo, n in args.pstack, args.dry_run, run, args.base, issue=issues.get(n))
+            return work(n, repo, n in args.pstack, args.dry_run, run, args.base,
+                        start_point=start_point, issue=issues.get(n))
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
             return _failure(n, exc)
 
