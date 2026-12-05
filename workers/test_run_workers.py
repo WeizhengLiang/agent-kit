@@ -6,18 +6,22 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Barrier
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
 
 
-def fake(state: str = "OPEN"):
+def fake(state: str = "OPEN", bodies: dict[int, str] | None = None):
     calls: list[list[str]] = []
 
     def run(cmd, **kw):
         calls.append(cmd)
         if cmd[:3] == ["gh", "issue", "view"]:
-            out = json.dumps({"title": "Replay a hand: PokerKit!", "body": "### Goal\n\nx", "state": state})
+            body = bodies[int(cmd[3])] if bodies is not None else "### Goal\n\nx"
+            out = json.dumps({"title": "Replay a hand: PokerKit!", "body": body, "state": state})
         elif cmd[:3] == ["uv", "cache", "dir"]:
             out = "/tmp/uv-cache\n"
         else:
@@ -64,11 +68,73 @@ def test_closed_issue_is_skipped(tmp_path: Path):
     assert run_workers.work(3, tmp_path, pstack=False, dry=True, run=run) == "#3: skipped, issue is CLOSED"
 
 
-def test_main_runs_each_issue_and_exits_0_on_dry_run(tmp_path: Path, capsys):
-    run, _ = fake()
-    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=run) == 0
+def test_disjoint_issues_run_together(tmp_path: Path, capsys):
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
+    both_workers = Barrier(2)
+
+    def synchronized_run(cmd, **kw):
+        if cmd == ["uv", "cache", "dir"]:
+            both_workers.wait(timeout=5)
+        return run(cmd, **kw)
+
+    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=synchronized_run) == 0
     out = capsys.readouterr().out.splitlines()
     assert [line[:3] for line in out] == ["#1:", "#2:"]
+    assert sorted(cmd[3] for cmd in calls if cmd[:3] == ["gh", "issue", "view"]) == ["1", "2"]
+
+
+def test_shared_path_refuses_whole_batch_but_each_issue_runs_alone(tmp_path, capsys):
+    shared = "src/pokerlab/cli/**"
+    bodies = {
+        1: "Allowed paths: docs/**",
+        2: f"### Limits and allowed paths\n\nAllowed paths: `tests/**`, `{shared}`",
+        3: f"Allowed paths: {shared}",
+    }
+    run, calls = fake(bodies=bodies)
+    args = ["--repo", str(tmp_path), "--dry-run"]
+    assert run_workers.main([*args, "1", "2", "3"], run=run) != 0
+    out = capsys.readouterr().out
+    assert "#2" in out and "#3" in out and shared in out
+    assert all(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
+    for issue in ("2", "3"):
+        assert run_workers.main([*args, issue], run=run) == 0
+        assert "would run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("left", "right", "overlap"), [
+    ("src/**", "src/new/cli.py", True),
+    ("./src/with spaces/", "src/with spaces/new.py", True),
+    ("src/**/test_*.py", "src/test_?.py", True),
+    ("src/*_test.py", "src/test_*.py", True),
+    ("src/[a-f].py", "src/[d-h].py", True),
+    ("src/*.py", "src/nested/*.py", False),
+    ("src/**/test_*.py", "src/**/*.md", False),
+    ("src/[!a-z].py", "src/[c-f].py", False),
+    ("src/cli/**", "src/client/**", False),
+])
+def test_globs_can_match_the_same_file_even_in_an_empty_repo(tmp_path, capsys, left, right, overlap):
+    run, _ = fake(bodies={1: f"Allowed paths: `{left}`", 2: f"Allowed paths: `{right}`"})
+    code = run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=run)
+    assert (code != 0) == overlap
+    if overlap:
+        out = capsys.readouterr().out
+        assert left in out and right in out
+
+
+@pytest.mark.parametrize("body", ["### Goal\n\nx", "Allowed paths:   \n\n### Blocked by\nnone"])
+def test_missing_paths_refuse_parallel_run(tmp_path, capsys, body):
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: body})
+    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=run) != 0
+    out = capsys.readouterr().out
+    assert "#2" in out and "Allowed paths:" in out
+    assert all(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
+
+
+def test_allow_overlap_skips_the_check(tmp_path, capsys):
+    run, _ = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: workers/**", 3: ""})
+    args = ["--repo", str(tmp_path), "--dry-run", "--allow-overlap", "1", "2", "3"]
+    assert run_workers.main(args, run=run) == 0
+    assert capsys.readouterr().out.count("would run") == 3
 
 
 def test_main_reports_a_failed_worker(tmp_path: Path, capsys):
