@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -24,10 +25,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 HEADER = """You are one worker on issue #{n} of the repository in the current folder.
 Rules for this run:
 - Read the issue and any documents it names.
+- You have no GitHub access. Do not try to obtain it.
 - Change only the allowed paths that the issue lists.
 - Write the tests first where practical. Before you finish, run the project's tests and lint if they exist.
 - Do not commit, push, merge or open pull requests. Leave your changes in the working tree.
@@ -172,8 +175,13 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     run(["git", "worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}"], cwd=repo, check=True)
     text = brief(n, issue["title"], issue["body"], pstack)
     (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
-    with log.open("w", encoding="utf-8") as out:
-        done = subprocess.run(codex, input=text, stdout=out, stderr=subprocess.STDOUT, text=True, timeout=TIMEOUT_S)
+    with TemporaryDirectory(prefix="worker-gh-") as gh_config, log.open("w", encoding="utf-8") as out:
+        env = os.environ.copy()
+        env["GH_CONFIG_DIR"] = gh_config
+        env.pop("GH_TOKEN", None)
+        env.pop("GITHUB_TOKEN", None)
+        done = subprocess.run(codex, env=env, input=text, stdout=out, stderr=subprocess.STDOUT,
+                              text=True, timeout=TIMEOUT_S)
     if done.returncode != 0:
         return f"#{n}: codex exited {done.returncode}, see {log}"
     if not run(["git", "status", "--porcelain"], cwd=wt, check=True).stdout.strip():

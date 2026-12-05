@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +41,7 @@ def test_brief_carries_rules_and_issue():
     text = run_workers.brief(4, "Title", "Body text", pstack=False)
     assert "issue #4" in text and "Body text" in text
     assert "Read the issue and any documents it names." in text
+    assert "You have no GitHub access. Do not try to obtain it." in text
     assert "Do not commit, push, merge" in text
     assert not text.startswith("$pstack")
 
@@ -67,6 +69,39 @@ def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
     line = run_workers.work(2, tmp_path / "pokerlab", pstack=False, dry=True, run=run)
     assert line.startswith("#2: would run in") and "2-replay-a-hand-pokerkit" in line
     assert not any(c[0] == "git" for c in calls)
+
+
+def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch):
+    owner = {"GH_CONFIG_DIR": str(tmp_path / "owner"), "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
+    for key, value in owner.items():
+        monkeypatch.setenv(key, value)
+    worker_dirs = []
+    run, calls = fake()
+
+    def subprocess_run(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            assert {key: os.environ.get(key) for key in owner} == owner
+            env = kw["env"]
+            config = Path(env["GH_CONFIG_DIR"])
+            assert config != Path(owner["GH_CONFIG_DIR"])
+            assert list(config.iterdir()) == []
+            assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
+            assert env["PATH"] == os.environ["PATH"]
+            worker_dirs.append(config)
+        elif cmd[0] == "gh":
+            env = kw.get("env", os.environ)
+            assert {key: env.get(key) for key in owner} == owner
+        elif cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, " M file.py\n", "")
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", subprocess_run)
+    for n in (1, 2):
+        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False)
+
+    assert [cmd[1] for cmd in calls if cmd[0] == "gh"] == ["issue", "pr"] * 2
+    assert len(set(worker_dirs)) == 2
+    assert all(not config.exists() for config in worker_dirs)
 
 
 def test_closed_issue_is_skipped(tmp_path: Path):
