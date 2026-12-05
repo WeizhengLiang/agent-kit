@@ -1,6 +1,10 @@
 """Run several Codex workers in parallel, one per GitHub issue.
 
-Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--pstack ISSUE] [--dry-run]
+Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--pstack ISSUE] [--dry-run] [--allow-overlap]
+
+Parallel runs require disjoint repo-relative globs on each open issue's "Allowed paths:" line.
+Separate globs with commas or spaces. Backticks can quote a path containing either.
+Use *, ?, and bracket classes within a name, and ** for recursive directory matching.
 
 Each worker gets a fresh worktree on branch <n>-<slug> from origin/<base> (default main) and one `codex exec` run in fast mode
 (workspace-write sandbox, network on). Codex leaves its changes uncommitted. Then this script commits them,
@@ -11,11 +15,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 HEADER = """You are one worker on issue #{n} of the repository in the current folder.
@@ -63,9 +70,93 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main") -> str:
+def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
+    cmd = ["gh", "issue", "view", str(n), "--json", "title,body,state"]
+    return json.loads(run(cmd, cwd=repo, check=True).stdout)
+
+
+def _allowed_paths(body: str) -> list[str]:
+    paths = []
+    for line in body.splitlines():
+        label, _, value = line.partition(":")
+        if label.strip().lower() == "allowed paths":
+            words = shlex.shlex(value, posix=True)
+            words.whitespace_split = True
+            words.whitespace += ","
+            words.quotes += "`"
+            words.commenters = words.escape = ""
+            paths.extend(word for word in words if word)
+    if not paths:
+        raise ValueError("parallel runs require a non-empty Allowed paths: line")
+    return paths
+
+
+def _globs_intersect(left: list[str], right: list[str], star: str, compatible: Callable[[str, str], bool]) -> bool:
+    """Walk pairs of token positions. A star can advance empty or consume a unit and stay."""
+    pending = [(0, 0)]
+    seen = set()
+    while pending:
+        i, j = pending.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == len(left) and j == len(right):
+            return True
+        left_star = i < len(left) and left[i] == star
+        right_star = j < len(right) and right[j] == star
+        if left_star:
+            pending.append((i + 1, j))
+        if right_star:
+            pending.append((i, j + 1))
+        if i < len(left) and j < len(right) and compatible(left[i], right[j]):
+            pending.append((i if left_star else i + 1, j if right_star else j + 1))
+    return False
+
+
+# One fnmatch token. In a bracket class the first ']' after '[' or '[!' is literal.
+CHAR_TOKEN = re.compile(r"\[(?:!.|[^!])[^]]*\]|.", re.DOTALL)
+
+
+def _chars_overlap(left: str, right: str) -> bool:
+    if len(left) == 1 and left not in "*?":
+        return fnmatchcase(left, right)
+    if len(right) == 1 and right not in "*?":
+        return fnmatchcase(right, left)
+    # Class membership can change only at a range boundary or just after it.
+    candidates = {1, ord("/") + 1}
+    for char in left + right:
+        candidates.update((ord(char), ord(char) + 1))
+    return any(fnmatchcase(chr(n), left) and fnmatchcase(chr(n), right)
+               for n in candidates if 0 < n <= sys.maxunicode and n != ord("/"))
+
+
+def _segments_overlap(left: str, right: str) -> bool:
+    return _globs_intersect(CHAR_TOKEN.findall(left), CHAR_TOKEN.findall(right), "*", _chars_overlap)
+
+
+def _parts(pattern: str) -> list[str]:
+    if pattern.endswith("/"):
+        pattern += "**"
+    parts = posixpath.normpath(pattern).strip("/").split("/")
+    if parts[-1] == "**":
+        parts.append("*")  # A trailing globstar must reach a file below this directory.
+    return parts
+
+
+def _check_paths(n: int, body: str, previous: list[tuple[int, str]]) -> None:
+    paths = _allowed_paths(body)
+    for path in paths:
+        for other, pattern in previous:
+            if _globs_intersect(_parts(path), _parts(pattern), "**", _segments_overlap):
+                raise ValueError(f"allowed path {path} overlaps #{other}'s {pattern}")
+    previous.extend((n, path) for path in paths)
+
+
+def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
+         *, issue: dict[str, str] | None = None) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
-    issue = json.loads(run(["gh", "issue", "view", str(n), "--json", "title,body,state"], cwd=repo, check=True).stdout)
+    if issue is None:
+        issue = _read_issue(n, repo, run)
     if issue["state"] != "OPEN":
         return f"#{n}: skipped, issue is {issue['state']}"
     branch = f"{n}-{slug(issue['title'])}"
@@ -107,21 +198,38 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--pstack", type=int, action="append", default=[], help="issue that starts with poteto-mode")
     parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
 
+    issues = {}
+    if len(args.issues) > 1 and not args.allow_overlap:
+        previous: list[tuple[int, str]] = []
+        for n in args.issues:
+            try:
+                issue = issues[n] = _read_issue(n, repo, run)
+                if issue["state"] == "OPEN":
+                    _check_paths(n, issue["body"], previous)
+            except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
+                print(_failure(n, exc))
+                return 1
+
     def one(n: int) -> str:
         try:
-            return work(n, repo, n in args.pstack, args.dry_run, run, args.base)
+            return work(n, repo, n in args.pstack, args.dry_run, run, args.base, issue=issues.get(n))
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
-            detail = getattr(exc, "stderr", "") or ""
-            return f"#{n}: failed: {exc} {detail}".strip()
+            return _failure(n, exc)
 
     with ThreadPoolExecutor(max_workers=len(args.issues)) as pool:
         lines = list(pool.map(one, args.issues))
     for line in lines:
         print(line)
     return 1 if any(": failed" in line or "exited" in line for line in lines) else 0
+
+
+def _failure(n: int, exc: Exception) -> str:
+    detail = getattr(exc, "stderr", "") or ""
+    return f"#{n}: failed: {exc} {detail}".strip()
 
 
 if __name__ == "__main__":
