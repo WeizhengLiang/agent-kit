@@ -1,0 +1,215 @@
+"""Check stack.toml and the kit folders it governs.
+
+Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
+Exit 0 when clean. Exit 1 and print one line per problem otherwise.
+--installed also runs each cli row's version_cmd on this machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable
+from pathlib import Path
+
+SCHEMA = 1
+KINDS = {"cli", "skill", "hook", "action"}
+REQUIRED: dict[str, type] = {
+    "job": str,
+    "tool": str,
+    "kind": str,
+    "version": str,
+    "source": str,
+    "why": str,
+    "conflicts": list,
+}
+EXTRA_BY_KIND: dict[str, dict[str, type]] = {
+    "cli": {"version_cmd": str},
+    "skill": {"trigger": list},
+    "hook": {},
+    "action": {},
+}
+SHA = re.compile(r"[0-9a-f]{40}")
+SEMVER = re.compile(r"v?\d+(\.\d+){1,3}([-+][0-9A-Za-z.-]+)?")
+WHY_MAX = 120
+CODE_SUFFIXES = {
+    ".sh", ".bash", ".zsh", ".fish", ".py", ".js", ".mjs", ".cjs", ".ts",
+    ".rb", ".pl", ".ps1", ".bat", ".cmd", ".exe",
+}
+TESTED_DIRS = ("checks", "hooks")
+SKIP_PARTS = {"__pycache__", ".pytest_cache"}
+
+Runner = Callable[[list[str]], str]
+
+
+def check_rows(data: dict) -> list[str]:
+    """Check the parsed stack.toml for schema, pins, uniqueness and conflicts."""
+    problems: list[str] = []
+    if data.get("schema") != SCHEMA:
+        problems.append(f"schema must be {SCHEMA}")
+    unknown_top = set(data) - {"schema", "row"}
+    if unknown_top:
+        problems.append(f"unknown top-level keys: {sorted(unknown_top)}")
+    rows = data.get("row", [])
+    if not isinstance(rows, list) or not rows:
+        return problems + ["stack.toml needs at least one [[row]]"]
+    if not all(isinstance(row, dict) for row in rows):
+        return problems + ["every row must be a [[row]] table"]
+
+    jobs: dict[str, int] = {}
+    triggers: dict[str, str] = {}
+    for i, row in enumerate(rows, start=1):
+        where = f"row {i} ({row.get('job', '?')})"
+        kind = row.get("kind")
+        extra = EXTRA_BY_KIND.get(kind, {}) if isinstance(kind, str) else {}
+        allowed = REQUIRED | extra
+        for field, ftype in allowed.items():
+            if field not in row:
+                problems.append(f"{where}: missing field '{field}'")
+            elif not isinstance(row[field], ftype):
+                problems.append(f"{where}: '{field}' must be {ftype.__name__}")
+        for field in sorted(set(row) - set(allowed)):
+            problems.append(f"{where}: unknown field '{field}' for kind '{kind}'")
+        if kind not in KINDS:
+            problems.append(f"{where}: kind must be one of {sorted(KINDS)}")
+
+        job = row.get("job")
+        if isinstance(job, str):
+            if job in jobs:
+                problems.append(f"{where}: job '{job}' already in row {jobs[job]} (one tool per job)")
+            jobs.setdefault(job, i)
+
+        problems += _check_pin(where, kind, row.get("version"))
+
+        source = row.get("source")
+        if isinstance(source, str) and not source.startswith("https://"):
+            problems.append(f"{where}: source must be an https URL")
+
+        why = row.get("why")
+        if isinstance(why, str):
+            if not why.strip() or "\n" in why:
+                problems.append(f"{where}: why must be one non-empty line")
+            elif len(why) > WHY_MAX:
+                problems.append(f"{where}: why is {len(why)} chars, max {WHY_MAX}")
+
+        for trig in row.get("trigger", []) if kind == "skill" else []:
+            key = str(trig).strip().lower()
+            if key in triggers:
+                problems.append(f"{where}: trigger '{trig}' already used by skill '{triggers[key]}'")
+            triggers.setdefault(key, str(row.get("tool")))
+
+    tools = {row.get("tool"): row.get("job") for row in rows}
+    for i, row in enumerate(rows, start=1):
+        for other in row.get("conflicts", []) if isinstance(row.get("conflicts"), list) else []:
+            if other in tools and other != row.get("tool"):
+                problems.append(
+                    f"row {i} ({row.get('job')}): conflicts with '{other}', "
+                    f"which is in the stack for job '{tools[other]}'"
+                )
+    return problems
+
+
+def _check_pin(where: str, kind: object, version: object) -> list[str]:
+    if not isinstance(version, str):
+        return []
+    if kind in {"skill", "hook"}:
+        if not SHA.fullmatch(version):
+            return [f"{where}: version must be a 40-char commit sha for kind '{kind}'"]
+    elif not (SEMVER.fullmatch(version) or SHA.fullmatch(version)):
+        return [f"{where}: version '{version}' is not an exact pin"]
+    return []
+
+
+def check_tree(root: Path, rows: list[dict]) -> list[str]:
+    """Check the folders: vendored skills exist, skills/ has no code, code has tests."""
+    problems: list[str] = []
+    for row in rows:
+        if row.get("kind") == "skill":
+            skill_md = root / "skills" / str(row.get("tool")) / "SKILL.md"
+            if not skill_md.is_file():
+                problems.append(f"skill '{row.get('tool')}': missing {skill_md.relative_to(root)}")
+
+    for path in _files(root / "skills"):
+        if _is_code(path):
+            problems.append(f"{path.relative_to(root)}: executable code is not allowed in skills/")
+
+    for dirname in TESTED_DIRS:
+        for path in _files(root / dirname):
+            if path.name.startswith("test_") or path.name in {"conftest.py", "__init__.py"}:
+                continue
+            if _is_code(path) and not (path.parent / f"test_{path.stem}.py").is_file():
+                problems.append(f"{path.relative_to(root)}: no test file test_{path.stem}.py beside it")
+    return problems
+
+
+def _files(base: Path) -> list[Path]:
+    if not base.is_dir():
+        return []
+    return sorted(
+        p for p in base.rglob("*") if p.is_file() and not SKIP_PARTS.intersection(p.parts)
+    )
+
+
+def _is_code(path: Path) -> bool:
+    if path.suffix.lower() in CODE_SUFFIXES or path.stat().st_mode & 0o111:
+        return True
+    with path.open("rb") as handle:
+        return handle.read(2) == b"#!"
+
+
+def check_installed(rows: list[dict], run: Runner | None = None) -> list[str]:
+    """Run each cli row's version_cmd and compare its output to the pin."""
+    run = run or _run
+    problems: list[str] = []
+    for row in rows:
+        cmd = row.get("version_cmd")
+        if row.get("kind") != "cli" or not isinstance(cmd, str):
+            continue
+        want = str(row.get("version", "")).removeprefix("v")
+        try:
+            output = run(shlex.split(cmd))
+        except (OSError, subprocess.SubprocessError) as exc:
+            problems.append(f"{row.get('tool')}: '{cmd}' failed: {exc}")
+            continue
+        tokens = {t.removeprefix("v") for t in re.split(r"[\s(),;]+", output) if t}
+        if want not in tokens:
+            first = output.strip().splitlines()[0] if output.strip() else "no output"
+            problems.append(f"{row.get('tool')}: pinned {want}, installed '{first}'")
+    return problems
+
+
+def _run(argv: list[str]) -> str:
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
+    return done.stdout + done.stderr
+
+
+def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check stack.toml and the kit folders.")
+    parser.add_argument("path", nargs="?", default="stack.toml", type=Path)
+    parser.add_argument("--installed", action="store_true", help="also check local tool versions")
+    args = parser.parse_args(argv)
+
+    try:
+        data = tomllib.loads(args.path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"stack_check: cannot read {args.path}: {exc}")
+        return 1
+
+    rows = [r for r in data.get("row", []) if isinstance(r, dict)] if isinstance(data.get("row"), list) else []
+    problems = check_rows(data) + check_tree(args.path.resolve().parent, rows)
+    if args.installed:
+        problems += check_installed(rows, run)
+    for problem in problems:
+        print(f"stack_check: {problem}")
+    if problems:
+        return 1
+    print(f"stack_check: ok ({len(rows)} rows{', installed' if args.installed else ''})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

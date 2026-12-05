@@ -1,0 +1,45 @@
+# One row per agent job. One tool per job. checks/stack_check.py enforces the schema.
+# Fields: job, tool, kind (cli | skill | hook | action), version (exact pin), source,
+# why (one line), conflicts (tools that must not be in this stack).
+# kind = "cli" also needs version_cmd; kind = "skill" also needs trigger and skills/<tool>/SKILL.md.
+schema = 1
+
+[[row]]
+job = "build"
+tool = "codex"
+kind = "cli"
+version = "0.172.0"
+version_cmd = "codex --version"
+source = "https://github.com/openai/codex"
+why = "Phase 1 worker: builds one issue on one branch and opens one PR."
+conflicts = []
+
+[[row]]
+job = "plan-host"
+tool = "claude-code"
+kind = "cli"
+version = "2.1.337"
+version_cmd = "claude --version"
+source = "https://github.com/anthropics/claude-code"
+why = "The owner's session: plans work and writes issues with the owner."
+conflicts = []
+
+[[row]]
+job = "github"
+tool = "gh"
+kind = "cli"
+version = "2.104.0"
+version_cmd = "gh --version"
+source = "https://github.com/cli/cli"
+why = "Agents open issues and PRs and read CI results."
+conflicts = []
+
+[[row]]
+job = "kit-runtime"
+tool = "uv"
+kind = "cli"
+version = "0.13.13"
+version_cmd = "uv --version"
+source = "https://github.com/astral-sh/uv"
+why = "Runs the kit checks and tests, and installs the kit CLI."
+conflicts = []

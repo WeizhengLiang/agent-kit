@@ -1,0 +1,276 @@
+"""Tests for checks/stack_check.py. Each rule has one passing and one failing case."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import stack_check  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def cli_row(**over: object) -> dict:
+    row = {
+        "job": "build",
+        "tool": "codex",
+        "kind": "cli",
+        "version": "1.2.3",
+        "version_cmd": "codex --version",
+        "source": "https://github.com/openai/codex",
+        "why": "Builds one issue per branch.",
+        "conflicts": [],
+    }
+    return row | over
+
+
+def skill_row(**over: object) -> dict:
+    row = {
+        "job": "test-first",
+        "tool": "tdd",
+        "kind": "skill",
+        "version": SHA,
+        "source": "https://github.com/mattpocock/skills",
+        "why": "Red, green, refactor.",
+        "conflicts": [],
+        "trigger": ["tdd"],
+    }
+    return row | over
+
+
+def dump(rows: list[dict], schema: int = 1) -> str:
+    lines = [f"schema = {schema}"]
+    for row in rows:
+        lines.append("\n[[row]]")
+        lines += [f"{key} = {json.dumps(value)}" for key, value in row.items()]
+    return "\n".join(lines) + "\n"
+
+
+def kit(tmp_path: Path, rows: list[dict], skills: tuple[str, ...] = ()) -> Path:
+    (tmp_path / "stack.toml").write_text(dump(rows))
+    for name in skills:
+        (tmp_path / "skills" / name).mkdir(parents=True)
+        (tmp_path / "skills" / name / "SKILL.md").write_text("# skill\n")
+    return tmp_path / "stack.toml"
+
+
+def problems(rows: list[dict], schema: int = 1) -> list[str]:
+    import tomllib
+
+    return stack_check.check_rows(tomllib.loads(dump(rows, schema)))
+
+
+# --- the real file -------------------------------------------------------------
+
+
+def test_repo_stack_toml_passes():
+    assert stack_check.main([str(REPO / "stack.toml")]) == 0
+
+
+# --- rows ----------------------------------------------------------------------
+
+
+def test_valid_rows_pass():
+    assert problems([cli_row(), skill_row()]) == []
+
+
+def test_wrong_schema_fails():
+    assert any("schema" in p for p in problems([cli_row()], schema=2))
+
+
+def test_no_rows_fails():
+    assert stack_check.check_rows({"schema": 1}) == ["stack.toml needs at least one [[row]]"]
+
+
+def test_duplicate_job_fails():
+    found = problems([cli_row(), cli_row(tool="other", version_cmd="other --version")])
+    assert any("one tool per job" in p for p in found)
+
+
+def test_missing_field_fails():
+    row = cli_row()
+    del row["why"]
+    assert any("missing field 'why'" in p for p in problems([row]))
+
+
+def test_wrong_field_type_fails():
+    assert any("'conflicts' must be list" in p for p in problems([cli_row(conflicts="none")]))
+
+
+def test_unknown_field_fails():
+    assert any("unknown field 'verison'" in p for p in problems([cli_row(verison="1")]))
+
+
+def test_field_of_other_kind_fails():
+    assert any("unknown field 'trigger'" in p for p in problems([cli_row(trigger=["x"])]))
+
+
+def test_bad_kind_fails():
+    assert any("kind must be" in p for p in problems([cli_row(kind="plugin")]))
+
+
+@pytest.mark.parametrize("version", ["", "latest", "^1.2.3", "~1.2", ">=1.0", "1.x", "1"])
+def test_loose_cli_pin_fails(version: str):
+    assert any("not an exact pin" in p for p in problems([cli_row(version=version)]))
+
+
+@pytest.mark.parametrize("version", ["1.2.3", "v4.2.1", "0.13.13", "1.0.0-rc.1", SHA])
+def test_exact_cli_pin_passes(version: str):
+    assert problems([cli_row(version=version)]) == []
+
+
+@pytest.mark.parametrize("kind", ["skill", "hook"])
+def test_skill_and_hook_need_a_commit_sha(kind: str):
+    row = skill_row(kind=kind, version="1.2.3")
+    if kind == "hook":
+        del row["trigger"]
+    assert any("40-char commit sha" in p for p in problems([row]))
+
+
+def test_http_source_fails():
+    assert any("https" in p for p in problems([cli_row(source="http://example.com")]))
+
+
+def test_multi_line_why_fails():
+    assert any("one non-empty line" in p for p in problems([cli_row(why="one\ntwo")]))
+
+
+def test_empty_why_fails():
+    assert any("one non-empty line" in p for p in problems([cli_row(why="  ")]))
+
+
+def test_long_why_fails():
+    assert any("max 120" in p for p in problems([cli_row(why="x" * 121)]))
+
+
+def test_conflict_with_tool_in_stack_fails():
+    rows = [cli_row(conflicts=["pstack"]), skill_row(tool="pstack", trigger=["fix"])]
+    assert any("conflicts with 'pstack'" in p for p in problems(rows))
+
+
+def test_conflict_with_tool_not_in_stack_passes():
+    assert problems([cli_row(conflicts=["pstack"])]) == []
+
+
+def test_two_skills_on_one_trigger_fail():
+    rows = [skill_row(), skill_row(job="other", tool="other", trigger=["TDD "])]
+    assert any("trigger 'TDD ' already used by skill 'tdd'" in p for p in problems(rows))
+
+
+# --- tree ----------------------------------------------------------------------
+
+
+def test_skill_must_be_vendored(tmp_path: Path):
+    path = kit(tmp_path, [skill_row()])
+    assert stack_check.check_tree(path.parent, [skill_row()]) == [
+        "skill 'tdd': missing skills/tdd/SKILL.md"
+    ]
+
+
+def test_vendored_skill_passes(tmp_path: Path):
+    path = kit(tmp_path, [skill_row()], skills=("tdd",))
+    assert stack_check.check_tree(path.parent, [skill_row()]) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "mode"),
+    [("hook.sh", "echo hi\n", 0o644), ("run", "#!/bin/sh\necho hi\n", 0o644), ("tool", "x\n", 0o755)],
+)
+def test_code_in_skills_fails(tmp_path: Path, name: str, content: str, mode: int):
+    path = kit(tmp_path, [skill_row()], skills=("tdd",))
+    code = tmp_path / "skills" / "tdd" / name
+    code.write_text(content)
+    code.chmod(mode)
+    assert stack_check.check_tree(path.parent, [skill_row()]) == [
+        f"skills/tdd/{name}: executable code is not allowed in skills/"
+    ]
+
+
+@pytest.mark.parametrize("folder", ["checks", "hooks"])
+def test_code_without_test_fails(tmp_path: Path, folder: str):
+    (tmp_path / folder).mkdir()
+    (tmp_path / folder / "guard.py").write_text("x = 1\n")
+    assert stack_check.check_tree(tmp_path, []) == [
+        f"{folder}/guard.py: no test file test_guard.py beside it"
+    ]
+
+
+def test_code_with_test_passes(tmp_path: Path):
+    (tmp_path / "hooks").mkdir()
+    (tmp_path / "hooks" / "guard.sh").write_text("#!/bin/sh\n")
+    (tmp_path / "hooks" / "test_guard.py").write_text("def test_x(): pass\n")
+    assert stack_check.check_tree(tmp_path, []) == []
+
+
+# --- installed -----------------------------------------------------------------
+
+
+def fake(output: str):
+    return lambda argv: output
+
+
+def test_installed_version_matches():
+    assert stack_check.check_installed([cli_row()], fake("codex-cli 1.2.3\n")) == []
+
+
+def test_installed_v_prefix_matches():
+    assert stack_check.check_installed([cli_row(version="v1.2.3")], fake("tool 1.2.3")) == []
+
+
+def test_installed_version_differs():
+    found = stack_check.check_installed([cli_row()], fake("codex-cli 1.2.4\n"))
+    assert found == ["codex: pinned 1.2.3, installed 'codex-cli 1.2.4'"]
+
+
+def test_installed_version_is_not_a_substring_match():
+    found = stack_check.check_installed([cli_row(version="2.1.33")], fake("2.1.337 (Claude Code)"))
+    assert len(found) == 1
+
+
+def test_installed_tool_missing():
+    def missing(argv: list[str]) -> str:
+        raise FileNotFoundError(argv[0])
+
+    assert "failed" in stack_check.check_installed([cli_row()], missing)[0]
+
+
+def test_installed_command_exits_nonzero():
+    def broken(argv: list[str]) -> str:
+        raise subprocess.CalledProcessError(1, argv)
+
+    assert "failed" in stack_check.check_installed([cli_row()], broken)[0]
+
+
+# --- main ----------------------------------------------------------------------
+
+
+def test_main_reports_and_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    path = kit(tmp_path, [cli_row(), cli_row()])
+    assert stack_check.main([str(path)]) == 1
+    assert "one tool per job" in capsys.readouterr().out
+
+
+def test_main_installed_uses_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    path = kit(tmp_path, [cli_row()])
+    assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == 0
+    assert "ok (1 rows, installed)" in capsys.readouterr().out
+
+
+def test_main_bad_toml_exits_1(tmp_path: Path):
+    (tmp_path / "stack.toml").write_text("schema = = 1\n")
+    assert stack_check.main([str(tmp_path / "stack.toml")]) == 1
+
+
+def test_main_missing_file_exits_1(tmp_path: Path):
+    assert stack_check.main([str(tmp_path / "nope.toml")]) == 1
+
+
+def test_rows_that_are_not_tables_fail(tmp_path: Path):
+    (tmp_path / "stack.toml").write_text('schema = 1\nrow = ["x"]\n')
+    assert stack_check.main([str(tmp_path / "stack.toml")]) == 1
