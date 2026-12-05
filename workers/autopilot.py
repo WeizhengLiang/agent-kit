@@ -18,7 +18,6 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import merge_pr
@@ -182,7 +181,7 @@ class Job:
                                "conclusion": "failure" if done else None})
         return checks
 
-    def merge(self, check):
+    def merge(self, check, wt):
         head = self.pr["headRefOid"]
 
         # merge_pr discovers its own initial head. Guard its final command as well so a
@@ -197,13 +196,18 @@ class Job:
             kw["cwd"] = self.repo
             return subprocess.run(cmd, **kw)
 
-        # Each job has its own interpreter. Keep the adapter local to this invocation.
-        original = merge_pr.subprocess
+        # Check both revisions so adding a table enables the gate immediately
+        # and deleting an existing table requires the owner's attention.
+        has_rules = any(run(["git", "ls-tree", "--name-only", sha, "--", "rules.toml"],
+                            cwd=wt).stdout.strip() for sha in (head, self.pr["baseRefOid"]))
         try:
-            merge_pr.subprocess = SimpleNamespace(run=checked_run, PIPE=subprocess.PIPE)
-            merge_pr.merge_pr(self.remote, self.pr["number"], check, 60)
-        finally:
-            merge_pr.subprocess = original
+            merge_pr.merge_pr(self.remote, self.pr["number"], check, 60,
+                              rules=wt / "rules.toml" if has_rules else None, run_gh=checked_run)
+        except merge_pr.RulesRefused as exc:
+            self.live()
+            self.label("pr", "needs-owner")
+            self.record("needs-owner", str(exc))
+            return
         self.record("merge", f"approved {head}")
 
     def checkout(self, wt):
@@ -371,7 +375,7 @@ class Job:
             verdict = self.review(wt, env, scratch)
             self.live()
             if verdict["verdict"] == "approve":
-                self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"))
+                self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
                 return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)

@@ -51,6 +51,7 @@ class World:
         self.prs = [pr()]
         self.checks = [check()]
         self.worktrees = ""
+        self.rules_revisions = set()
         self.calls = []
         self.prompts = []
         self.verdict = {"verdict": "approve", "findings": []}
@@ -116,6 +117,9 @@ class World:
                 out = URL + ".git"
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
+            elif cmd[1] == "ls-tree":
+                assert cmd[-1] == "rules.toml"
+                out = "rules.toml\n" if self.rules_revisions.intersection(cmd) else ""
             elif cmd[1] == "rev-parse":
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):
@@ -232,6 +236,22 @@ def test_review_to_merge_on_reviewed_head(world, reviewer):
     assert world.has(reviewer) and not any("--admin" in cmd for cmd in world.calls)
     assert all(len(r) == 5 and r[4] for r in world.rows())
     assert any(r[2] == "merge" and HEAD in " ".join(r) for r in world.rows())
+
+
+@pytest.mark.parametrize("revision", [HEAD, BASE], ids=["added-at-head", "deleted-at-head"])
+def test_rules_refusal_pauses_pr_for_owner(world, monkeypatch, revision):
+    world.rules_revisions.add(revision)
+
+    def refuse(rules, head, remaining):
+        assert head == HEAD and rules.name == "rules.toml"
+        assert (rules.parent / ".git").is_dir()
+        raise ap.merge_pr.RulesRefused("missing enforcer")
+
+    monkeypatch.setattr(ap.merge_pr, "check_rules", refuse)
+    assert world.execute() == 0
+    assert "needs-owner" in ap.tags(world.prs[0])
+    assert len(world.prompts) == 1 and not world.has("gh", "pr", "merge")
+    assert any("missing enforcer" in r[3] for r in world.rows())
 
 
 @pytest.mark.parametrize("change", ["head", "owner"])
@@ -449,7 +469,7 @@ if tool == "git":
     elif args[0] == "rev-parse":
         print("a" * 40 + "\\n" + "b" * 40)
     else:
-        assert args[0] in {"worktree", "fetch", "checkout"}
+        assert args[0] in {"worktree", "fetch", "checkout", "ls-tree"}
 elif tool == "gh":
     if args[0] == "api":
         print(json.dumps(data("checks")))

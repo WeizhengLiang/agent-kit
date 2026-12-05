@@ -101,3 +101,8 @@ enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
 id = "autopilot-run-limits"
 source = "2026-12-05 #19: Overnight runs need a deadline, empty-queue and failure stops, and a read-only preview."
 enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
+
+[[rule]]
+id = "product-rules-at-merge"
+source = "2026-12-05 #21: Product CI could not run the private kit's checker, leaving the product rule table unchecked."
+enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_merge_pr.py", "workers/autopilot.py", "workers/test_autopilot.py"]
