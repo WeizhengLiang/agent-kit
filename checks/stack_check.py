@@ -157,6 +157,8 @@ def check_tree(root: Path, rows: list[dict]) -> list[str]:
                           for p in (base, *base.parents))
         for name in sorted(files):
             path = base / name
+            if path == Path("templates/hub/CLAUDE.md"):
+                continue  # The installer renders this file outside the kit.
             if name in AGENT_GUIDES or (rule_folder and path.suffix in {".md", ".mdc"}):
                 problems.append(f"{path}: move agent guidance to skills/<tool>/SKILL.md")
     for row in rows:
