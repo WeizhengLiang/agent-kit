@@ -21,8 +21,8 @@ LABELS = ("autopilot", "needs-owner", *FIX_LABELS, *INVALID_REVIEW_LABELS)
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
-def command(*args):
-    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+def command(*args, cwd=None):
+    return subprocess.run(args, check=True, capture_output=True, text=True, cwd=cwd).stdout
 
 
 def detail(exc):
@@ -157,13 +157,23 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
                                                    kit_owner="yes" if kit_owner else "no"))
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
+    skill_dir = hub / ".claude/skills"
     for source in skills():
-        link = hub / ".claude/skills" / source.name
+        link = skill_dir / source.name
         if not os.path.lexists(link):
             prepare_parent(link)
             print(f"link {link} -> {source}")
             if not dry:
                 link.symlink_to(source, target_is_directory=True)
+
+    if adopt:
+        for link in skill_dir.glob("coord-*"):
+            retired = KIT / "skills" / link.name
+            if link.is_symlink() and link.readlink() == retired and not retired.exists():
+                prepare_parent(link)
+                print(f"remove retired kit link {link}")
+                if not dry:
+                    link.unlink(missing_ok=True)
 
 
 class Report:
@@ -252,6 +262,22 @@ def check_repo(report, hub, repo, check, create_labels):
                     command("gh", "label", "create", name, "--repo", repo)
 
 
+def check_claude_pstack(hub):
+    try:
+        plugins = json.loads(command("claude", "plugin", "list", "--json", cwd=hub))
+        if not isinstance(plugins, list):
+            raise ValueError("expected a plugin list")
+        for plugin in plugins:
+            if not isinstance(plugin, dict) or plugin.get("id") != setup_codex_home.PSTACK:
+                continue
+            project = plugin.get("projectPath")
+            if plugin.get("enabled") is True and (not project or Path(project).resolve() == hub):
+                return
+        print("WARN Claude Code: pstack is missing or disabled in this hub")
+    except ERRORS as exc:
+        print(f"WARN Claude Code: could not check pstack: {detail(exc)}")
+
+
 def check_hub(hub, create_labels):
     report = Report()
     with report.item("gh auth status"):
@@ -275,6 +301,7 @@ def check_hub(hub, create_labels):
         check_repo(report, hub, repo, check, create_labels)
     with report.item("worker Codex home"):
         setup_codex_home.require_ready_home()
+    check_claude_pstack(hub)
     skill_dir = hub / ".claude/skills"
     sources = skills()
     for source in sources:

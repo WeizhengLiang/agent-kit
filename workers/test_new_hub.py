@@ -62,6 +62,14 @@ def offline(tmp_path, monkeypatch, ready_worker_home):
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("FAKE_GH", str(tmp_path))
+    claude = tmp_path / "claude"
+    claude.write_text("""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+assert sys.argv[1:] == ["plugin", "list", "--json"]
+print((Path.cwd() / "plugins.json").read_text() if Path("plugins.json").exists() else "[]")
+""")
+    claude.chmod(0o755)
     state = {"login": True, "protection": {"strict": True, "contexts": ["ci"]},
              "merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False},
              "form": True, "labels": LABELS}
@@ -86,8 +94,11 @@ def test_install_check_and_reinstall(offline):
     assert not hub.exists() and not (hub.parent / "calls").exists()
     subprocess.run(cli, cwd=hub.parent, check=True)
     assert (hub / "product/.git").is_dir()
-    for item in ("team/product", str(KIT), "Kit-owner hub: **no**"):
-        assert item in (hub / "CLAUDE.md").read_text()
+    guide = (hub / "CLAUDE.md").read_text()
+    assert len(guide.splitlines()) <= 6
+    assert "/coord-" not in guide and "/tidy-memory" not in guide
+    for item in ("team/product", str(KIT), "Kit-owner hub: **no**", "coordinator skill"):
+        assert item in guide
     assert (hub / "notes/coordinator-resume.md").is_file()
     for source in (KIT / "skills").glob("*/SKILL.md"):
         link = hub / ".claude/skills" / source.parent.name
@@ -127,12 +138,12 @@ def test_check_reports_independent_failures_and_only_creates_missing_labels(offl
     state_file.write_text(json.dumps(state))
     (ready_worker_home / "auth.json").unlink()
     (hub / "CLAUDE.md").unlink()
-    link = hub / ".claude/skills/coord-start"
+    link = hub / ".claude/skills/coordinator"
     link.unlink()
     link.symlink_to(hub)
     assert run(hub, "--check") == 1
     out = capsys.readouterr().out
-    for item in ("auth", "protection", "squash", "issue form", "autopilot", "Codex", "CLAUDE.md", "coord-start"):
+    for item in ("auth", "protection", "squash", "issue form", "autopilot", "Codex", "CLAUDE.md", "skill coordinator"):
         assert any("FAIL" in line and item in line for line in out.splitlines()), out
     assert "gh api" in out and "build" in out and "strict" in out and "gh repo edit" in out
     assert state == json.loads(state_file.read_text())
@@ -196,3 +207,33 @@ def test_conflicting_clone_and_guidance_name_is_refused_before_install(offline):
 def test_invalid_check_cannot_create_a_broken_inventory(offline):
     assert run(offline, "--repo", "team/product", "--required-check", "ci\nsecond line") == 1
     assert not offline.exists()
+
+
+@pytest.mark.parametrize(("plugins", "warn"), [
+    ([], True),
+    ([{"id": "pstack@cursor-plugins", "enabled": False}], True),
+    ([{"id": "pstack@cursor-plugins", "enabled": True}], False),
+    ([{"id": "pstack@cursor-plugins", "scope": "project", "projectPath": "/elsewhere", "enabled": True}], True),
+])
+def test_claude_pstack_warning_is_hub_specific_and_nonfatal(offline, capsys, plugins, warn):
+    assert run(offline, "--repo", "team/product") == 0
+    (offline / "plugins.json").write_text(json.dumps(plugins))
+    assert run(offline, "--check") == 0
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "WARN" in line and "pstack" in line]
+    assert bool(warnings) == warn
+
+
+def test_adopt_refreshes_old_kit_links_and_preserves_custom_links(offline):
+    args = ("--repo", "team/product", "--adopt")
+    assert run(offline, *args) == 0
+    skills = offline / ".claude/skills"
+    retired = skills / "coord-start"
+    retired.symlink_to(KIT / "skills/coord-start")
+    custom = skills / "coord-custom"
+    custom.symlink_to(offline / "custom")
+    assert run(offline, *args, "--dry-run") == 0
+    assert retired.is_symlink()
+    assert run(offline, *args) == 0
+    assert not retired.is_symlink()
+    assert custom.is_symlink()
+    assert (skills / "coordinator/SKILL.md").is_file()

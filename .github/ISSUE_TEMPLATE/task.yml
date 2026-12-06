@@ -1,0 +1,43 @@
+name: Task
+description: Request a product change.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: State the problem or desired outcome in one or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done check
+      description: Give a pass/fail condition.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Proof to show
+      placeholder: Output, screenshot, stored value or before/after measurement
+  - type: textarea
+    id: known
+    attributes:
+      label: What we know
+      placeholder: Plan sections, files, symptoms or links
+  - type: textarea
+    id: limits
+    attributes:
+      label: Limits
+  - type: input
+    id: paths
+    attributes:
+      label: Allowed paths
+      placeholder: 'src/**, `docs/with spaces/**`'
+    validations:
+      required: true
+  - type: input
+    id: blocked
+    attributes:
+      label: Blocked by
+      description: List issues that must merge first, or "none".
