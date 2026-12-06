@@ -11,12 +11,14 @@ import tomllib
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import setup_codex_home
 from autopilot import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
 
 KIT = Path(__file__).resolve().parents[1]
+NEW_PROJECT = KIT / "skills/new-project"
 LABELS = ("autopilot", "needs-owner", *FIX_LABELS, *INVALID_REVIEW_LABELS)
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
@@ -62,6 +64,26 @@ def skills():
     return sorted(p.parent for p in (KIT / "skills").glob("*/SKILL.md"))
 
 
+def user_skill_link():
+    return Path.home() / ".claude/skills" / NEW_PROJECT.name
+
+
+def links_to(link, source):
+    return link.is_symlink() and link.exists() and link.samefile(source)
+
+
+def install_user_skills():
+    link = user_skill_link()
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(NEW_PROJECT, target_is_directory=True)
+    except FileExistsError:
+        if not links_to(link, NEW_PROJECT):
+            raise ValueError(f"{link} is already occupied, expected a link to {NEW_PROJECT}")
+    else:
+        print(f"link {link} -> {NEW_PROJECT}")
+
+
 def default_check(repo):
     return "check" if repo_name(repo).lower() == "agent-kit" else "ci"
 
@@ -89,6 +111,24 @@ def read_hub(path):
 
 def checkouts(hub):
     return sorted(path.parent for path in hub.glob("*/.git"))
+
+
+def refresh_guide_repos(path, repos, dry):
+    # Replace only the inventory in the kit's generated header, including the old
+    # single-repo spelling. Keep the owner's other bytes and line endings intact.
+    original = path.read_bytes()
+    header = (rb"\A(# [\w.-]+ coordinator\r?\n\r?\n)"
+              rb"(?:Product repository|Repositories): `[^`\r\n]+`(?:, `[^`\r\n]+`)*"
+              rb"(?=\r?\nKit checkout: `)")
+    updated = re.sub(header, lambda m: m[1] + f"Repositories: {repos}".encode(), original)
+    if updated != original:
+        print(f"update repository list in {path}")
+        if not dry:
+            with TemporaryDirectory(dir=path.parent) as directory:
+                staged = Path(directory) / path.name
+                staged.write_bytes(updated)
+                staged.chmod(path.stat().st_mode)
+                staged.replace(path)
 
 
 def install(hub, repo, kit_owner, adopt, dry, required_check):
@@ -152,9 +192,14 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
             check_clone(hub, repo)
 
     template = KIT / "templates/hub"
-    guide = (template / "CLAUDE.md").read_text(encoding="utf-8")
-    write_missing(hub / "CLAUDE.md", guide.format(product=product, repo=repo, kit=KIT,
-                                                   kit_owner="yes" if kit_owner else "no"))
+    guide_path = hub / "CLAUDE.md"
+    repo_list = ", ".join(f"`{name}`" for name in config["repos"])
+    if not guide_path.is_symlink() and guide_path.is_file():
+        refresh_guide_repos(guide_path, repo_list, dry)
+    else:
+        guide = (template / "CLAUDE.md").read_text(encoding="utf-8")
+        write_missing(guide_path, guide.format(product=product, repos=repo_list, kit=KIT,
+                                               kit_owner="yes" if kit_owner else "no"))
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
     skill_dir = hub / ".claude/skills"
@@ -302,12 +347,15 @@ def check_hub(hub, create_labels):
     with report.item("worker Codex home"):
         setup_codex_home.require_ready_home()
     check_claude_pstack(hub)
+    if not links_to(user_skill_link(), NEW_PROJECT):
+        print("WARN /new-project: ~/.claude/skills/new-project should link to this kit's skills/new-project "
+              "(install with --install-user-skills)")
     skill_dir = hub / ".claude/skills"
     sources = skills()
     for source in sources:
         link = skill_dir / source.name
         with report.item(f"skill {source.name}"):
-            if not link.is_symlink() or not link.exists() or not link.samefile(source):
+            if not links_to(link, source):
                 raise ValueError(f"expected a symlink to {source}")
     for link in skill_dir.glob("*"):
         if link.is_symlink() and not link.exists():
@@ -323,7 +371,9 @@ def check_hub(hub, create_labels):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hub", required=True, type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--hub", type=Path)
+    target.add_argument("--install-user-skills", action="store_true", help="install /new-project for this user")
     parser.add_argument("--repo", metavar="OWNER/NAME")
     parser.add_argument("--kit-owner", action="store_true")
     parser.add_argument("--adopt", action="store_true", help="add missing items to an existing hub")
@@ -332,11 +382,17 @@ def main(argv=None):
     parser.add_argument("--create-labels", action="store_true", help="create missing labels during --check")
     parser.add_argument("--required-check", help="CI check name (default: ci for products, check for agent-kit)")
     args = parser.parse_args(argv)
-    if args.check and any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check)):
+    install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check))
+    if args.install_user_skills and (install_options or args.check or args.create_labels):
+        parser.error("use --install-user-skills on its own")
+    if args.check and install_options:
         parser.error("use --check with --hub and optionally --create-labels")
-    if not args.check and (not args.repo or args.create_labels):
+    if args.hub and not args.check and (not args.repo or args.create_labels):
         parser.error("installation requires --repo, and --create-labels requires --check")
     try:
+        if args.install_user_skills:
+            install_user_skills()
+            return 0
         hub = args.hub.expanduser().resolve()
         if args.check:
             return check_hub(hub, args.create_labels)

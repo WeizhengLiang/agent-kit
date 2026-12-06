@@ -74,6 +74,16 @@ def test_bad_front_matter(notes, header):
     assert result.returncode == 1 and "build.md: bad front matter" in result.stdout
 
 
+@pytest.mark.parametrize("type_field", ["type: project", "metadata:\n  type: project"])
+def test_valid_front_matter_without_ruby(notes, monkeypatch, type_field):
+    memory, resume = notes
+    monkeypatch.setenv("PATH", str(memory))
+    (memory / "MEMORY.md").write_text("- [[build]]\n")
+    (memory / "build.md").write_text(HEADER.replace("type: project", type_field))
+    result = audit(memory, resume)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
 def test_absent_index_and_resume(notes):
     memory, resume = notes
     resume.unlink()

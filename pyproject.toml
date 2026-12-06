@@ -3,7 +3,9 @@ name = "agent-kit"
 version = "0.1.0"
 description = "How work gets done in product repos: stack pins, skills, checks, hooks, Actions templates."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "pyyaml>=6",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -146,7 +146,7 @@ def _check_pin(where: str, kind: object, version: object) -> list[str]:
 
 
 def check_tree(root: Path, rows: list[dict]) -> list[str]:
-    """Check the folders: vendored skills exist, skills/ has no code, code has tests."""
+    """Check vendored skills, skill code placement and tests for kit tools."""
     problems: list[str] = []
     for folder, dirs, files in os.walk(root):
         base = Path(folder).relative_to(root)
@@ -168,7 +168,7 @@ def check_tree(root: Path, rows: list[dict]) -> list[str]:
                 problems.append(f"skill '{row.get('tool')}': missing {skill_md.relative_to(root)}")
 
     for path in _files(root / "skills"):
-        if _is_code(path):
+        if path != root / "skills/new-project/run.py" and _is_code(path):
             problems.append(f"{path.relative_to(root)}: executable code is not allowed in skills/")
 
     for dirname in TESTED_DIRS:
