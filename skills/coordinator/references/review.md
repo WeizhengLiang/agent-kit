@@ -1,7 +1,6 @@
----
-name: coord-review
-description: Use when a worker PR needs a decision against its issue and its exact head.
----
+# Review a worker PR
+
+Use the shipping playbook in pstack's poteto-mode skill for the verdict. It counts only when an independent agent runs the change as a user would.
 
 1. Read the linked issue, its Allowed paths, and the worker report in the PR body.
    Record the base and head with `gh pr view "$pr" --repo "$repo" --json body,baseRefOid,headRefOid,closingIssuesReferences`.
@@ -12,8 +11,8 @@ description: Use when a worker PR needs a decision against its issue and its exa
    Run the scope check below, which also checks both sides of renames.
    Inspect code where the report, stats, or acceptance evidence leaves a question.
 4. Run any named real-data check yourself in a local review checkout. Keep personal data in gitignored folders outside worker worktrees.
-   Compare measurements with the issue. In production, two of four real checks failed on 2026-12-06 after synthetic tests passed.
-5. Choose one outcome. **Merge** through `/coord-merge` when the evidence meets the done check.
+   Compare measurements with the issue.
+5. Choose one outcome. **Merge** with the merge reference when the evidence meets the done check.
    **Merge and file a fix issue** for an accepted partial result. Include the measured findings and remaining acceptance criteria.
    **Close with findings** when the change fails acceptance or introduces a regression. Leave evidence on the PR.
 6. After a merge, repeat the named real-data check on merged main. Record measurements and file any newly observed failure.

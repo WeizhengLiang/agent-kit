@@ -1,7 +1,4 @@
----
-name: coord-autopilot
-description: Use when the owner approves unattended work or when an autopilot run needs follow-up.
----
+# Run autopilot
 
 1. Confirm the repo, approved issue numbers, hours, and reviewer with the owner. Use `codex` or `claude` for the reviewer.
    Restrict kit runs to the kit-owner hub because autopilot can launch workers and merge PRs.

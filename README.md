@@ -1,7 +1,7 @@
 # agent-kit
 
-Shared tooling for the owner's product repositories. Keep the kit outside product checkouts. Install plugins in the agent tool's own directory and copy only the templates a product needs.
+Shared tooling for the owner's product repositories. Each product hub uses the same kit checkout. Start Claude Code in a hub and ask for work in plain words. The coordinator skill handles planning, issues, workers, review, and merging the checked PR head.
 
-Give each top-level folder one purpose. Put judgment calls that need a playbook in `skills/`. Keep checks deterministic and shared Actions templates in `workflows/`. The coordinator merges worker PRs with `workers/merge_pr.py` after the required check passes on the exact head.
+To create a hub, say “set up a new project for OWNER/NAME.” The coordinator installs and checks it. Start `claude` in the new folder.
 
-See the [coordinator guide](skills/coord-start/guide.md) to install a hub and use its skills.
+The kit's only slash command is `/tidy-memory`. It audits the hub's memory and resume note and asks before applying changes. See the [coordinator guide](skills/coordinator/guide.md) for the hub layout and pstack commands.

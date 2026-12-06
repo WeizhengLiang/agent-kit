@@ -1,7 +1,4 @@
----
-name: coord-merge
-description: Use after review approval to update the branch and squash-merge the checked head.
----
+# Merge an approved head
 
 1. Confirm this hub owns the target work. Only the kit-owner hub merges kit PRs, so two coordinators cannot race.
    Set `check` to the required check in `hub.toml`.

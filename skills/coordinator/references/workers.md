@@ -1,10 +1,7 @@
----
-name: coord-workers
-description: Use to dispatch background Codex workers for approved issue numbers with disjoint scopes.
----
+# Start workers
 
 1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
-   Use `/coord-kit-change` for kit issues. One hub controls the kit queue.
+   Only the kit-owner hub dispatches kit workers.
 2. Set `checkout` to the local product checkout. Pass all parallel issue numbers to one launcher invocation.
    The launcher compares their globs. Sequence overlapping issues because concurrent workers could change the same files.
 3. Replace the example numbers below with the approved issue numbers. Preview and start that group in the same shell.

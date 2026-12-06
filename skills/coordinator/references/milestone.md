@@ -1,7 +1,4 @@
----
-name: coord-milestone
-description: Use at a milestone or before handoff to replace the hub resume note.
----
+# Replace the resume note
 
 1. Check current issue and PR states, running jobs, and outstanding owner decisions. The next session needs current facts.
 2. Write a complete replacement in a temporary file beside `$hub/notes/coordinator-resume.md`.
