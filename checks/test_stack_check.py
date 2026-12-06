@@ -348,3 +348,12 @@ def test_installed_checks_enabled_pstack_in_configured_home(tmp_path, monkeypatc
     assert stack_check.main([str(path), "--installed"]) == result
     if result:
         assert "pstack" in capsys.readouterr().out
+
+
+def test_installer_template_is_allowed_only_at_its_source_path(tmp_path):
+    path = tmp_path / "templates/hub/CLAUDE.md"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert stack_check.check_tree(tmp_path, []) == []
+    path.rename(path.parent / "AGENTS.md")
+    assert stack_check.check_tree(tmp_path, [])
