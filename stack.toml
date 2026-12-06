@@ -4,7 +4,7 @@
 # kind = "cli" also needs version_cmd; kind = "skill" also needs trigger and skills/<tool>/SKILL.md.
 schema = 1
 # Prepare this home with `uv run python workers/setup_codex_home.py`.
-worker_codex_home = "/Volumes/DevSSD/dev/production/.codex-workers"
+worker_codex_home = "~/.codex-workers"
 
 [[row]]
 job = "build"

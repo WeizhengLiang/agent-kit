@@ -56,10 +56,44 @@ def break_worker_home(home, fault, monkeypatch):
         path.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
 
 
-def test_shipped_worker_home():
-    assert setup.worker_home() == Path("/Volumes/DevSSD/dev/production/.codex-workers")
-    build = next(row for row in tomllib.loads(setup.STACK_PATH.read_text())["row"] if row["job"] == "build")
+def test_shipped_worker_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stack = tomllib.loads(setup.STACK_PATH.read_text())
+    assert stack["worker_codex_home"] == "~/.codex-workers"
+    assert setup.worker_home() == tmp_path / ".codex-workers"
+    build = next(row for row in stack["row"] if row["job"] == "build")
     assert (build["model"], build["model_reasoning_effort"]) == ("gpt-6.2-astra", "xhigh")
+
+
+@pytest.mark.parametrize("configured", ["~", "~/.codex", "~/.codex/workers"])
+def test_rejects_expanded_path_overlapping_owner(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="must be separate from"):
+        setup.worker_home({"worker_codex_home": configured})
+
+
+def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
+    legacy = tmp_path / "old hub" / ".codex-workers"
+    home = tmp_path / "new home" / ".codex-workers"
+    home.parent.mkdir()
+    monkeypatch.setenv("HOME", str(home.parent))
+    stack = tmp_path / "stack.toml"
+    stack.write_text(f'worker_codex_home = "{home}"\n')
+    monkeypatch.setattr(setup, "STACK_PATH", stack)
+    monkeypatch.setattr(setup, "LEGACY_WORKER_HOME", legacy)
+
+    with pytest.raises(setup.HomeNotReady, match="codex login"):
+        setup.require_ready_home()
+
+    legacy.mkdir(parents=True)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_ready_home()
+    assert shlex.join(["mv", str(legacy), str(home)]) in str(error.value).splitlines()
+    assert "codex login" not in str(error.value)
+
+    home.mkdir()
+    with pytest.raises(setup.HomeNotReady, match="codex login"):
+        setup.require_ready_home()
 
 
 @pytest.mark.parametrize("location", ["relative", "checkout", "linked-checkout", "owner"])
