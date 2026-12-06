@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 KIT = Path(__file__).resolve().parents[1]
 STACK_PATH = KIT / "stack.toml"
+LEGACY_WORKER_HOME = Path("/Volumes/DevSSD/dev/production/.codex-workers")
 MARKETPLACE = "cursor-plugins"
 PSTACK = "pstack@" + MARKETPLACE
 MODEL_KEYS = ("model", "model_reasoning_effort")
@@ -28,9 +29,10 @@ def worker_home(stack: dict | None = None) -> Path:
     if stack is None:
         stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
     value = stack.get("worker_codex_home")
-    if not isinstance(value, str) or not Path(value).is_absolute():
+    path = Path(os.path.expanduser(value)) if isinstance(value, str) else None
+    if path is None or not path.is_absolute():
         raise ValueError("worker_codex_home must be an absolute path")
-    home = Path(value).resolve()
+    home = path.resolve()
     owner = (Path.home() / ".codex").resolve()
     if home.is_relative_to(owner) or owner.is_relative_to(home):
         raise ValueError(f"worker_codex_home must be separate from {owner}")
@@ -130,8 +132,12 @@ def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
     try:
         stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
         home = worker_home(stack)
+        needs_move = not home.exists() and LEGACY_WORKER_HOME.is_dir()
     except (OSError, ValueError) as exc:
         raise HomeNotReady(f"{exc}\n{setup}\nUse the worker login command printed by setup.") from exc
+    if needs_move:
+        move = shlex.join(["mv", str(LEGACY_WORKER_HOME), str(home)])
+        raise HomeNotReady(f"Missing worker Codex home at {home}. Move the existing home with this command.\n{move}")
     try:
         if not (home / "auth.json").is_file():
             raise ValueError(f"missing {home / 'auth.json'}")
