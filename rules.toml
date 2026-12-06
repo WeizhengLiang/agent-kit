@@ -120,4 +120,15 @@ enforced_by = [
 [[rule]]
 id = "kit-single-owner"
 source = "2026-12-06 #31: Only the kit-owner hub starts kit workers and merges kit PRs. Other hubs share its checkout."
-enforced_by = ["workers/new_hub.py", "templates/hub/CLAUDE.md"]
+enforced_by = [
+    "workers/new_hub.py", "workers/test_new_hub.py",
+    "workers/run_workers.py", "workers/test_run_workers.py",
+    "workers/merge_pr.py", "workers/test_merge_pr.py",
+    "workers/autopilot.py", "workers/test_autopilot.py",
+    "workers/daily.py", "workers/test_daily.py",
+]
+
+[[rule]]
+id = "clean-finished-worker-worktrees"
+source = "2026-12-06 #40: Finished worker worktrees accumulated and cleanup had to preserve uncommitted work and logs."
+enforced_by = ["workers/cleanup_worktrees.py", "workers/merge_pr.py", "workers/test_cleanup_worktrees.py"]

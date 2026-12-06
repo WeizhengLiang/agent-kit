@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_new_hub import runner_hubs, write_inventory
+
 import autopilot as ap
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
@@ -49,7 +51,7 @@ def inline_job(job, scratch):
 class World:
     def __init__(self, tmp, monkeypatch):
         self.repo = tmp / "project"
-        self.repo.mkdir()
+        self.repo.mkdir(exist_ok=True)
         self.issues = [issue()]
         self.prs = [pr()]
         self.checks = [check()]
@@ -123,7 +125,7 @@ class World:
                 out = self.worktrees
             elif cmd[1:3] == ["worktree", "add"]:
                 Path(cmd[-2]).mkdir(parents=True)
-            elif cmd[1:3] == ["remote", "get-url"]:
+            elif "get-url" in cmd:
                 out = URL + ".git"
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
@@ -211,8 +213,8 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch, ready_worker_home):
-    w = World(tmp_path, monkeypatch)
+def world(runner_hubs, monkeypatch, ready_worker_home):
+    w = World(runner_hubs[1], monkeypatch)
     monkeypatch.setenv("GH_TOKEN", "owner")
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
     monkeypatch.setattr(ap, "monotonic", lambda: w.clock)
@@ -279,7 +281,7 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
     assert all((c[0] == "gh" and tuple(c[1:3]) in reads) or
                (c[0] == "git" and c[1:3] in (["worktree", "list"], ["remote", "get-url"]))
                for c in world.calls)
-    assert list(world.repo.parent.iterdir()) == [world.repo]
+    assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
 
 
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
@@ -447,7 +449,7 @@ def test_dry_prs_plan_fix_review_update_and_owner_without_writes(world, capsys):
                c[0] == "gh" and c[2] in {"list", "view"} or
                c[:3] in (["git", "worktree", "list"], ["git", "remote", "get-url"])
                for c in world.calls)
-    assert list(world.repo.parent.iterdir()) == [world.repo]
+    assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
 
 
 def test_partial_escalation_retries_only_the_missing_label(world):
@@ -613,9 +615,15 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     repo = tmp_path / "project"
     repo.mkdir()
     write_test_stack(tmp_path)
-    workers = tmp_path / "workers"
-    workers.mkdir()
-    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "merge_pr.py"):
+    (repo / ".git").mkdir()
+    kit = tmp_path / "production/agent-kit"
+    kit.parent.mkdir()
+    write_inventory(tmp_path, kit, REPO)
+    (kit.parent / "hubs.toml").write_text("hubs = " + json.dumps([str(tmp_path)]))
+    workers = kit / "workers"
+    workers.mkdir(parents=True)
+    shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
+    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -633,7 +641,7 @@ with (root / "commands").open("a") as log:
 def data(name):
     return json.loads((root / name).read_text())
 if tool == "git":
-    if args[:2] == ["remote", "get-url"]:
+    if "get-url" in args:
         print("https://github.com/octo/project.git")
     elif args[0] == "clone":
         (Path(args[-1]) / ".git").mkdir(parents=True)
@@ -685,7 +693,7 @@ else:
         (bin_dir / name).symlink_to(fake)
     env = dict(os.environ, PATH=str(bin_dir), FIXTURE=str(tmp_path), GH_TOKEN="test")
     result = subprocess.run([sys.executable, workers / "autopilot.py", "--repo", str(repo), "--interval", "0.02",
-                             "--hours", "0.01"], env=env, text=True, capture_output=True, timeout=15)
+                             "--hours", "0.01"], env=env, cwd=repo, text=True, capture_output=True, timeout=15)
     logs = repo.parent / "project-wt/logs"
     rows = next(logs.glob("*.tsv")).read_text()
     assert result.returncode == 0, (result.stderr, rows)
@@ -703,21 +711,12 @@ def test_second_failed_fix_escalates_instead_of_running_a_third_worker(world):
     assert all("needs-owner" in ap.tags(item) for item in (world.prs[0], world.issues[0]))
 
 
-def test_fork_fix_publishes_to_the_pr_branch_in_its_own_repository(world, monkeypatch):
+def test_fork_fix_stays_in_the_fork_owners_hub(world):
     world.prs[0]["isCrossRepository"] = True
     world.checks = [check(conclusion="failure")]
-    fork = "https://github.com/fork/project.git"
-    def run(cmd, **kw):
-        if cmd[:3] == ["gh", "api", f"repos/{REPO}/pulls/20"]:
-            out = {"head": {"sha": HEAD, "ref": "topic-20", "repo": {"clone_url": fork}}}
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(out))
-        result = world.run(cmd, **kw)
-        if cmd[:2] == ["git", "push"]:
-            world.issues[0]["state"] = "CLOSED"
-        return result
-    monkeypatch.setattr(subprocess, "run", run)
     assert world.execute() == 0
-    assert world.has("git", "push", fork, f"{COMMIT}:refs/heads/topic-20")
+    assert not world.has("git", "push") and not world.has("gh", "pr", "update-branch")
+    assert any("fork" in row[3] for row in world.rows())
 
 
 def test_deadline_reaps_an_active_item_process(world):
@@ -773,3 +772,26 @@ def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert [line.split("\t")[1] for line in lines if "\tlaunch\t" in line] == ["issue#2"]
     assert any("overlaps #9" in line for line in lines)
+
+
+def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):
+    owner, _ = runner_hubs
+    monkeypatch.setattr(ap, "gh", lambda *args: pytest.fail("foreign queue read"))
+    assert ap.main(["--repo", str(owner / "agent-kit"), "--dry-run"]) == 1
+    assert str(owner) in capsys.readouterr().err and not (owner / "agent-kit-wt").exists()
+
+
+def test_approved_fork_can_merge_into_owned_repo(world):
+    world.prs[0]["isCrossRepository"] = True
+    assert world.execute() == 0
+    assert world.has("gh", "pr", "merge") and not world.has("git", "push")
+
+
+def test_remote_identity_mismatch_never_reaches_queue_on_retry(world, monkeypatch):
+    def redirected(cmd, **kw):
+        if cmd[:3] == ["gh", "repo", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"nameWithOwner": "other/project", "url": URL}))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", redirected)
+    assert world.execute() == 1
+    assert not world.has("gh", "label") and not world.has("gh", "issue", "list")

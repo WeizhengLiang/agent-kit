@@ -11,11 +11,28 @@ from threading import Barrier
 
 import pytest
 
+from test_new_hub import runner_hubs, write_inventory
+
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
 from test_setup_codex_home import break_worker_home, ready_worker_home
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
+
+
+@pytest.fixture(autouse=True)
+def launcher_hub(tmp_path, monkeypatch):
+    import new_hub
+    kit = tmp_path / "production/agent-kit"
+    monkeypatch.setattr(new_hub, "KIT", kit)
+    kit.parent.mkdir()
+    write_inventory(tmp_path, kit, "octo/repo")
+    (kit.parent / "hubs.toml").write_text("hubs = " + json.dumps([str(tmp_path)]))
+    checkout = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "https://github.com/octo/repo"], check=True)
+    monkeypatch.chdir(tmp_path)
+
 
 SHA = "a" * 40
 
@@ -24,6 +41,8 @@ def fake(state: str = "OPEN", bodies: dict[int, str] | None = None):
     calls: list[list[str]] = []
 
     def run(cmd, **kw):
+        if cmd[0] == "git" and "get-url" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/octo/repo", "")
         calls.append(cmd)
         if cmd[:3] == ["gh", "issue", "view"]:
             body = bodies[int(cmd[3])] if bodies is not None else "### Goal\n\nx"
@@ -164,7 +183,7 @@ def test_disjoint_issues_run_together(tmp_path: Path, capsys, ready_worker_home)
             both_workers.wait(timeout=5)
         return run(cmd, **kw)
 
-    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=synchronized_run) == 0
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "1", "2"], run=synchronized_run) == 0
     out = capsys.readouterr().out.splitlines()
     assert [line[:3] for line in out] == ["#1:", "#2:"]
     assert sorted(cmd[3] for cmd in calls if cmd[:3] == ["gh", "issue", "view"]) == ["1", "2"]
@@ -207,7 +226,7 @@ def test_shared_path_refuses_whole_batch_but_each_issue_runs_alone(tmp_path, cap
         3: f"Allowed paths: {shared}",
     }
     run, calls = fake(bodies=bodies)
-    args = ["--repo", str(tmp_path), "--dry-run"]
+    args = ["--repo", str(tmp_path / "repo"), "--dry-run"]
     assert run_workers.main([*args, "1", "2", "3"], run=run) != 0
     out = capsys.readouterr().out
     assert "#2" in out and "#3" in out and shared in out
@@ -230,7 +249,7 @@ def test_shared_path_refuses_whole_batch_but_each_issue_runs_alone(tmp_path, cap
 ])
 def test_globs_can_match_the_same_file_even_in_an_empty_repo(tmp_path, capsys, left, right, overlap):
     run, _ = fake(bodies={1: f"Allowed paths: `{left}`", 2: f"Allowed paths: `{right}`"})
-    code = run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=run)
+    code = run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "1", "2"], run=run)
     assert (code != 0) == overlap
     if overlap:
         out = capsys.readouterr().out
@@ -240,7 +259,7 @@ def test_globs_can_match_the_same_file_even_in_an_empty_repo(tmp_path, capsys, l
 @pytest.mark.parametrize("body", ["### Goal\n\nx", "Allowed paths:   \n\n### Blocked by\nnone"])
 def test_missing_paths_refuse_parallel_run(tmp_path, capsys, body):
     run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: body})
-    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1", "2"], run=run) != 0
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "1", "2"], run=run) != 0
     out = capsys.readouterr().out
     assert "#2" in out and "Allowed paths:" in out
     assert all(cmd[:3] == ["gh", "issue", "view"] for cmd in calls)
@@ -248,7 +267,7 @@ def test_missing_paths_refuse_parallel_run(tmp_path, capsys, body):
 
 def test_allow_overlap_skips_the_check(tmp_path, capsys):
     run, _ = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: workers/**", 3: ""})
-    args = ["--repo", str(tmp_path), "--dry-run", "--allow-overlap", "1", "2", "3"]
+    args = ["--repo", str(tmp_path / "repo"), "--dry-run", "--allow-overlap", "1", "2", "3"]
     assert run_workers.main(args, run=run) == 0
     assert capsys.readouterr().out.count("would run") == 3
 
@@ -261,19 +280,19 @@ def test_main_reports_a_failed_worker(tmp_path: Path, capsys):
             raise subprocess.CalledProcessError(1, cmd, stderr="gh: not found")
         return run(cmd, **kw)
 
-    assert run_workers.main(["--repo", str(tmp_path), "1"], run=broken) == 1
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"], run=broken) == 1
     assert "#1: failed" in capsys.readouterr().out
 
 
 def test_base_branch_is_used_for_start_and_pr(tmp_path: Path, capsys):
     run, _ = fake()
-    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "--base", "1-skeleton", "2"], run=run) == 0
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "--base", "1-skeleton", "2"], run=run) == 0
     assert "from 1-skeleton:" in capsys.readouterr().out
 
 
 def test_duplicate_issue_refused_even_with_allow_overlap(tmp_path, capsys):
     run, calls = fake()
-    args = ["--repo", str(tmp_path), "--allow-overlap", "--dry-run", "1", "1"]
+    args = ["--repo", str(tmp_path / "repo"), "--allow-overlap", "--dry-run", "1", "1"]
     assert run_workers.main(args, run=run) == 1
     assert "#1" in capsys.readouterr().out
     assert not calls
@@ -285,7 +304,7 @@ def test_duplicate_issue_refused_even_with_allow_overlap(tmp_path, capsys):
 ])
 def test_invalid_scope_refused_even_for_one_issue(tmp_path, capsys, declaration):
     run, calls = fake(bodies={1: declaration})
-    assert run_workers.main(["--repo", str(tmp_path), "--dry-run", "1"], run=run) == 1
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "1"], run=run) == 1
     assert "Allowed paths:" in capsys.readouterr().out
     assert not any(c[0] == "codex" for c in calls)
 
@@ -375,3 +394,31 @@ def test_commit_hook_cannot_publish_an_extra_file(tmp_path, monkeypatch, capsys)
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
     assert "private.txt" in capsys.readouterr().out
     assert not any(c[:2] in (["git", "push"], ["gh", "pr"]) for c in calls)
+
+
+def test_launcher_refuses_foreign_checkout(runner_hubs, capsys):
+    owner, _ = runner_hubs
+    run, calls = fake()
+    assert run_workers.main(["--repo", str(owner / "agent-kit"), "--dry-run", "7"], run=run) == 1
+    assert str(owner) in capsys.readouterr().err and not calls
+
+
+def test_launcher_refuses_foreign_push_destination(runner_hubs, capsys):
+    owner, project = runner_hubs
+    repo = project / "project"
+    subprocess.run(["git", "remote", "set-url", "--push", "origin", "git@github.com:team/agent-kit.git"],
+                   cwd=repo, check=True)
+    run, calls = fake()
+    assert run_workers.main(["--repo", str(repo), "--dry-run", "1"], run=run) == 1
+    assert str(owner) in capsys.readouterr().err and not calls
+
+
+def test_runner_uses_shared_kits_registry(runner_hubs, capsys):
+    owner, hub = runner_hubs
+    fake_kit = hub / "local/kit"
+    fake_kit.parent.mkdir()
+    write_inventory(hub, fake_kit, "octo/project")
+    (fake_kit.parent / "hubs.toml").write_text("hubs = " + json.dumps([str(hub)]))
+    run, calls = fake()
+    assert run_workers.main(["--repo", str(hub / "project"), "--dry-run", "1"], run=run) == 1
+    assert not calls and str(owner / "agent-kit") in capsys.readouterr().err

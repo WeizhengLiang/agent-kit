@@ -1,8 +1,10 @@
 """Install a coordinator hub or check its local and GitHub settings."""
 
 import argparse
+import fcntl
 import json
 import os
+import plistlib
 import re
 import shlex
 import subprocess
@@ -14,8 +16,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-import setup_codex_home
-from autopilot import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
+if __package__:
+    from . import setup_codex_home
+else:
+    import setup_codex_home
+
+FIX_LABELS = ("autopilot-fix-1", "autopilot-fix-2")
+INVALID_REVIEW_LABELS = ("autopilot-invalid-review-1", "autopilot-invalid-review-2")
+LIST_LIMIT = "1000000"  # gh paginates up to this limit (default 30).
 
 KIT = Path(__file__).resolve().parents[1]
 NEW_PROJECT = KIT / "skills/new-project"
@@ -44,10 +52,14 @@ def repo_name(repo):
 def checkout_repo(path):
     if not (path / ".git").exists():
         raise ValueError(f"missing clone at {path}")
-    origin = command("git", "-C", str(path), "remote", "get-url", "origin").strip()
+    origin = command("git", "remote", "get-url", "origin", cwd=path).strip()
+    return github_repo(origin)
+
+
+def github_repo(origin):
     url = urlsplit(re.sub(r"^git@github\.com:", "ssh://git@github.com/", origin, flags=re.I))
     if url.hostname != "github.com":
-        raise ValueError(f"{path} needs a GitHub origin")
+        raise ValueError("expected a GitHub origin URL")
     repo = url.path.strip("/").removesuffix(".git")
     repo_name(repo)
     return repo
@@ -55,6 +67,8 @@ def checkout_repo(path):
 
 def check_clone(hub, repo):
     path = hub / repo_name(repo)
+    if path.is_symlink():
+        raise ValueError(f"{path} must be the hub checkout")
     current = checkout_repo(path)
     if current.casefold() != repo.casefold():
         raise ValueError(f"{path} has origin {current}, expected {repo}")
@@ -95,18 +109,209 @@ def validate_config(config):
     names = set()
     for repo, check in repos.items():
         name = repo_name(repo).lower()
-        if name in names or name in {".git", ".claude", "claude.md", "hub.toml", "notes"}:
+        if name in names or name in {".git", ".claude", "claude.md", "hub.toml", "hubs.toml", "notes"}:
             raise ValueError(f"repo name {name!r} conflicts with the hub layout")
         if not isinstance(check, str) or not check.strip() or check.splitlines() != [check]:
             raise ValueError(f"invalid required check for {repo}")
         names.add(name)
-    if type(config.get("kit_owner")) is not bool or not isinstance(config.get("kit"), str):
+    if (type(config.get("kit_owner")) is not bool or not isinstance(config.get("kit"), str)
+            or not Path(config["kit"]).is_absolute()):
         raise ValueError("hub.toml needs kit and kit_owner")
     return config
 
 
 def read_hub(path):
     return validate_config(tomllib.loads(path.read_text(encoding="utf-8")))
+
+
+def registered_hubs(kit):
+    path = kit.parent / "hubs.toml"
+    data = tomllib.loads(path.read_text(encoding="utf-8")).get("hubs")
+    if not isinstance(data, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in data):
+        raise ValueError(f"{path} needs a hubs array of absolute folder paths")
+    hubs = [Path(p) for p in data]
+    if len(set(hubs)) != len(hubs) or any(p.resolve() != p for p in hubs):
+        raise ValueError(f"{path} needs distinct, canonical hub folders")
+    return hubs
+
+
+def current_hub():
+    cwd = Path.cwd()
+    for hub in (cwd, *cwd.parents):
+        if (hub / "hub.toml").exists():
+            return hub
+    return None
+
+
+def require_hub_context(hub):
+    current = current_hub()
+    if current is not None and current != hub:
+        raise ValueError(f"run this in {hub}; the current hub is {current}")
+
+
+def other_repositories(hub, hubs):
+    owners = {}
+    for folder in hubs:
+        if folder != hub and (folder / "hub.toml").is_file():
+            for repo in read_hub(folder / "hub.toml")["repos"]:
+                owners[repo.casefold()] = folder
+    return owners
+
+
+def require_owner(hub, config):
+    kit = Path(config["kit"])
+    if not config["kit_owner"] or kit != KIT or hub != KIT.parent:
+        raise ValueError(f"only the kit-owner hub at {KIT.parent} can do this")
+    return kit
+
+
+def owned_repo(target):
+    """Resolve an explicit GitHub slug or checkout path in the caller's hub."""
+    hub = current_hub()
+    if hub is None:
+        raise ValueError(f"no hub.toml above {Path.cwd()}")
+    config = read_hub(hub / "hub.toml")
+    kit = Path(config["kit"])
+    if kit != KIT:
+        raise ValueError(f"{hub} must use the shared kit at {KIT}")
+    hubs = registered_hubs(kit)
+    if hub not in hubs:
+        raise ValueError(f"{hub} is missing from {kit.parent / 'hubs.toml'}")
+    owners = other_repositories(hub, hubs)
+    if isinstance(target, Path):
+        path = target.resolve()
+        slug = next((r for r in config["repos"] if hub / repo_name(r) == path), None)
+        if slug is None:
+            for other in hubs:
+                if other != hub and path.parent == other:
+                    raise ValueError(f"{path} belongs to hub {other}")
+    else:
+        slug = next((r for r in config["repos"] if r.casefold() == target.casefold()), None)
+        if target.casefold() in owners:
+            raise ValueError(f"{target} belongs to hub {owners[target.casefold()]}")
+    if slug is None:
+        raise ValueError(f"{target} is not listed by hub {hub}; no registered owner found")
+    if slug.casefold() in owners:
+        raise ValueError(f"{slug} is also listed by hub {owners[slug.casefold()]}")
+    checkout = hub / repo_name(slug)
+    if config["kit_owner"] and checkout != require_owner(hub, config):
+        raise ValueError(f"production runs only the kit at {kit}")
+    if not config["kit_owner"] and checkout.name == kit.name and slug.casefold() == checkout_repo(kit).casefold():
+        raise ValueError(f"{slug} belongs to hub {kit.parent}")
+    check_clone(hub, slug)
+    for url in command("git", "remote", "get-url", "--push", "--all", "origin", cwd=checkout).splitlines():
+        push_repo = github_repo(url)
+        if push_repo.casefold() != slug.casefold():
+            owner = owners.get(push_repo.casefold(), "unknown")
+            raise ValueError(f"{checkout} pushes to {push_repo}, owned by hub {owner}")
+    return slug, checkout
+
+
+def worktree_root(repo):
+    repo = repo.resolve()
+    root = repo.parent / f"{repo.name}-wt"
+    logs = root / "logs"
+    if logs.resolve() != logs:
+        raise ValueError(f"{logs} points outside the worker directories for {repo}")
+    return root
+
+
+def write_changed(path, content):
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace symlink {path}")
+    if path.exists() and path.read_bytes() == content:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_bytes(content)
+        if path.exists():
+            staged.chmod(path.stat().st_mode)
+        staged.replace(path)
+
+
+def permission_rules(hub, kit, hubs, check=False):
+    roots = set(hubs) - {hub}
+    if hub != kit.parent:
+        roots.add(kit)
+    # Claude Code anchors // at the filesystem root. Escape gitignore metacharacters.
+    rules = set()
+    for root in roots:
+        pattern = re.sub(r"([\\*?\[])", r"\\\1", str(root))
+        rules.update(f"{tool}(/{pattern}/**)" for tool in ("Edit", "Write", "NotebookEdit"))
+    directory = hub / ".claude"
+    if directory.resolve() != directory:
+        raise ValueError(f"{directory} must be inside the hub")
+    settings = directory / "settings.json"
+    manifest = directory / "agent-kit-deny.json"
+
+    def load(path, default):
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+    data = load(settings, {})
+    if not isinstance(data, dict) or not isinstance(data.setdefault("permissions", {}), dict):
+        raise ValueError(f"invalid permissions in {settings}")
+    deny = data["permissions"].setdefault("deny", [])
+    managed = load(manifest, [])
+    for items in (deny, managed):
+        if not isinstance(items, list) or not all(isinstance(v, str) for v in items):
+            raise ValueError(f"invalid deny rule list under {directory}")
+    missing = rules.difference(deny)
+    stale = set(managed).difference(rules)
+    if check:
+        errors = [f"missing {r}" for r in sorted(missing)] + [f"stale {r}" for r in sorted(stale)]
+        if errors or not settings.is_file():
+            raise ValueError(f"{settings}: " + (", ".join(errors) or "missing file"))
+        return
+    # Remember only our additions so an owner-authored deny survives a registry change.
+    def save(path, value):
+        write_changed(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+
+    pending = set(managed) | missing
+    save(manifest, sorted(pending))
+    data["permissions"]["deny"] = [v for v in deny if v not in stale] + sorted(missing)
+    save(settings, data)
+    if stale:
+        save(manifest, sorted(pending - stale))
+
+
+@contextmanager
+def registry_lock():
+    fd = os.open(KIT.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def register(hub, hubs):
+    ordered = sorted(set(hubs) | {hub})
+    for folder in ordered:
+        if folder.is_dir():
+            cfg = read_hub(folder / "hub.toml")
+            if Path(cfg["kit"]) != KIT or cfg["kit_owner"] != (folder == KIT.parent):
+                raise ValueError(f"inconsistent kit ownership in {folder / 'hub.toml'}")
+            permission_rules(folder, KIT, ordered)
+    content = "hubs = " + json.dumps([str(h) for h in ordered], ensure_ascii=False) + "\n"
+    write_changed(KIT.parent / "hubs.toml", content.encode())
+
+
+def schedule_daily(hub, clock):
+    kit = require_owner(hub, read_hub(hub / "hub.toml"))
+    label = "com.agent-kit.daily"
+    path = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+    if clock is None:
+        path.unlink(missing_ok=True)
+        return
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", clock):
+        raise ValueError("--install-daily needs a 24-hour time HH:MM")
+    hour, minute = map(int, clock.split(":"))
+    job = {"Label": label, "ProgramArguments": [sys.executable, str(kit / "workers/daily.py"), "--hub", str(hub)],
+           "WorkingDirectory": str(hub), "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+           "EnvironmentVariables": {"PATH": os.environ["PATH"]}}
+    write_changed(path, plistlib.dumps(job))
+    print(shlex.join(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)]))
 
 
 def checkouts(hub):
@@ -124,14 +329,12 @@ def refresh_guide_repos(path, repos, dry):
     if updated != original:
         print(f"update repository list in {path}")
         if not dry:
-            with TemporaryDirectory(dir=path.parent) as directory:
-                staged = Path(directory) / path.name
-                staged.write_bytes(updated)
-                staged.chmod(path.stat().st_mode)
-                staged.replace(path)
+            write_changed(path, updated)
 
 
 def install(hub, repo, kit_owner, adopt, dry, required_check):
+    if kit_owner != (KIT.parent == hub):
+        raise ValueError(f"the kit-owner hub is {KIT.parent}")
     product = repo_name(repo)
     config_path = hub / "hub.toml"
     existing = os.path.lexists(config_path)
@@ -156,6 +359,11 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
                 repos[sibling] = default_check(sibling)
         config = validate_config({"kit_owner": kit_owner, "kit": str(KIT), "repos": repos})
 
+    hubs = registered_hubs(KIT) if (KIT.parent / "hubs.toml").exists() else []
+    owners = other_repositories(hub, hubs)
+    for name in config["repos"]:
+        if name.casefold() in owners:
+            raise ValueError(f"{name} belongs to hub {owners[name.casefold()]}")
     checkout = hub / product
     if os.path.lexists(checkout):
         check_clone(hub, repo)
@@ -219,6 +427,9 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
                 print(f"remove retired kit link {link}")
                 if not dry:
                     link.unlink(missing_ok=True)
+
+    if not dry:
+        register(hub, hubs)
 
 
 class Report:
@@ -333,7 +544,26 @@ def check_hub(hub, create_labels):
         repos = config["repos"]
         if Path(config["kit"]).resolve() != KIT:
             raise ValueError(f"use the kit recorded at {config['kit']}")
-    # Check direct clones added since installation, as well as every declared checkout.
+    with report.item("hub registry"):
+        hubs = registered_hubs(KIT)
+        missing = [str(h) for h in hubs if not h.is_dir()]
+        if hub not in hubs:
+            missing.append(f"{hub} not registered")
+        if missing:
+            raise ValueError(", ".join(missing))
+    with report.item("Claude permissions"):
+        permission_rules(hub, KIT, registered_hubs(KIT), check=True)
+    if hub != KIT.parent:
+        with report.item(f"kit issue label from:{hub.name}"):
+            kit_repo = checkout_repo(KIT)
+            labels = json.loads(command("gh", "label", "list", "--repo", kit_repo, "--limit", LIST_LIMIT,
+                                        "--json", "name"))
+            label = f"from:{hub.name}"
+            if not any(row["name"] == label for row in labels):
+                if not create_labels:
+                    raise ValueError(f"missing {label} in {kit_repo} (use --create-labels)")
+                command("gh", "label", "create", label, "--repo", kit_repo)
+    # Report undeclared clones without managing their remote settings.
     declared = {repo_name(repo).lower() for repo in repos}
     for path in checkouts(hub):
         if path.name.lower() not in declared:
@@ -341,7 +571,7 @@ def check_hub(hub, create_labels):
                 repo = checkout_repo(path)
                 if repo_name(repo).lower() != path.name.lower():
                     raise ValueError(f"expected {repo} at {hub / repo_name(repo)}")
-                repos.setdefault(repo, default_check(repo))
+                raise ValueError(f"declare {repo} in {hub / 'hub.toml'} before running it")
     for repo, check in repos.items():
         check_repo(report, hub, repo, check, create_labels)
     with report.item("worker Codex home"):
@@ -371,7 +601,7 @@ def check_hub(hub, create_labels):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    target = parser.add_mutually_exclusive_group(required=True)
+    target = parser.add_mutually_exclusive_group()
     target.add_argument("--hub", type=Path)
     target.add_argument("--install-user-skills", action="store_true", help="install /new-project for this user")
     parser.add_argument("--repo", metavar="OWNER/NAME")
@@ -381,8 +611,26 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--create-labels", action="store_true", help="create missing labels during --check")
     parser.add_argument("--required-check", help="CI check name (default: ci for products, check for agent-kit)")
+    daily = parser.add_mutually_exclusive_group()
+    daily.add_argument("--install-daily", metavar="HH:MM")
+    daily.add_argument("--uninstall-daily", action="store_true")
     args = parser.parse_args(argv)
     install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check))
+    if args.install_daily is not None or args.uninstall_daily:
+        if args.install_user_skills or install_options or args.check or args.create_labels:
+            parser.error("use the daily schedule options with --hub")
+        try:
+            hub = args.hub.expanduser().resolve() if args.hub else current_hub()
+            if hub is None:
+                raise ValueError("run this in the kit-owner hub or specify --hub")
+            require_hub_context(hub)
+            schedule_daily(hub, args.install_daily)
+        except ERRORS as exc:
+            print(f"new_hub: {detail(exc)}", file=sys.stderr)
+            return 1
+        return 0
+    if not args.hub and not args.install_user_skills:
+        parser.error("specify --hub or --install-user-skills")
     if args.install_user_skills and (install_options or args.check or args.create_labels):
         parser.error("use --install-user-skills on its own")
     if args.check and install_options:
@@ -396,7 +644,8 @@ def main(argv=None):
         hub = args.hub.expanduser().resolve()
         if args.check:
             return check_hub(hub, args.create_labels)
-        install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check)
+        with registry_lock():
+            install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check)
     except ERRORS as exc:
         print(f"new_hub: {detail(exc)}", file=sys.stderr)
         return 1

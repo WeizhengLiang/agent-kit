@@ -21,15 +21,13 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import merge_pr
+from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail, owned_repo, worktree_root
 import run_workers as launcher
 
 
 ISSUE_FIELDS = "number,title,body,state,labels,url"
 PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,baseRefOid,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
-FIX_LABELS = ("autopilot-fix-1", "autopilot-fix-2")
-# Legacy autopilot-review-N labels counted every invocation and carry no verdict information.
-INVALID_REVIEW_LABELS = ("autopilot-invalid-review-1", "autopilot-invalid-review-2")
 VERDICT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -39,7 +37,6 @@ VERDICT_SCHEMA = {
     "required": ["verdict", "findings"],
 }
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
-LIST_LIMIT = "1000000"  # gh paginates up to the requested limit (default 30).
 
 
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
@@ -244,7 +241,7 @@ class Job:
                             cwd=wt).stdout.strip() for sha in (head, self.pr["baseRefOid"]))
         try:
             merge_pr.merge_pr(self.remote, self.pr["number"], check, 60,
-                              rules=wt / "rules.toml" if has_rules else None, run_gh=checked_run)
+                              rules=wt / "rules.toml" if has_rules else None, checkout=Path(self.repo), run_gh=checked_run)
         except merge_pr.RulesRefused as exc:
             self.live()
             self.label("pr", "needs-owner")
@@ -374,17 +371,13 @@ class Job:
             commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
             launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
             self.live()
-            target = "origin"
-            if self.pr["isCrossRepository"]:
-                # The base repository owns refs/pull/N/head, but only the fork owns the writable ref.
-                source = gh(self.repo, "api", f"repos/{self.remote}/pulls/{self.pr['number']}")["head"]
-                if source["sha"] != head or source["ref"] != branch or not source["repo"]:
-                    raise Stale("fork branch changed or was deleted")
-                origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
-                target = source["repo"]["clone_url" if origin.startswith(("http:", "https:")) else "ssh_url"]
-            run(["git", "push", target, f"{commit}:refs/heads/{branch}"], cwd=wt)
+            run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
             self.pr["headRefOid"] = commit
             self.record("push", f"{label} {commit}")
+
+    def pause_fork(self):
+        self.label("pr", "needs-owner")
+        self.record("needs-owner", "fork branch changes belong to its owner")
 
     def perform(self, scratch):
         if self.action == "needs-owner":
@@ -393,6 +386,9 @@ class Job:
         self.live()
         if self.action == "launch":
             self.launch()
+            return
+        if self.pr["isCrossRepository"] and self.action in {"fork-owner", "update", "fix"}:
+            self.pause_fork()
             return
         details = ""
         if self.action == "update":
@@ -428,6 +424,9 @@ class Job:
             self.live()
             if verdict["verdict"] == "approve":
                 self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
+                return
+            if self.pr["isCrossRepository"]:
+                self.pause_fork()
                 return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)
@@ -527,12 +526,10 @@ class Queue:
 
     def tick(self):
         if not self.identity:
-            origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
-            # gh takes a repository name or web URL. Normalize Git's SCP-style SSH spelling too.
-            origin = re.sub(r"^git@([^:]+):", r"https://\1/", origin)
-            parsed = urlsplit(origin)
-            name = f"{parsed.hostname}{parsed.path}".removesuffix(".git") if parsed.hostname else origin
-            self.identity = gh(self.repo, "repo", "view", name, "--json", "nameWithOwner,url")
+            identity = gh(self.repo, "repo", "view", self.args.remote, "--json", "nameWithOwner,url")
+            if identity["nameWithOwner"].casefold() != self.args.remote.casefold():
+                raise ValueError(f"GitHub repository differs from {self.args.remote}")
+            self.identity = identity
         remote, url = self.identity["nameWithOwner"], self.identity["url"]
         if not self.labels_ready:
             existing = {l["name"] for l in gh(self.repo, "label", "list", "--repo", remote,
@@ -634,6 +631,8 @@ class Queue:
                     job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")
                     active = True
                     continue
+            if pr["isCrossRepository"] and job.action in {"update", "fix"}:
+                job.action, reason = "fork-owner", "fork branch belongs to another repository"
             schedule(job, reason)
 
         states = {str(n): i["state"] for n, i in issues.items()}
@@ -689,15 +688,17 @@ def main(argv=None, *, start_job=start_job):
     args = parser.parse_args(argv)
     if not all(math.isfinite(x) and x > 0 for x in (args.hours, args.interval, args.max_workers)):
         parser.error("hours, interval and max-workers must be positive and finite")
-    repo = args.repo.resolve()
-    if not repo.is_dir():
-        parser.error("--repo must name an existing directory")
+    try:
+        args.remote, repo = owned_repo(args.repo)
+        directory = worktree_root(repo) / "logs"
+    except ERRORS as exc:
+        print(detail(exc), file=sys.stderr)
+        return 1
     deadline = monotonic() + 3600 * args.hours
     with ExitStack() as stack:
         stack.callback(DEADLINE.reset, DEADLINE.set(deadline))
         log = ""
         if not args.dry_run:
-            directory = repo.parent / (repo.name + "-wt") / "logs"
             directory.mkdir(exist_ok=True, parents=True)
             fd = os.open(directory, os.O_RDONLY)
             stack.callback(os.close, fd)
@@ -747,5 +748,12 @@ def main(argv=None, *, start_job=start_job):
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--work-item":
-        sys.exit(worker(Job(**json.load(sys.stdin)), Path(sys.argv[2])))
+        job = Job(**json.load(sys.stdin))
+        try:
+            remote, _ = owned_repo(Path(job.repo))
+            if remote.casefold() != job.remote.casefold():
+                raise ValueError("work item targets another repository")
+        except ERRORS as exc:
+            sys.exit(detail(exc))
+        sys.exit(worker(job, Path(sys.argv[2])))
     sys.exit(main())

@@ -10,4 +10,6 @@ To adopt or refresh an existing hub, pass its folder and `--adopt`. Preserve its
 
 On refresh, the script updates the repository list in a kit-generated guide. Preserve the owner's text and current handoff when updating obsolete startup instructions.
 
+Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.toml`. Installation refreshes the registered hubs' Claude deny rules and preserves their custom settings. If a project check reports a missing `from:<hub name>` label, run `python3 "$kit/workers/new_hub.py" --hub "$hub" --check --create-labels`.
+
 Report only failures and the launch step printed by the script.

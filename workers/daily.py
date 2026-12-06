@@ -1,0 +1,151 @@
+"""Refresh the shared kit, check registered hubs and process the kit's approved queue."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import date, datetime, time
+from pathlib import Path
+
+from new_hub import (ERRORS, LIST_LIMIT, check_clone, command, detail, read_hub, registered_hubs,
+                     repo_name, require_hub_context, require_owner, write_changed)
+
+
+def write_report(hub, day, lines):
+    notes = hub / "notes"
+    if notes.resolve() != notes:
+        raise ValueError(f"{notes} must be inside the owner hub")
+    path = notes / f"daily-{day}.md"
+    write_changed(path, ("\n".join(lines) + "\n").encode())
+    reports = sorted(p for p in notes.iterdir() if p.is_file() and re.fullmatch(r"daily-\d{4}-\d{2}-\d{2}\.md", p.name))
+    for old in reports[:-7]:
+        old.unlink()
+    print(path)
+
+
+def daily(hub):
+    require_hub_context(hub)
+    config = read_hub(hub / "hub.toml")
+    kit = require_owner(hub, config)
+    slug = next((repo for repo in config["repos"] if hub / repo_name(repo) == kit), None)
+    if not slug:
+        raise ValueError(f"kit checkout {kit} is missing from {hub / 'hub.toml'}")
+    errors, merges, inventory, disk = [], [], [], []
+    by_label = defaultdict(list)
+    day = date.today()
+
+    def step(args, cwd):
+        try:
+            result = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+        except OSError as exc:
+            errors.append(f"{cwd} · {Path(args[0]).name}: {exc}")
+            return None
+        if result.returncode == 0:
+            return result.stdout
+        output = [line for line in result.stdout.splitlines() if line.startswith("FAIL ")]
+        errors.append(f"{cwd} · {' '.join(map(str, args))}\n" +
+                      ("\n".join(output) or result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"))
+        return None
+
+    refreshed = False
+    try:
+        check_clone(hub, slug)
+        branch = command("git", "branch", "--show-current", cwd=kit).strip()
+        if branch != "main":
+            raise ValueError(f"{kit} is on {branch!r}, expected main")
+    except ERRORS as exc:
+        errors.append(detail(exc))
+        usable = False
+    else:
+        usable = True
+        refreshed = step(["git", "pull", "--ff-only", "origin", "main"], kit) is not None
+    workers = kit / "workers"
+    hubs = []
+    try:
+        hubs = registered_hubs(kit)
+        if hub not in hubs:
+            raise ValueError(f"{hub} missing from {kit.parent / 'hubs.toml'}")
+    except ERRORS as exc:
+        errors.append(detail(exc))
+        refreshed = False
+    for folder in hubs if usable else []:
+        cleanup = [sys.executable, str(workers / "cleanup_worktrees.py"), "--hub", str(folder)]
+        if folder != hub:
+            cleanup.append("--report-only")
+        decisions = step(cleanup, hub)
+        if decisions:
+            inventory.extend(decisions.splitlines())
+        step([sys.executable, str(workers / "new_hub.py"), "--hub", str(folder), "--check"], hub)
+
+    if refreshed:
+        logs = hub / f"{kit.name}-wt/logs"
+        previous = set(logs.glob("autopilot-*.tsv"))
+        step([sys.executable, str(workers / "autopilot.py"), "--repo", str(kit)], hub)
+        for log in sorted(set(logs.glob("autopilot-*.tsv")) - previous):
+            for line in log.read_text(encoding="utf-8").splitlines():
+                fields = line.split("\t")
+                if len(fields) == 5 and (fields[2] == "failure" or fields[2:4] == ["fix", "failed checks on head"]):
+                    errors.append(f"{fields[1]} {fields[3]}")
+    else:
+        errors.append("Skipped kit autopilot because the kit or registry could not be refreshed.")
+
+    def list_items(kind, state, fields, *filters):
+        if usable:
+            raw = step(["gh", kind, "list", "--repo", slug, "--state", state, "--limit", LIST_LIMIT,
+                        "--json", fields, *filters], kit)
+            if raw is not None:
+                try:
+                    return json.loads(raw)
+                except ValueError as exc:
+                    errors.append(f"invalid {kind} list: {exc}")
+        return None
+
+    issues = list_items("issue", "open", "number,title,labels")
+    for issue in issues or []:
+        for label in [row["name"] for row in issue["labels"]] or ["Unlabeled"]:
+            by_label[label].append(f"#{issue['number']} {issue['title']}")
+    # Include earlier runs when an on-demand run replaces today's report.
+    midnight = datetime.combine(day, time.min).astimezone().isoformat()
+    merged = list_items("pr", "merged", "number,title,url", "--search", f"merged:>={midnight}")
+    for pr in merged or []:
+        merges.append(f"[#{pr['number']}]({pr['url']}) {pr['title']}")
+    if merged is None:
+        merges.append("Unavailable.")
+
+    for folder in hubs:
+        try:
+            for repo in read_hub(folder / "hub.toml")["repos"]:
+                root = folder / f"{repo_name(repo)}-wt"
+                size = step(["du", "-sk", str(root)], hub) if root.exists() else "0"
+                if size is not None:
+                    disk.append(f"{root} · {int(size.split()[0])} KiB")
+        except ERRORS as exc:
+            errors.append(f"{folder}: {detail(exc)}")
+
+    lines = [f"# Production run {day}", "", "## Open kit issues by label", ""]
+    lines.extend(f"- {label} — {', '.join(items)}" for label, items in sorted(by_label.items()))
+    if not by_label:
+        lines.append("None." if issues is not None else "Unavailable.")
+    for title, entries in [("Merges", merges), ("Check failures", errors),
+                           ("Worktree cleanup", inventory), ("Worktree disk usage", disk)]:
+        lines.extend(["", f"## {title}", ""])
+        lines.extend([f"- {entry}" for entry in entries] or ["None."])
+    write_report(hub, day, lines)
+    return int(bool(errors))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hub", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        return daily(args.hub.expanduser().resolve())
+    except ERRORS as exc:
+        print(f"daily: {detail(exc)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
