@@ -201,6 +201,16 @@ def test_code_in_skills_fails(tmp_path: Path, name: str, content: str, mode: int
     ]
 
 
+def test_new_project_runner_is_allowed_only_at_its_source_path(tmp_path):
+    skill = tmp_path / "skills/new-project"
+    skill.mkdir(parents=True)
+    runner = skill / "run.py"
+    runner.touch()
+    assert stack_check.check_tree(tmp_path, []) == []
+    runner.rename(skill / "other.py")
+    assert stack_check.check_tree(tmp_path, [])
+
+
 @pytest.mark.parametrize("folder", ["checks", "hooks", "workers"])
 def test_code_without_test_fails(tmp_path: Path, folder: str):
     (tmp_path / folder).mkdir()

@@ -57,6 +57,7 @@ else:
 
 @pytest.fixture
 def offline(tmp_path, monkeypatch, ready_worker_home):
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
     fake = tmp_path / "gh"
     fake.write_text(FAKE_GH)
     fake.chmod(0o755)
@@ -84,6 +85,106 @@ def run(hub, *args):
 
 def calls(hub):
     return [json.loads(line) for line in (hub.parent / "calls").read_text().splitlines()]
+
+
+@pytest.mark.parametrize(("occupied", "folder", "launch"), [
+    (False, None, "Restart"),
+    (False, "chosen folder", "Start"),
+    (True, None, "Start"),
+])
+def test_new_project_via_symlink(tmp_path, occupied, folder, launch):
+    # Record the worker CLI calls without writing to the default /Volumes destination.
+    skill = tmp_path / "kit/skills/new-project"
+    skill.mkdir(parents=True)
+    shutil.copyfile(KIT / "skills/new-project/run.py", skill / "run.py")
+    installed = tmp_path / "installed"
+    installed.symlink_to(skill, target_is_directory=True)
+    worker = tmp_path / "kit/workers/new_hub.py"
+    worker.parent.mkdir()
+    worker.write_text("import json, sys\nfrom pathlib import Path\n"
+                      "with (Path(__file__).parent / 'calls').open('a') as f:\n"
+                      "    print(json.dumps(sys.argv[1:]), file=f)\n"
+                      "print('OK hub.toml' if '--check' in sys.argv else 'create hub.toml')\n")
+    start = tmp_path / "start"
+    start.mkdir()
+    if occupied:
+        (start / ".hidden").touch()
+    repo = "team/product"
+    args = [sys.executable, str(installed / "run.py"), repo]
+    if folder:
+        args.append(folder)
+    result = subprocess.run(args, cwd=start, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    hub = start
+    if folder:
+        hub = start / folder
+    elif occupied:
+        hub = Path("/Volumes/DevSSD/dev/product")
+    install, check = [json.loads(line) for line in worker.with_name("calls").read_text().splitlines()]
+    assert install[install.index("--hub") + 1] == check[check.index("--hub") + 1] == str(hub)
+    assert install[install.index("--repo") + 1] == repo and "--check" not in install and "--check" in check
+    assert launch in result.stdout and str(hub) in result.stdout
+    assert "OK hub.toml" not in result.stdout and "create hub.toml" not in result.stdout
+
+
+def test_install_only_new_project_for_user_and_check_link(offline, capsys):
+    from new_hub import main
+    assert run(offline, "--repo", "team/product") == 0
+    assert run(offline, "--check") == 0
+    assert any("WARN" in line and "new-project" in line for line in capsys.readouterr().out.splitlines())
+    assert main(["--install-user-skills"]) == 0
+    link = Path.home() / ".claude/skills/new-project"
+    assert list(link.parent.iterdir()) == [link]
+    assert link.is_symlink() and link.samefile(KIT / "skills/new-project")
+    before = link.lstat()
+    assert main(["--install-user-skills"]) == 0
+    assert link.lstat().st_mtime_ns == before.st_mtime_ns
+    assert run(offline, "--check") == 0
+    assert not any("WARN" in line and "new-project" in line for line in capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "dangling symlink"])
+def test_user_skill_conflict_is_preserved(tmp_path, monkeypatch, kind):
+    from new_hub import main
+    monkeypatch.setenv("HOME", str(tmp_path))
+    link = tmp_path / ".claude/skills/new-project"
+    link.parent.mkdir(parents=True)
+    if kind == "file":
+        link.write_text("custom")
+    elif kind == "directory":
+        link.mkdir()
+    else:
+        link.symlink_to("elsewhere")
+    before = link.lstat()
+    assert main(["--install-user-skills"]) == 1
+    after = link.lstat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (before.st_ino, before.st_mode, before.st_mtime_ns)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_guide_lists_every_declared_repo_on_adoption(offline, legacy):
+    args = ("--repo", "team/product", "--adopt")
+    assert run(offline, *args) == 0
+    guide = offline / "CLAUDE.md"
+    if legacy:
+        guide.write_text(f"# product coordinator\n\nProduct repository: `team/product`\n"
+                         f"Kit checkout: `{KIT}`\nKit-owner hub: **no**\n"
+                         "The coordinator skill handles setup, session start and product work.\n\nOwner instructions.\n")
+    else:
+        guide.unlink()
+    with (offline / "hub.toml").open("a") as config:
+        config.write('"team/agent-kit" = "check"\n"another/third" = "build"\n')
+    before = guide.read_bytes() if legacy else None
+    assert run(offline, *args, "--dry-run") == 0
+    assert (guide.read_bytes() if guide.exists() else None) == before
+    assert run(offline, *args) == 0
+    content = guide.read_text()
+    assert all(f"`{repo}`" in content for repo in ("team/product", "team/agent-kit", "another/third"))
+    if legacy:
+        assert content.endswith("Owner instructions.\n")
+    mtime = guide.stat().st_mtime_ns
+    assert run(offline, *args) == 0
+    assert guide.stat().st_mtime_ns == mtime
 
 
 def test_install_check_and_reinstall(offline):

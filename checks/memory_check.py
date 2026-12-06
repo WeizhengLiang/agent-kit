@@ -1,34 +1,33 @@
 """Audit one Claude Code memory directory and its hub's resume note, without editing either."""
 
 import argparse
-import json
 import posixpath
 import re
-import subprocess
 from pathlib import Path
 from urllib.parse import unquote
+
+import yaml
 
 INDEX = "MEMORY.md"
 INDEX_LINE_LIMIT = 150
 RESUME_LIMIT = 100
 WIKI = re.compile(r"(?<!\\)\[\[([^\[\]]+)\]\]")
 MARKDOWN = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
-# Use the same YAML parser as the skills lint. Parse all headers in one process.
-PARSE_HEADERS = """
-require 'date'
-JSON.parse(STDIN.read).each do |file, header|
-  begin
-    fields = YAML.safe_load(header, permitted_classes: [Date, Time])
-    raise 'expected a mapping' unless fields.is_a?(Hash)
-    %w[name description type].each do |key|
-      raise "expected a nonempty #{key}" unless fields[key].is_a?(String) && !fields[key].strip.empty?
-    end
-    raise 'unknown memory type' unless %w[user feedback project reference].include?(fields['type'])
-  rescue Psych::Exception, RuntimeError => error
-    puts "#{file}: bad front matter: #{error.message.lines.first.strip}"
-  end
-end
-"""
+
+
+def check_header(header):
+    fields = yaml.safe_load(header)
+    if not isinstance(fields, dict):
+        raise ValueError("expected a mapping")
+    for key in ("name", "description"):
+        value = fields.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"expected a nonempty {key}")
+    memory_type = fields.get("type")
+    if "type" not in fields and isinstance(fields.get("metadata"), dict):
+        memory_type = fields["metadata"].get("type")
+    if memory_type not in ("user", "feedback", "project", "reference"):
+        raise ValueError("expected memory type user, feedback, project or reference")
 
 
 def link_targets(line, index):
@@ -48,7 +47,6 @@ def link_targets(line, index):
 def check_memory(directory):
     notes = {p.relative_to(directory).as_posix(): p for p in sorted(directory.rglob("*.md")) if p.is_file()}
     indexed = set()
-    headers = {}
     problems = []
     if INDEX not in notes:
         problems.append(f"{directory / INDEX}: missing index")
@@ -62,7 +60,10 @@ def check_memory(directory):
         if name != INDEX:
             if lines[:1] == ["---"] and "---" in lines[1:]:
                 end = lines.index("---", 1)
-                headers[name] = "\n".join(lines[1:end])
+                try:
+                    check_header("\n".join(lines[1:end]))
+                except (yaml.YAMLError, ValueError) as exc:
+                    problems.append(f"{name}: bad front matter: {str(exc).splitlines()[0]}")
             else:
                 problems.append(f"{name}: bad front matter: expected a --- delimited header")
         elif lines[:1] == ["---"]:
@@ -89,10 +90,6 @@ def check_memory(directory):
                         problems.append(f"{name}:{number}: duplicate index entry for {relative}")
                     indexed.add(relative)
 
-    if headers:
-        parsed = subprocess.run(["ruby", "-ryaml", "-rjson", "-e", PARSE_HEADERS], input=json.dumps(headers),
-                                text=True, capture_output=True, check=True)
-        problems.extend(parsed.stdout.splitlines())
     for name in sorted(notes.keys() - indexed - {INDEX}):
         problems.append(f"{name}: not indexed in {INDEX}")
     return problems
@@ -105,7 +102,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         problems = check_memory(args.memory_dir)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         problems = [f"could not audit {args.memory_dir}: {exc}"]
     try:
         count = len(args.resume.read_text(encoding="utf-8").splitlines())

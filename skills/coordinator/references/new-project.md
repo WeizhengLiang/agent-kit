@@ -1,14 +1,13 @@
 # Set up a new project
 
-For “set up a new project for OWNER/NAME,” take `repo` from the request and `kit` from the current hub's `hub.toml`. Set `hub` to the folder the owner named, or `/Volumes/DevSSD/dev/${repo##*/}` by default. Run these commands yourself, in order.
+The owner can run `/new-project OWNER/NAME [FOLDER]` in any Claude Code session. For a setup request in a hub, read `kit` from its `hub.toml` and run the same script from the session's start folder. Append the requested folder as one quoted argument when supplied.
 
 ```sh
-python3 "$kit/workers/new_hub.py" --hub "$hub" --repo "$repo" &&
-  python3 "$kit/workers/new_hub.py" --check --hub "$hub"
+uv run --project "$kit" python "$kit/skills/new-project/run.py" "$repo"
 ```
 
-For an existing hub, add `--adopt` to installation. Preserve its recorded ownership. New product hubs default to non-owner, even when the request comes from the kit-owner hub. Use `--kit-owner` only for the designated owner hub. Use `--required-check NAME` when the product requires a different job from the default (`ci` for products, `check` for agent-kit).
+To adopt or refresh an existing hub, pass its folder and `--adopt`. Preserve its recorded ownership. Pass `--kit-owner` only for the designated owner hub. Use `--required-check NAME` when the required job differs from the default (`ci` for products, `check` for agent-kit).
 
-When refreshing an older hub, update obsolete startup instructions in its generated guide and resume note while preserving the owner's text and current handoff.
+On refresh, the script updates the repository list in a kit-generated guide. Preserve the owner's text and current handoff when updating obsolete startup instructions.
 
-Report only failures and the owner's launch step. Summarize failures in plain words. Once the hub exists, say “Start `claude` in `<new hub folder>`,” using the actual folder.
+Report only failures and the launch step printed by the script.
