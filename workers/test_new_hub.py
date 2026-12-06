@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,15 @@ else:
 
 @pytest.fixture
 def offline(tmp_path, monkeypatch, ready_worker_home):
+    import new_hub
+    kit = tmp_path / "production/agent-kit"
+    for name in ("workers", "templates", "skills"):
+        shutil.copytree(KIT / name, kit / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+    subprocess.run(["git", "init", "-q", str(kit)], check=True)
+    subprocess.run(["git", "-C", str(kit), "remote", "add", "origin", "https://github.com/team/agent-kit"], check=True)
+    monkeypatch.setattr(new_hub, "KIT", kit)
+    monkeypatch.setattr(new_hub, "NEW_PROJECT", kit / "skills/new-project")
+    monkeypatch.setattr(sys.modules[__name__], "KIT", kit)
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
     fake = tmp_path / "gh"
     fake.write_text(FAKE_GH)
@@ -73,7 +83,7 @@ print((Path.cwd() / "plugins.json").read_text() if Path("plugins.json").exists()
     claude.chmod(0o755)
     state = {"login": True, "protection": {"strict": True, "contexts": ["ci"]},
              "merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False},
-             "form": True, "labels": LABELS}
+             "form": True, "labels": [*LABELS, "from:hub with spaces"]}
     (tmp_path / "state").write_text(json.dumps(state))
     return tmp_path / "hub with spaces"
 
@@ -219,7 +229,7 @@ def test_adopt_preserves_files_and_remembers_sibling_clones(offline, capsys):
     other = hub / "second"
     subprocess.run(["git", "init", "-q", str(other)], check=True)
     subprocess.run(["git", "-C", str(other), "remote", "add", "origin", "git@github.com:other/second.git"], check=True)
-    assert run(hub, "--adopt", "--kit-owner", "--repo", "team/product") == 0
+    assert run(hub, "--adopt", "--repo", "team/product") == 0
     for path in ("CLAUDE.md", "notes/coordinator-resume.md"):
         assert (hub / path).read_bytes() == b"owner text\r\n"
     assert run(hub, "--check") == 0
@@ -233,7 +243,7 @@ def test_check_reports_independent_failures_and_only_creates_missing_labels(offl
     assert run(hub, "--repo", "team/product", "--required-check", "build") == 0
     state_file = hub.parent / "state"
     state = json.loads(state_file.read_text())
-    state.update(login=False, form=False, labels=LABELS[1:])
+    state.update(login=False, form=False, labels=[*LABELS[1:], "from:hub with spaces"])
     state["protection"]["strict"] = False
     state["merge"]["allow_rebase_merge"] = True
     state_file.write_text(json.dumps(state))
@@ -338,3 +348,82 @@ def test_adopt_refreshes_old_kit_links_and_preserves_custom_links(offline):
     assert not retired.is_symlink()
     assert custom.is_symlink()
     assert (skills / "coordinator/SKILL.md").is_file()
+
+
+def write_inventory(hub, kit, repo):
+    hub.mkdir(parents=True, exist_ok=True)
+    (hub / "hub.toml").write_text(f'kit = {json.dumps(str(kit))}\n'
+                                  f'kit_owner = {str(hub == kit.parent).lower()}\n'
+                                  f'[repos]\n"{repo}" = "ci"\n')
+
+
+@pytest.fixture
+def runner_hubs(tmp_path, monkeypatch):
+    """Two real hub inventories, with a nested working directory in the project."""
+    import new_hub
+    owner, project = tmp_path / "production", tmp_path / "product hub"
+    kit = owner / "agent-kit"
+    monkeypatch.setattr(new_hub, "KIT", kit)
+    write_inventory(owner, kit, "team/agent-kit")
+    write_inventory(project, kit, "octo/project")
+    for checkout, slug in [(kit, "team/agent-kit"), (project / "project", "octo/project")]:
+        subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+        subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                        f"https://github.com/{slug}.git"], check=True)
+    (owner / "hubs.toml").write_text("hubs = " + json.dumps([str(owner), str(project)]))
+    nested = project / "notes/today"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+    return owner, project
+
+
+def test_registry_and_managed_permissions(offline, capsys):
+    owner, project, other = KIT.parent, offline, offline.parent / "other hub"
+    assert run(owner, "--kit-owner", "--adopt", "--repo", "team/agent-kit") == 0
+    settings = project / ".claude/settings.json"
+    settings.parent.mkdir(parents=True)
+    custom = {"permissions": {"allow": ["Read"], "deny": ["Bash(foo)", "Edit(/custom/**)"]}, "theme": "dark"}
+    settings.write_text(json.dumps(custom))
+    assert run(project, "--adopt", "--repo", "team/product") == 0
+    assert run(other, "--repo", "team/other") == 0
+    assert run(project, "--adopt", "--repo", "team/product") == 0
+    registry = owner / "hubs.toml"
+    assert sorted(tomllib.loads(registry.read_text())["hubs"]) == sorted(map(str, [owner, project, other]))
+    generated = {f"{tool}(/{root}/**)" for tool in ("Write", "Edit", "NotebookEdit")
+                 for root in (owner, KIT, other)}
+    data = json.loads(settings.read_text())
+    assert data == custom | {"permissions": {"allow": ["Read"], "deny": data["permissions"]["deny"]}}
+    assert set(data["permissions"]["deny"]) == generated | set(custom["permissions"]["deny"])
+    owner_rules = json.loads((owner / ".claude/settings.json").read_text())["permissions"]["deny"]
+    assert set(owner_rules) == {f"{tool}(/{root}/**)" for root in (project, other)
+                                for tool in ("Write", "Edit", "NotebookEdit")}
+    data["permissions"]["deny"].remove(f"Write(/{KIT}/**)")
+    settings.write_text(json.dumps(data))
+    registry.write_text("hubs = " + json.dumps(list(map(str, [owner, project]))))
+    assert run(project, "--check") == 1
+    report = capsys.readouterr().out
+    assert "missing" in report and "stale" in report and str(other) in report
+    assert run(project, "--adopt", "--repo", "team/product") == 0
+    assert run(project, "--check") == 0
+    assert "Edit(/custom/**)" in settings.read_text() and str(other) not in settings.read_text()
+    project.rename(project.with_name("moved"))
+    assert run(owner, "--check") == 1
+    assert any(str(project) in line and "FAIL" in line for line in capsys.readouterr().out.splitlines())
+
+
+def test_source_label_created_only_in_kit(offline):
+    assert run(offline, "--repo", "team/product") == 0
+    state_file = offline.parent / "state"
+    state_file.write_text(json.dumps(json.loads(state_file.read_text()) | {"labels": LABELS}))
+    assert run(offline, "--check") == 1
+    assert run(offline, "--check", "--create-labels") == 0
+    assert [c for c in calls(offline) if c[:2] == ["label", "create"]] == [
+        ["label", "create", f"from:{offline.name}", "--repo", "team/agent-kit"]]
+
+
+def test_registration_refuses_duplicate_repo_before_clone(offline):
+    other = offline.with_name("other hub")
+    assert run(offline, "--repo", "team/product") == 0
+    assert run(other, "--repo", "team/product") == 1
+    assert not other.exists()
+    assert tomllib.loads((KIT.parent / "hubs.toml").read_text())["hubs"] == [str(offline)]

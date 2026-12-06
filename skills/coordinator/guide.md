@@ -2,18 +2,28 @@
 
 Start Claude Code in the hub and say what you need. For example, “plan the next milestone,” “start workers for issues 12 and 15,” or “review the product PR.” The coordinator skill loads automatically, reads the reference for that step, and runs the kit tools.
 
+## Runner boundaries
+
+Keep one project runner open in its hub while the owner works. It changes only repositories listed in that hub.
+The [worker launcher](/workers/run_workers.py), [merge command](/workers/merge_pr.py) and [autopilot](/workers/autopilot.py) enforce the current hub's ownership.
+Runners communicate through GitHub issues. A project files shared changes in agent-kit with the [hub label](references/kit-change.md).
+The kit-owner hub runs [production](/workers/daily.py) daily or on demand. It updates the kit and shared setup and reads product hubs for its report.
+[Hub setup](/workers/new_hub.py) maintains the registry and Claude permissions. [Cleanup](/workers/cleanup_worktrees.py) retires finished worktrees in the project runner's hub.
+
 ## Set up a project
 
 Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER]` to install and check a hub. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty and `/Volumes/DevSSD/dev/<NAME>` otherwise. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
 
-To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions. Only the designated kit-owner hub starts kit workers and merges kit PRs.
+To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions.
 
 | Hub path | Contents |
 | --- | --- |
 | `CLAUDE.md` | Repositories, kit checkout and ownership |
 | `hub.toml` | Kit settings and a required check for each repo under `[repos]` |
+| `hubs.toml` | Registered hub folders (kit-owner hub) |
 | `<repo>/` | Product checkout |
 | `<repo>-wt/` | Worker worktrees and run logs under `logs/` |
+| `.claude/settings.json` | Hub-specific Claude edit restrictions |
 | `.claude/skills/` | Links to the shared kit skills |
 | `notes/coordinator-resume.md` | Current state, next actions and owner decisions |
 

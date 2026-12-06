@@ -1,0 +1,109 @@
+"""The scheduled and on-demand production paths use only temporary hubs."""
+
+import json
+import plistlib
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from test_new_hub import runner_hubs
+
+
+def test_launchagent_install_and_uninstall(runner_hubs, monkeypatch, tmp_path, capsys):
+    import new_hub
+    hub, project = runner_hubs
+    kit = hub / "agent-kit"
+    monkeypatch.setattr(new_hub, "KIT", kit)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    assert new_hub.main(["--hub", str(project), "--install-daily", "06:35"]) == 1
+    monkeypatch.chdir(hub)
+    assert new_hub.main(["--hub", str(hub), "--install-daily", "06:35"]) == 0
+    path, = (Path.home() / "Library/LaunchAgents").glob("*.plist")
+    job = plistlib.loads(path.read_bytes())
+    assert path.stem == job["Label"]
+    assert job["ProgramArguments"] == [sys.executable, str(kit / "workers/daily.py"), "--hub", str(hub)]
+    assert job["StartCalendarInterval"] == {"Hour": 6, "Minute": 35}
+    assert job["WorkingDirectory"] == str(hub) and "launchctl bootstrap" in capsys.readouterr().out
+    assert new_hub.main(["--hub", str(hub), "--uninstall-daily"]) == 0
+    assert not path.exists()
+
+
+def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
+    import daily
+    owner, project = runner_hubs
+    kit = owner / "agent-kit"
+    notes = owner / "notes"
+    notes.mkdir()
+    for day in range(1, 10):
+        (notes / f"daily-2001-01-{day:02}.md").touch()
+    (notes / "daily-owner.md").touch()
+    calls = []
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args:
+            return real_run(cmd, **kw)
+        calls.append((args, Path(kw["cwd"])))
+        out, rc = "", 0
+        if args[:3] == ["gh", "issue", "list"]:
+            out = json.dumps([dict(number=40, title="Boundaries", labels=[{"name": "from:project"}])])
+        elif args[:3] == ["gh", "pr", "list"]:
+            assert args[args.index("--state") + 1] == "merged" and any("merged:>=" in a for a in args)
+            out = json.dumps([dict(number=140, title="Earlier run", url="https://example.org/pull/140")])
+        elif "new_hub.py" in Path(args[1]).name and str(project) in args:
+            rc, out = 1, "FAIL project protection"
+        elif Path(args[1]).name == "autopilot.py":
+            logs = owner / "agent-kit-wt/logs"
+            logs.mkdir(parents=True)
+            (logs / "autopilot-example.tsv").write_text(
+                "now\tpr#141\tfailure\treview failed\tkit/pull/141\n")
+        elif args[0] == "du":
+            out = "12\tworktrees"
+        return subprocess.CompletedProcess(cmd, rc, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert daily.main(["--hub", str(project)]) == 1
+    assert not calls
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 1
+    assert "pull" in calls[0][0] and calls[0][1] == kit
+    scripts = [(Path(cmd[1]).name, cmd) for cmd, _ in calls if cmd[0] == sys.executable]
+    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py"]
+    cleanups = [cmd for name, cmd in scripts if name == "cleanup_worktrees.py"]
+    assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
+    assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
+    assert scripts[-1][1][2:] == ["--repo", str(kit)]
+    report = (notes / f"daily-{date.today()}.md").read_text()
+    for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
+        assert value in report
+    assert sorted(p.name for p in notes.glob("daily-2001*")) == [f"daily-2001-01-{i:02}.md" for i in range(4,10)]
+    assert (notes / "daily-owner.md").exists()
+
+
+def test_product_cannot_start_production_by_passing_owner_path(runner_hubs, monkeypatch):
+    import daily
+    owner, _ = runner_hubs
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("entered production from a project"))
+    assert daily.main(["--hub", str(owner)]) == 1
+
+
+def test_schedule_from_nested_owner_folder(runner_hubs, monkeypatch, tmp_path):
+    import new_hub
+    owner, _ = runner_hubs
+    monkeypatch.chdir(owner / "agent-kit")
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    assert new_hub.main(["--install-daily", "00:00"]) == 0
+    assert new_hub.main(["--uninstall-daily"]) == 0
+
+
+def test_daily_reports_an_unusable_kit_checkout(runner_hubs, monkeypatch):
+    import daily
+    owner, _ = runner_hubs
+    monkeypatch.chdir(owner)
+    (owner / "agent-kit").rename(owner / "missing-kit")
+    assert daily.main(["--hub", str(owner)]) == 1
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    assert "missing clone" in report and "autopilot" in report

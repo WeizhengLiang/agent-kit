@@ -27,3 +27,5 @@ if git -C "$checkout" cat-file -e "${head}:rules.toml" 2>/dev/null; then
 fi
 python3 "$kit/workers/merge_pr.py" "$@"
 ```
+
+After a confirmed merge the helper removes the clean worker checkout and local branch. From the project hub, run `python3 "$kit/workers/cleanup_worktrees.py" --hub "$hub"` to clean up earlier closed or merged PRs. Inspect the paths it keeps. Worker logs stay in `<repo>-wt/logs/`.

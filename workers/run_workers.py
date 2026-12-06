@@ -30,8 +30,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
+    from .new_hub import ERRORS, detail, owned_repo, worktree_root
     from .setup_codex_home import HomeNotReady, require_ready_home
 else:
+    from new_hub import ERRORS, detail, owned_repo, worktree_root
     from setup_codex_home import HomeNotReady, require_ready_home
 
 HEADER = """Read any documents the issue names. Edit only its allowed paths.
@@ -201,7 +203,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         return f"#{n}: skipped, issue is {issue['state']}"
     allowed = _allowed_paths(issue["body"])
     branch = f"{n}-{slug(issue['title'])}"
-    root = repo.parent / f"{repo.name}-wt"
+    root = worktree_root(repo)
     wt, logs = root / branch, root / "logs"
     result, log = logs / f"{n}.result.md", logs / f"{n}.log"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
@@ -254,7 +256,20 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
     args = parser.parse_args(argv)
-    repo = args.repo.resolve()
+    try:
+        remote, repo = owned_repo(args.repo)
+        worktree_root(repo)
+    except ERRORS as exc:
+        print(detail(exc), file=sys.stderr)
+        return 1
+
+    run_command = run
+
+    def run(cmd, **kw):
+        if cmd[0] == "gh":
+            cmd = [*cmd, "--repo", remote]
+        return run_command(cmd, **kw)
+
     for n, count in Counter(args.issues).items():
         if count > 1:
             print(f"#{n}: failed: supply each issue once")

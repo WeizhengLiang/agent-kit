@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from test_new_hub import runner_hubs
+
 import merge_pr
 
 
@@ -27,7 +29,7 @@ class Poll:
 
 
 @pytest.fixture
-def exercise(monkeypatch):
+def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None):
@@ -48,7 +50,8 @@ def exercise(monkeypatch):
             current = polls[min(poll, len(polls) - 1)]
             if cmd[1:3] == ["pr", "view"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
-                response = {"headRefOid": current.head, "mergeStateStatus": current.state}
+                response = {"headRefOid": current.head, "mergeStateStatus": current.state,
+                            "headRefName": "topic", "isCrossRepository": False}
             elif cmd[1] == "api":
                 assert f"repos/{REPO}/commits/{head}/check-runs" in cmd
                 response = {"check_runs": current.runs}
@@ -127,8 +130,8 @@ def test_push_at_merge_propagates_github_refusal(exercise):
     ("clean", ""),
     ("remote-only-head", ""),
 ])
-def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, capsys, case, error):
-    product = tmp_path / "product"
+def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, runner_hubs, capsys, case, error):
+    product = runner_hubs[1] / "project" / "rules-checkout"
     product.mkdir()
 
     def git(*args):
@@ -174,3 +177,10 @@ def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, capsys, case, erro
     assert git("write-tree") == dirty_tree
     assert not git("diff", "--name-only")
     assert not git("ls-files", "--others", "--exclude-standard")
+
+
+def test_merge_refuses_foreign_slug_before_gh(runner_hubs, monkeypatch, capsys):
+    owner, _ = runner_hubs
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kw: pytest.fail("foreign PR read"))
+    assert merge_pr.main(["--repo", "team/agent-kit", "--pr", "9", "--check", CHECK]) == 1
+    assert str(owner) in capsys.readouterr().err

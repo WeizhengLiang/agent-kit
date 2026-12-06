@@ -10,6 +10,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from cleanup_worktrees import clean_merged
+from new_hub import owned_repo, detail
+
 
 def check_passed(pages: list[dict], head: str, name: str) -> bool:
     runs = [run for page in pages for run in page["check_runs"]
@@ -54,7 +57,7 @@ def check_rules(rules: Path, head: str, remaining) -> None:
 
 
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
-             *, run_gh=None) -> None:
+             *, checkout: Path, run_gh=None) -> None:
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -91,6 +94,13 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         check_rules(rules, head, remaining)
     run_gh(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
             "--match-head-commit", head], check=True)
+    try:
+        if (checkout.parent / f"{checkout.name}-wt").is_dir():
+            merged = read(*view, "state,headRefName,headRefOid,isCrossRepository")
+            if merged["headRefOid"] == head:
+                clean_merged(checkout, repo, merged)
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"merged {repo}#{pr}; local cleanup failed: {detail(exc)}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -106,7 +116,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     try:
-        merge_pr(args.repo, args.pr, args.check, args.timeout, args.rules)
+        slug, checkout = owned_repo(args.repo)
+        if args.rules and not args.rules.resolve().is_relative_to(checkout):
+            raise ValueError(f"--rules must be in {checkout}")
+        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout)
     except (TimeoutError, subprocess.TimeoutExpired):
         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
               file=sys.stderr)
