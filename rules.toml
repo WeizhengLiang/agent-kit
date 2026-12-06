@@ -120,4 +120,4 @@ enforced_by = [
 [[rule]]
 id = "kit-single-owner"
 source = "2026-12-06 #31: Only the kit-owner hub starts kit workers and merges kit PRs. Other hubs share its checkout."
-enforced_by = ["workers/new_hub.py", "templates/hub/CLAUDE.md", "skills/coord-kit-change/SKILL.md"]
+enforced_by = ["workers/new_hub.py", "templates/hub/CLAUDE.md"]
