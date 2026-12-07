@@ -418,18 +418,19 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
         if name.casefold() in owners:
             raise ValueError(f"{name} belongs to hub {owners[name.casefold()]}")
     checkout = hub / product
-    if os.path.lexists(checkout):
+    has_checkout = os.path.lexists(checkout)
+    if has_checkout:
         check_clone(hub, repo)
 
-    if not dry:
+    if not dry and (create_repo or not has_checkout):
         exists = repo_exists(repo)
         if create_repo and exists:
-            raise ValueError(f"{repo} already exists")
+            raise ValueError(f"{repo} already exists. Rerun without --create-repo to finish setup.")
         if not create_repo and not exists:
             raise ValueError(f"{repo} was not found. Use --create-repo to create it.")
     check = config["repos"][repo]
     if create_repo:
-        if os.path.lexists(checkout):
+        if has_checkout:
             raise ValueError(f"creating {repo} needs a new checkout at {checkout}")
         files = seed_files(check)
         create = ["gh", "repo", "create", repo, "--private"]
@@ -461,7 +462,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
         lines.extend(f"{json.dumps(r)} = {json.dumps(c, ensure_ascii=False)}" for r, c in config["repos"].items())
         write_missing(config_path, "\n".join(lines) + "\n")
 
-    if create_repo or not os.path.lexists(checkout):
+    if not has_checkout:
         clone = ["gh", "repo", "clone", repo, str(checkout)]
         print(shlex.join(clone))
         if not dry:
@@ -478,7 +479,8 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
             labels = repo_labels(repo)
             for name in LABELS:
                 ensure_label(repo, name, labels, create=True)
-            kit_label(hub, create=True)
+            if not kit_owner:
+                kit_label(hub, create=True)
 
     template = KIT / "templates/hub"
     guide_path = hub / "CLAUDE.md"
@@ -514,25 +516,24 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
 
 
 class MissingRepoSetup(ValueError):
-    def __init__(self, repo, message):
-        super().__init__(message)
-        self.repo = repo
+    """A check confirmed that a repository setup item is missing."""
 
 
 class Report:
     def __init__(self):
         self.failed = False
-        self.needs_setup = set()
+        self.needs_setup = {}
 
     @contextmanager
-    def item(self, name):
+    def item(self, name, *, setup=None):
         try:
             yield
         except ERRORS as exc:
             print(f"FAIL {name}: {detail(exc)}")
             self.failed = True
-            if isinstance(exc, MissingRepoSetup):
-                self.needs_setup.add(exc.repo)
+            if setup and isinstance(exc, MissingRepoSetup):
+                repo, item = setup
+                self.needs_setup.setdefault(repo, set()).add(item)
         else:
             print(f"OK {name}")
 
@@ -545,7 +546,7 @@ def protection(repo, check):
         if "branch not protected" not in exc.stderr.lower():
             message = f"{detail(exc)}. Owner can verify with: gh api {endpoint}"
             if "(HTTP 404)" in exc.stderr:
-                raise MissingRepoSetup(repo, message) from exc
+                raise MissingRepoSetup(message) from exc
             raise ValueError(message) from exc
         data = None
 
@@ -570,15 +571,15 @@ def protection(repo, check):
 
     if data is None:
         create = shlex.join(protect_main(repo, check))
-        raise MissingRepoSetup(repo, f"missing strict protection for {check!r}. Owner command: {create}")
+        raise MissingRepoSetup(f"missing strict protection for {check!r}. Owner command: {create}")
     # Send all existing check bindings when adding one. PATCH leaves other branch settings intact.
     checks = list(status.get("checks", []))
     bound = {entry["context"] for entry in checks}
     checks.extend({"context": name} for name in sorted((contexts | {check}) - bound))
     payload = json.dumps({"strict": True, "checks": checks})
     update = ["gh", "api", "--method", "PATCH", endpoint + "/required_status_checks", "--input", "-"]
-    raise MissingRepoSetup(repo, f"require {check!r} and strict updates. Owner command: "
-                                 f"printf '%s\\n' {shlex.quote(payload)} | {shlex.join(update)}")
+    raise MissingRepoSetup(f"require {check!r} and strict updates. Owner command: "
+                           f"printf '%s\\n' {shlex.quote(payload)} | {shlex.join(update)}")
 
 
 def repo_labels(repo):
@@ -589,7 +590,7 @@ def repo_labels(repo):
 def ensure_label(repo, name, labels, create):
     if name not in labels:
         if not create:
-            raise ValueError(f"missing {name} in {repo} (use --create-labels)")
+            raise MissingRepoSetup(f"missing {name} in {repo} (use --create-labels)")
         command("gh", "label", "create", name, "--repo", repo)
 
 
@@ -601,41 +602,45 @@ def kit_label(hub, create):
 def check_repo(report, hub, repo, check, create_labels):
     with report.item(f"{repo} clone"):
         check_clone(hub, repo)
-    with report.item(f"{repo} main protection ({check}, strict)"):
+    with report.item(f"{repo} main protection ({check}, strict)", setup=(repo, "protection")):
         protection(repo, check)
-    with report.item(f"{repo} squash merges only"):
+    with report.item(f"{repo} squash merges only", setup=(repo, "settings")):
         settings = json.loads(command("gh", "api", f"repos/{repo}"))
         if (settings.get("allow_squash_merge"), settings.get("allow_merge_commit"),
                 settings.get("allow_rebase_merge")) != (True, False, False):
-            raise ValueError(f"Owner command: {shlex.join(merge_settings(repo))}")
-    with report.item(f"{repo} issue form on main"):
+            raise MissingRepoSetup(f"Owner command: {shlex.join(merge_settings(repo))}")
+    with report.item(f"{repo} issue form on main", setup=(repo, "form")):
         try:
             form = json.loads(command("gh", "api", f"repos/{repo}/contents/.github/ISSUE_TEMPLATE/task.yml?ref=main"))
         except subprocess.CalledProcessError as exc:
             if "(HTTP 404)" in exc.stderr or "repository is empty" in exc.stderr.lower():
-                raise MissingRepoSetup(repo, detail(exc)) from exc
+                raise MissingRepoSetup(detail(exc)) from exc
             raise
         if form.get("type") != "file":
-            raise MissingRepoSetup(repo, "expected .github/ISSUE_TEMPLATE/task.yml")
+            raise MissingRepoSetup("expected .github/ISSUE_TEMPLATE/task.yml")
     labels = None
     with report.item(f"{repo} autopilot label list"):
         labels = repo_labels(repo)
     if labels is not None:
         for name in LABELS:
-            with report.item(f"{repo} label {name}"):
+            with report.item(f"{repo} label {name}", setup=(repo, "labels")):
                 ensure_label(repo, name, labels, create_labels)
 
 
-def print_setup_steps(hub, repo, check):
+def print_setup_steps(hub, repo, check, missing):
     print(f"First setup for {repo}")
-    print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
-    print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
-          f"Copy missing files from {KIT / 'templates/github'} into .github/. "
-          "If the repo is empty, initialize main with a README first.")
-    print(f"  3. Squash merge the PR when {check!r} is green.")
-    print(f"  4. Protect main with the strict {check!r} check, require a PR with 0 approvals and enforce admins.")
-    labels = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--check", "--create-labels"]
-    print(f"  5. Create the labels with {shlex.join(labels)}")
+    if "settings" in missing:
+        print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
+    if "form" in missing:
+        print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
+              f"Copy missing files from {KIT / 'templates/github'} into .github/. "
+              "If the repo is empty, initialize main with a README first.")
+        print(f"  3. Squash merge the PR when {check!r} is green.")
+    if "protection" in missing:
+        print(f"  4. Protect main with the strict {check!r} check, require a PR with 0 approvals and enforce admins.")
+    if "protection" in missing or "labels" in missing:
+        labels = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--check", "--create-labels"]
+        print(f"  5. Create the labels with {shlex.join(labels)}")
 
 
 def check_claude_pstack(hub):
@@ -709,8 +714,8 @@ def check_hub(hub, create_labels):
     with report.item("CLAUDE.md"):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")
-    for repo in sorted(report.needs_setup):
-        print_setup_steps(hub, repo, repos[repo])
+    for repo, missing in sorted(report.needs_setup.items()):
+        print_setup_steps(hub, repo, repos[repo], missing)
     return int(report.failed)
 
 

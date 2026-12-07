@@ -12,7 +12,7 @@ The kit-owner hub runs [production](/workers/daily.py) daily or on demand. It up
 
 ## Set up a project
 
-Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER]` to install and check a hub. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty and `/Volumes/DevSSD/dev/<NAME>` otherwise. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
+Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER] [--create-repo]` to install and check a hub. Add `--create-repo` to create and seed a new private repository. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
 
 To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions.
 
