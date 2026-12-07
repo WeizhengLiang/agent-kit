@@ -16,15 +16,15 @@ def main():
     parser.add_argument("--required-check")
     args = parser.parse_args()
 
+    kit = Path(__file__).resolve().parents[2]
     start = Path.cwd()
     if args.folder is not None:
         hub = args.folder.expanduser().resolve()
     elif any(start.iterdir()):
-        hub = Path("/Volumes/DevSSD/dev") / args.repo.rsplit("/", 1)[-1]
+        hub = kit.parent.parent / args.repo.rsplit("/", 1)[-1]
     else:
         hub = start
 
-    kit = Path(__file__).resolve().parents[2]
     worker = [sys.executable, str(kit / "workers/new_hub.py"), "--hub", str(hub)]
     install = [*worker, "--repo", args.repo]
     if args.create_repo:

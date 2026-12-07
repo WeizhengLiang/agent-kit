@@ -90,11 +90,16 @@ if args[:2] in (["repo", "create"], ["repo", "edit"], ["label", "create"]) or "P
 
 
 @pytest.fixture
-def offline(tmp_path, monkeypatch, ready_worker_home):
-    import new_hub
+def kit(tmp_path):
     kit = tmp_path / "production/agent-kit"
     for name in ("workers", "templates", "skills"):
         shutil.copytree(KIT / name, kit / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+    return kit
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch, ready_worker_home, kit):
+    import new_hub
     shutil.copyfile(ready_worker_home.parent / "stack.toml", kit / "stack.toml")
     subprocess.run(["git", "init", "-q", str(kit)], check=True)
     subprocess.run(["git", "-C", str(kit), "remote", "add", "origin", "https://github.com/team/agent-kit"], check=True)
@@ -283,23 +288,19 @@ def test_existing_repo_read_error_reports_failure_without_first_setup(offline):
 @pytest.mark.parametrize(("occupied", "folder", "launch"), [
     (False, None, "Restart"),
     (False, "chosen folder", "Start"),
-    (True, None, "Start"),
+    (True, "chosen folder", "Start"),
+    pytest.param(True, None, "Start", id="default-beside-kit-owner"),
 ])
-def test_new_project_via_symlink(tmp_path, occupied, folder, launch):
-    # Record the worker CLI calls without writing to the default /Volumes destination.
-    skill = tmp_path / "kit/skills/new-project"
-    skill.mkdir(parents=True)
-    shutil.copyfile(KIT / "skills/new-project/run.py", skill / "run.py")
+def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch):
     installed = tmp_path / "installed"
-    installed.symlink_to(skill, target_is_directory=True)
-    worker = tmp_path / "kit/workers/new_hub.py"
-    worker.parent.mkdir()
+    installed.symlink_to(kit / "skills/new-project", target_is_directory=True)
+    worker = kit / "workers/new_hub.py"
     worker.write_text("import json, sys\nfrom pathlib import Path\n"
                       "with (Path(__file__).parent / 'calls').open('a') as f:\n"
                       "    print(json.dumps(sys.argv[1:]), file=f)\n"
                       "print('OK hub.toml' if '--check' in sys.argv else 'create hub.toml')\n")
-    start = tmp_path / "start"
-    start.mkdir()
+    start = tmp_path / "session/start"
+    start.mkdir(parents=True)
     if occupied:
         (start / ".hidden").touch()
     repo = "team/product"
@@ -312,7 +313,7 @@ def test_new_project_via_symlink(tmp_path, occupied, folder, launch):
     if folder:
         hub = start / folder
     elif occupied:
-        hub = Path("/Volumes/DevSSD/dev/product")
+        hub = tmp_path / "product"
     install, check = [json.loads(line) for line in worker.with_name("calls").read_text().splitlines()]
     assert install[install.index("--hub") + 1] == check[check.index("--hub") + 1] == str(hub)
     assert install[install.index("--repo") + 1] == repo and "--check" not in install and "--check" in check
