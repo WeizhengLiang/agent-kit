@@ -25,6 +25,16 @@ def test_coordinator_references_and_menu():
     assert (coordinator / "guide.md").is_file()
 
 
+def test_new_project_setup_command_has_one_source():
+    command = re.compile(rb"\buv[ \t]+run\b.*?(?<![\w.-])run\.py(?![\w.-])")
+    sources = []
+    for path in SKILLS.rglob("*"):
+        if path.is_file():
+            contents = path.read_bytes().replace(b"\\\n", b" ")
+            sources.extend(path.relative_to(SKILLS) for _ in command.finditer(contents))
+    assert sources == [Path("new-project/SKILL.md")]
+
+
 @pytest.mark.parametrize(("name", "user_invocable", "disable_model"), [
     ("coordinator", False, False),
     ("new-project", True, True),
