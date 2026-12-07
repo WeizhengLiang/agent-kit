@@ -10,6 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", metavar="OWNER/NAME")
     parser.add_argument("folder", nargs="?", type=Path)
+    parser.add_argument("--create-repo", action="store_true")
     parser.add_argument("--adopt", action="store_true")
     parser.add_argument("--kit-owner", action="store_true")
     parser.add_argument("--required-check")
@@ -26,6 +27,8 @@ def main():
     kit = Path(__file__).resolve().parents[2]
     worker = [sys.executable, str(kit / "workers/new_hub.py"), "--hub", str(hub)]
     install = [*worker, "--repo", args.repo]
+    if args.create_repo:
+        install.append("--create-repo")
     if args.adopt:
         install.append("--adopt")
     if args.kit_owner:
@@ -37,13 +40,13 @@ def main():
         return result.returncode
 
     result = subprocess.run([*worker, "--check"], stdout=subprocess.PIPE, text=True)
-    for line in result.stdout.splitlines():
-        if line.startswith("FAIL "):
-            print(line)
     if hub.resolve() == start:
         print(f"Restart `claude` in `{start}` to load the hub skills.")
     else:
         print(f"Start `claude` in `{hub}`.")
+    for line in result.stdout.splitlines():
+        if not line.startswith(("OK ", "WARN ")):
+            print(line)
     return result.returncode
 
 

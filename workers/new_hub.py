@@ -74,6 +74,14 @@ def check_clone(hub, repo):
         raise ValueError(f"{path} has origin {current}, expected {repo}")
 
 
+def check_push_targets(checkout, repo, owners):
+    for url in command("git", "remote", "get-url", "--push", "--all", "origin", cwd=checkout).splitlines():
+        push_repo = github_repo(url)
+        if push_repo.casefold() != repo.casefold():
+            owner = owners.get(push_repo.casefold(), "unknown")
+            raise ValueError(f"{checkout} pushes to {push_repo}, owned by hub {owner}")
+
+
 def skills():
     return sorted(p.parent for p in (KIT / "skills").glob("*/SKILL.md"))
 
@@ -199,11 +207,7 @@ def owned_repo(target):
     if not config["kit_owner"] and checkout.name == kit.name and slug.casefold() == checkout_repo(kit).casefold():
         raise ValueError(f"{slug} belongs to hub {kit.parent}")
     check_clone(hub, slug)
-    for url in command("git", "remote", "get-url", "--push", "--all", "origin", cwd=checkout).splitlines():
-        push_repo = github_repo(url)
-        if push_repo.casefold() != slug.casefold():
-            owner = owners.get(push_repo.casefold(), "unknown")
-            raise ValueError(f"{checkout} pushes to {push_repo}, owned by hub {owner}")
+    check_push_targets(checkout, slug, owners)
     return slug, checkout
 
 
@@ -332,7 +336,56 @@ def refresh_guide_repos(path, repos, dry):
             write_changed(path, updated)
 
 
-def install(hub, repo, kit_owner, adopt, dry, required_check):
+def repo_exists(repo):
+    try:
+        command("gh", "api", f"repos/{repo}")
+    except subprocess.CalledProcessError as exc:
+        if "(HTTP 404)" in exc.stderr:
+            return False
+        raise
+    return True
+
+
+def merge_settings(repo):
+    return ["gh", "repo", "edit", repo, "--enable-squash-merge", "--enable-merge-commit=false",
+            "--enable-rebase-merge=false", "--delete-branch-on-merge"]
+
+
+def protect_main(repo, check):
+    return ["gh", "api", "--method", "PUT", f"repos/{repo}/branches/main/protection",
+            "-F", "required_status_checks[strict]=true", "-f", f"required_status_checks[contexts][]={check}",
+            "-F", "enforce_admins=true", "-F", "required_pull_request_reviews[required_approving_review_count]=0",
+            "-F", "restrictions=null"]
+
+
+def seed_files(check):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", check):
+        raise ValueError(f"--create-repo needs a valid Actions job ID for --required-check, got {check!r}")
+    template = KIT / "templates/github"
+    form = "ISSUE_TEMPLATE/task.yml"
+    workflow = "workflows/ci.yml"
+    content = (template / workflow).read_text().replace("  ci:\n", f'  "{check}":\n')
+    return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode()}
+
+
+def seed_main(checkout, files):
+    if command("git", "for-each-ref", "--count=1", cwd=checkout).strip():
+        raise ValueError(f"expected an empty repository at {checkout} before the first commit")
+    command("git", "switch", "--orphan", "main", cwd=checkout)
+    for name, content in files.items():
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            out.write(content)
+    command("git", "add", "--", *files, cwd=checkout)
+    command("git", "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost",
+            "commit", "-m", "Add the task issue form and starter CI workflow", "--", *files, cwd=checkout)
+    command("git", "-c", "credential.https://github.com.helper=",
+            "-c", "credential.https://github.com.helper=!gh auth git-credential",
+            "push", "--set-upstream", "origin", "refs/heads/main", cwd=checkout)
+
+
+def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False):
     if kit_owner != (KIT.parent == hub):
         raise ValueError(f"the kit-owner hub is {KIT.parent}")
     product = repo_name(repo)
@@ -368,6 +421,22 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
     if os.path.lexists(checkout):
         check_clone(hub, repo)
 
+    if not dry:
+        exists = repo_exists(repo)
+        if create_repo and exists:
+            raise ValueError(f"{repo} already exists")
+        if not create_repo and not exists:
+            raise ValueError(f"{repo} was not found. Use --create-repo to create it.")
+    check = config["repos"][repo]
+    if create_repo:
+        if os.path.lexists(checkout):
+            raise ValueError(f"creating {repo} needs a new checkout at {checkout}")
+        files = seed_files(check)
+        create = ["gh", "repo", "create", repo, "--private"]
+        print(shlex.join(create))
+        if not dry:
+            command(*create)
+
     def prepare_parent(path):
         if not path.parent.resolve().is_relative_to(hub):
             raise ValueError(f"{path.parent} points outside the hub")
@@ -392,12 +461,24 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
         lines.extend(f"{json.dumps(r)} = {json.dumps(c, ensure_ascii=False)}" for r, c in config["repos"].items())
         write_missing(config_path, "\n".join(lines) + "\n")
 
-    if not os.path.lexists(checkout):
+    if create_repo or not os.path.lexists(checkout):
         clone = ["gh", "repo", "clone", repo, str(checkout)]
         print(shlex.join(clone))
         if not dry:
             command(*clone)
             check_clone(hub, repo)
+
+    if create_repo:
+        print(f"seed main with the task form and {check} workflow, configure merges, protect main and add labels")
+        if not dry:
+            check_push_targets(checkout, repo, owners)
+            seed_main(checkout, files)
+            command(*merge_settings(repo))
+            command(*protect_main(repo, check))
+            labels = repo_labels(repo)
+            for name in LABELS:
+                ensure_label(repo, name, labels, create=True)
+            kit_label(hub, create=True)
 
     template = KIT / "templates/hub"
     guide_path = hub / "CLAUDE.md"
@@ -432,9 +513,16 @@ def install(hub, repo, kit_owner, adopt, dry, required_check):
         register(hub, hubs)
 
 
+class MissingRepoSetup(ValueError):
+    def __init__(self, repo, message):
+        super().__init__(message)
+        self.repo = repo
+
+
 class Report:
     def __init__(self):
         self.failed = False
+        self.needs_setup = set()
 
     @contextmanager
     def item(self, name):
@@ -443,6 +531,8 @@ class Report:
         except ERRORS as exc:
             print(f"FAIL {name}: {detail(exc)}")
             self.failed = True
+            if isinstance(exc, MissingRepoSetup):
+                self.needs_setup.add(exc.repo)
         else:
             print(f"OK {name}")
 
@@ -453,7 +543,10 @@ def protection(repo, check):
         data = json.loads(command("gh", "api", endpoint))
     except subprocess.CalledProcessError as exc:
         if "branch not protected" not in exc.stderr.lower():
-            raise ValueError(f"{detail(exc)}. Owner can verify with: gh api {endpoint}") from exc
+            message = f"{detail(exc)}. Owner can verify with: gh api {endpoint}"
+            if "(HTTP 404)" in exc.stderr:
+                raise MissingRepoSetup(repo, message) from exc
+            raise ValueError(message) from exc
         data = None
 
     status = (data or {}).get("required_status_checks") or {}
@@ -476,18 +569,33 @@ def protection(repo, check):
         return
 
     if data is None:
-        create = ["gh", "api", "--method", "PUT", endpoint, "-F", "required_status_checks[strict]=true",
-                  "-f", f"required_status_checks[contexts][]={check}", "-F", "enforce_admins=true",
-                  "-F", "required_pull_request_reviews[required_approving_review_count]=0", "-F", "restrictions=null"]
-        raise ValueError(f"missing strict protection for {check!r}. Owner command: {shlex.join(create)}")
+        create = shlex.join(protect_main(repo, check))
+        raise MissingRepoSetup(repo, f"missing strict protection for {check!r}. Owner command: {create}")
     # Send all existing check bindings when adding one. PATCH leaves other branch settings intact.
     checks = list(status.get("checks", []))
     bound = {entry["context"] for entry in checks}
     checks.extend({"context": name} for name in sorted((contexts | {check}) - bound))
     payload = json.dumps({"strict": True, "checks": checks})
     update = ["gh", "api", "--method", "PATCH", endpoint + "/required_status_checks", "--input", "-"]
-    raise ValueError(f"require {check!r} and strict updates. Owner command: "
-                     f"printf '%s\\n' {shlex.quote(payload)} | {shlex.join(update)}")
+    raise MissingRepoSetup(repo, f"require {check!r} and strict updates. Owner command: "
+                                 f"printf '%s\\n' {shlex.quote(payload)} | {shlex.join(update)}")
+
+
+def repo_labels(repo):
+    return {row["name"] for row in json.loads(command(
+        "gh", "label", "list", "--repo", repo, "--limit", LIST_LIMIT, "--json", "name"))}
+
+
+def ensure_label(repo, name, labels, create):
+    if name not in labels:
+        if not create:
+            raise ValueError(f"missing {name} in {repo} (use --create-labels)")
+        command("gh", "label", "create", name, "--repo", repo)
+
+
+def kit_label(hub, create):
+    repo = checkout_repo(KIT)
+    ensure_label(repo, f"from:{hub.name}", repo_labels(repo), create)
 
 
 def check_repo(report, hub, repo, check, create_labels):
@@ -499,23 +607,35 @@ def check_repo(report, hub, repo, check, create_labels):
         settings = json.loads(command("gh", "api", f"repos/{repo}"))
         if (settings.get("allow_squash_merge"), settings.get("allow_merge_commit"),
                 settings.get("allow_rebase_merge")) != (True, False, False):
-            raise ValueError(f"Owner command: gh repo edit {repo} --enable-squash-merge "
-                             "--enable-merge-commit=false --enable-rebase-merge=false")
+            raise ValueError(f"Owner command: {shlex.join(merge_settings(repo))}")
     with report.item(f"{repo} issue form on main"):
-        form = json.loads(command("gh", "api", f"repos/{repo}/contents/.github/ISSUE_TEMPLATE/task.yml?ref=main"))
+        try:
+            form = json.loads(command("gh", "api", f"repos/{repo}/contents/.github/ISSUE_TEMPLATE/task.yml?ref=main"))
+        except subprocess.CalledProcessError as exc:
+            if "(HTTP 404)" in exc.stderr or "repository is empty" in exc.stderr.lower():
+                raise MissingRepoSetup(repo, detail(exc)) from exc
+            raise
         if form.get("type") != "file":
-            raise ValueError("expected .github/ISSUE_TEMPLATE/task.yml")
+            raise MissingRepoSetup(repo, "expected .github/ISSUE_TEMPLATE/task.yml")
     labels = None
     with report.item(f"{repo} autopilot label list"):
-        labels = {row["name"] for row in json.loads(command(
-            "gh", "label", "list", "--repo", repo, "--limit", LIST_LIMIT, "--json", "name"))}
+        labels = repo_labels(repo)
     if labels is not None:
         for name in LABELS:
             with report.item(f"{repo} label {name}"):
-                if name not in labels:
-                    if not create_labels:
-                        raise ValueError("missing (use --create-labels)")
-                    command("gh", "label", "create", name, "--repo", repo)
+                ensure_label(repo, name, labels, create_labels)
+
+
+def print_setup_steps(hub, repo, check):
+    print(f"First setup for {repo}")
+    print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
+    print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
+          f"Copy missing files from {KIT / 'templates/github'} into .github/. "
+          "If the repo is empty, initialize main with a README first.")
+    print(f"  3. Squash merge the PR when {check!r} is green.")
+    print(f"  4. Protect main with the strict {check!r} check, require a PR with 0 approvals and enforce admins.")
+    labels = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--check", "--create-labels"]
+    print(f"  5. Create the labels with {shlex.join(labels)}")
 
 
 def check_claude_pstack(hub):
@@ -555,14 +675,7 @@ def check_hub(hub, create_labels):
         permission_rules(hub, KIT, registered_hubs(KIT), check=True)
     if hub != KIT.parent:
         with report.item(f"kit issue label from:{hub.name}"):
-            kit_repo = checkout_repo(KIT)
-            labels = json.loads(command("gh", "label", "list", "--repo", kit_repo, "--limit", LIST_LIMIT,
-                                        "--json", "name"))
-            label = f"from:{hub.name}"
-            if not any(row["name"] == label for row in labels):
-                if not create_labels:
-                    raise ValueError(f"missing {label} in {kit_repo} (use --create-labels)")
-                command("gh", "label", "create", label, "--repo", kit_repo)
+            kit_label(hub, create_labels)
     # Report undeclared clones without managing their remote settings.
     declared = {repo_name(repo).lower() for repo in repos}
     for path in checkouts(hub):
@@ -596,6 +709,8 @@ def check_hub(hub, create_labels):
     with report.item("CLAUDE.md"):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")
+    for repo in sorted(report.needs_setup):
+        print_setup_steps(hub, repo, repos[repo])
     return int(report.failed)
 
 
@@ -605,6 +720,7 @@ def main(argv=None):
     target.add_argument("--hub", type=Path)
     target.add_argument("--install-user-skills", action="store_true", help="install /new-project for this user")
     parser.add_argument("--repo", metavar="OWNER/NAME")
+    parser.add_argument("--create-repo", action="store_true", help="create and seed a new private repo")
     parser.add_argument("--kit-owner", action="store_true")
     parser.add_argument("--adopt", action="store_true", help="add missing items to an existing hub")
     parser.add_argument("--dry-run", action="store_true")
@@ -615,7 +731,7 @@ def main(argv=None):
     daily.add_argument("--install-daily", metavar="HH:MM")
     daily.add_argument("--uninstall-daily", action="store_true")
     args = parser.parse_args(argv)
-    install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check))
+    install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo))
     if args.install_daily is not None or args.uninstall_daily:
         if args.install_user_skills or install_options or args.check or args.create_labels:
             parser.error("use the daily schedule options with --hub")
@@ -645,7 +761,7 @@ def main(argv=None):
         if args.check:
             return check_hub(hub, args.create_labels)
         with registry_lock():
-            install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check)
+            install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo)
     except ERRORS as exc:
         print(f"new_hub: {detail(exc)}", file=sys.stderr)
         return 1

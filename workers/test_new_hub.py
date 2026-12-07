@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 from test_setup_codex_home import ready_worker_home
 
@@ -22,37 +23,69 @@ from pathlib import Path
 args = sys.argv[1:]
 root = Path(os.environ["FAKE_GH"])
 state = json.loads((root / "state").read_text())
+remote = root / "remote.git"
 with (root / "calls").open("a") as log:
     print(json.dumps(args), file=log)
-if args[:2] == ["repo", "clone"]:
+if args[:2] == ["repo", "create"]:
+    if state["exists"] or args[3:] != ["--private"]:
+        sys.exit("repository already exists or is not private")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+    state["exists"] = True
+elif args[:2] == ["repo", "clone"]:
+    if not state["exists"]:
+        sys.exit("repository not found")
     repo, path = args[2:]
     subprocess.run(["git", "init", "-q", path], check=True)
     subprocess.run(["git", "-C", path, "remote", "add", "origin", "https://github.com/" + repo + ".git"], check=True)
+    if remote.exists():
+        push_repo = state.get("push_repo", repo)
+        subprocess.run(["git", "-C", path, "remote", "set-url", "--push", "origin",
+                        "git@github.com:" + push_repo + ".git"], check=True)
+elif args[:2] == ["repo", "edit"]:
+    # Inspect the receiving end at the moment setup first changes merge settings.
+    subprocess.run(["git", "--git-dir", remote, "cat-file", "-e", "main:.github/ISSUE_TEMPLATE/task.yml"], check=True)
+    state["form"] = True
+    state["merge"] = {"allow_squash_merge": "--enable-squash-merge" in args,
+                      "allow_merge_commit": "--enable-merge-commit=false" not in args,
+                      "allow_rebase_merge": "--enable-rebase-merge=false" not in args,
+                      "delete_branch_on_merge": "--delete-branch-on-merge" in args}
+elif args[:3] == ["api", "--method", "PUT"]:
+    context, = [a.split("=", 1)[1] for a in args if a.startswith("required_status_checks[contexts][]=")]
+    state["protection"] = {"strict": "required_status_checks[strict]=true" in args, "contexts": [context]}
 elif args == ["auth", "status"]:
     sys.exit(int(not state["login"]))
 elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
     endpoint = args[1]
     if endpoint.endswith("/branches/main/protection"):
+        if state.get("read_error"):
+            sys.exit(state["read_error"])
         if state["protection"] is None:
             sys.exit("gh: Branch not protected (HTTP 404)")
         print(json.dumps({"required_status_checks": state["protection"]}))
     elif endpoint.endswith("/rules/branches/main"):
         print(json.dumps([state.get("rules", [])]))
     elif "/contents/.github/ISSUE_TEMPLATE/task.yml?ref=main" in endpoint:
+        if state.get("read_error"):
+            sys.exit(state["read_error"])
         if not state["form"]:
-            sys.exit("missing form")
+            sys.exit("gh: Not Found (HTTP 404)")
         print('{"type":"file"}')
     elif endpoint.count("/") == 2:
+        if not state["exists"]:
+            sys.exit(state.get("lookup_error", "gh: Not Found (HTTP 404)"))
         print(json.dumps(state["merge"]))
     else:
         sys.exit("unexpected endpoint " + endpoint)
 elif args[:2] == ["label", "list"]:
-    print(json.dumps([{"name": name} for name in state["labels"]]))
+    key = "kit_labels" if args[args.index("--repo") + 1] == "team/agent-kit" else "labels"
+    print(json.dumps([{"name": name} for name in state[key]]))
 elif args[:2] == ["label", "create"]:
-    state["labels"].append(args[2])
-    (root / "state").write_text(json.dumps(state))
+    key = "kit_labels" if args[args.index("--repo") + 1] == "team/agent-kit" else "labels"
+    state[key].append(args[2])
 else:
     sys.exit("unexpected gh call: " + repr(args))
+if args[:2] in (["repo", "create"], ["repo", "edit"], ["label", "create"]) or "PUT" in args:
+    (root / "state").write_text(json.dumps(state))
 '''
 
 
@@ -62,6 +95,7 @@ def offline(tmp_path, monkeypatch, ready_worker_home):
     kit = tmp_path / "production/agent-kit"
     for name in ("workers", "templates", "skills"):
         shutil.copytree(KIT / name, kit / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+    shutil.copyfile(ready_worker_home.parent / "stack.toml", kit / "stack.toml")
     subprocess.run(["git", "init", "-q", str(kit)], check=True)
     subprocess.run(["git", "-C", str(kit), "remote", "add", "origin", "https://github.com/team/agent-kit"], check=True)
     monkeypatch.setattr(new_hub, "KIT", kit)
@@ -73,6 +107,23 @@ def offline(tmp_path, monkeypatch, ready_worker_home):
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("FAKE_GH", str(tmp_path))
+    # Allow Git to exchange objects only with the fixture's local receive-pack.
+    ssh = tmp_path / "ssh"
+    ssh.write_text("""#!/usr/bin/env python3
+import json, os, shlex, sys
+from pathlib import Path
+root = Path(os.environ["FAKE_GH"])
+receive = shlex.split(sys.argv[-1])
+assert sys.argv[-2] == "git@github.com" and receive[0] == "git-receive-pack"
+with (root / "calls").open("a") as log:
+    print(json.dumps(receive), file=log)
+os.execlp("git", "git", "receive-pack", root / "remote.git")
+""")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("GIT_SSH", str(ssh))
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setenv("GIT_SSH_VARIANT", "ssh")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
     claude = tmp_path / "claude"
     claude.write_text("""#!/usr/bin/env python3
 import sys
@@ -81,9 +132,16 @@ assert sys.argv[1:] == ["plugin", "list", "--json"]
 print((Path.cwd() / "plugins.json").read_text() if Path("plugins.json").exists() else "[]")
 """)
     claude.chmod(0o755)
-    state = {"login": True, "protection": {"strict": True, "contexts": ["ci"]},
+    codex = tmp_path / "codex"
+    codex.write_text("""#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ["plugin", "list", "--marketplace", "cursor-plugins", "--json"]
+print(json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "enabled": True, "version": "1.2.3"}]}))
+""")
+    codex.chmod(0o755)
+    state = {"exists": True, "login": True, "protection": {"strict": True, "contexts": ["ci"]},
              "merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False},
-             "form": True, "labels": [*LABELS, "from:hub with spaces"]}
+             "form": True, "labels": LABELS, "kit_labels": [*LABELS, "from:hub with spaces"]}
     (tmp_path / "state").write_text(json.dumps(state))
     return tmp_path / "hub with spaces"
 
@@ -95,6 +153,131 @@ def run(hub, *args):
 
 def calls(hub):
     return [json.loads(line) for line in (hub.parent / "calls").read_text().splitlines()]
+
+
+def project(hub, *options):
+    return subprocess.run([sys.executable, str(KIT / "skills/new-project/run.py"),
+                           "team/product", str(hub), *options], cwd=hub.parent, capture_output=True, text=True)
+
+
+def repo_state(hub, **updates):
+    path = hub.parent / "state"
+    state = json.loads(path.read_text())
+    if updates:
+        state.update(updates)
+        path.write_text(json.dumps(state))
+    return state
+
+
+@pytest.mark.parametrize("check", ["ci", "product-build"])
+def test_create_repo_seeds_main_before_protection_and_labels(offline, check):
+    repo_state(offline, exists=False, form=False, protection=None, merge={}, labels=[], kit_labels=[])
+    options = [] if check == "ci" else ["--required-check", check]
+    result = project(offline, "--create-repo", *options)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "FAIL " not in result.stdout
+
+    commands = calls(offline)
+    create = commands.index(["repo", "create", "team/product", "--private"])
+    edit = next(i for i, cmd in enumerate(commands) if cmd[:2] == ["repo", "edit"])
+    protect = next(i for i, cmd in enumerate(commands) if "PUT" in cmd)
+    labels = [cmd for cmd in commands if cmd[:2] == ["label", "create"]]
+    receive = commands.index(["git-receive-pack", "team/product.git"])
+    assert create < receive < edit < protect < commands.index(labels[0])
+    assert commands[edit][2] == "team/product"
+    assert "repos/team/product/branches/main/protection" in commands[protect]
+    assert {"required_pull_request_reviews[required_approving_review_count]=0",
+            "enforce_admins=true", "restrictions=null"} <= set(commands[protect])
+    expected_labels = [["label", "create", label, "--repo", "team/product"] for label in LABELS]
+    expected_labels.append(["label", "create", f"from:{offline.name}", "--repo", "team/agent-kit"])
+    assert sorted(labels) == sorted(expected_labels)
+    state = repo_state(offline)
+    assert state["merge"] == {"allow_squash_merge": True, "allow_merge_commit": False,
+                              "allow_rebase_merge": False, "delete_branch_on_merge": True}
+    assert state["protection"] == {"strict": True, "contexts": [check]}
+
+    def remote_git(*args):
+        return subprocess.check_output(["git", "--git-dir", offline.parent / "remote.git", *args])
+
+    assert remote_git("rev-list", "--count", "main").strip() == b"1"
+    form = ".github/ISSUE_TEMPLATE/task.yml"
+    files = remote_git("ls-tree", "-r", "--name-only", "main").decode().splitlines()
+    workflow, = [path for path in files if path.startswith(".github/workflows/")]
+    assert set(files) == {form, workflow}
+    assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
+    config = yaml.load(remote_git("show", f"main:{workflow}"), Loader=yaml.BaseLoader)
+    assert {"push", "pull_request"} <= set(config["on"])
+    assert set(config["jobs"]) == {check}
+    steps = config["jobs"][check]["steps"]
+    assert any("placeholder" in s["name"].lower() and "test" in s["name"].lower() for s in steps)
+    for step in steps:
+        subprocess.run(["sh", "-ec", step["run"]], cwd=offline, check=True)
+    assert ["auth", "status"] in commands  # /new-project also ran --check.
+
+
+def test_create_repo_refuses_existing_without_changes(offline):
+    before = repo_state(offline)
+    result = project(offline, "--create-repo")
+    assert result.returncode == 1 and "already exists" in result.stderr
+    assert calls(offline) == [["api", "repos/team/product"]]
+    assert not offline.exists() and not (KIT.parent / "hubs.toml").exists()
+    assert repo_state(offline) == before
+
+
+def test_missing_repo_names_create_flag_on_one_line(offline):
+    repo_state(offline, exists=False)
+    result = project(offline)
+    line, = (result.stdout + result.stderr).splitlines()
+    assert result.returncode == 1 and "team/product" in line and "--create-repo" in line
+    assert calls(offline) == [["api", "repos/team/product"]]
+    assert not offline.exists()
+
+
+def test_create_repo_stops_on_lookup_error(offline):
+    repo_state(offline, exists=False, lookup_error="gh: Service Unavailable (HTTP 503)")
+    result = project(offline, "--create-repo")
+    assert result.returncode == 1 and "503" in result.stderr
+    assert calls(offline) == [["api", "repos/team/product"]]
+    assert not offline.exists()
+
+
+def test_create_repo_only_pushes_to_created_repo(offline):
+    repo_state(offline, exists=False, push_repo="other/existing")
+    result = project(offline, "--create-repo")
+    assert result.returncode == 1 and "other/existing" in result.stderr
+    assert not any(cmd[0] == "git-receive-pack" for cmd in calls(offline))
+
+
+def test_create_repo_rejects_invalid_job_id_before_create(offline):
+    repo_state(offline, exists=False)
+    result = project(offline, "--create-repo", "--required-check", "two words")
+    assert result.returncode == 1 and "job ID" in result.stderr
+    assert not repo_state(offline)["exists"] and not offline.exists()
+
+
+@pytest.mark.parametrize(("form", "protection"), [
+    (False, None), (True, None), (False, {"strict": True, "contexts": ["build"]}),
+])
+def test_existing_repo_ends_with_ordered_fix_steps(offline, capsys, form, protection):
+    repo_state(offline, form=form, protection=protection)
+    result = project(offline, "--required-check", "build")
+    assert result.returncode == 1 and "FAIL " in result.stdout
+    assert run(offline, "--check") == 1
+    for output in (result.stdout, capsys.readouterr().out):
+        settings, pr, merge, protect, labels = output.strip().splitlines()[-5:]
+        assert "gh repo edit team/product" in settings and "--delete-branch-on-merge" in settings
+        assert "PR" in pr and "task.yml" in pr and "workflow" in pr and "build" in pr
+        assert "merge" in merge.lower() and "green" in merge.lower()
+        assert "protect" in protect.lower() and "build" in protect
+        assert "--create-labels" in labels
+    assert not any("PUT" in cmd or "edit" in cmd or "create" in cmd for cmd in calls(offline))
+
+
+def test_existing_repo_read_error_reports_failure_without_first_setup(offline):
+    repo_state(offline, read_error="gh: Service Unavailable (HTTP 503)")
+    result = project(offline)
+    assert result.returncode == 1 and "503" in result.stdout
+    assert "first PR" not in result.stdout
 
 
 @pytest.mark.parametrize(("occupied", "folder", "launch"), [
@@ -217,7 +400,8 @@ def test_install_check_and_reinstall(offline):
     before = {p: p.lstat().st_mtime_ns for p in hub.rglob("*")}
     assert run(hub, *args) == 0
     assert {p: p.lstat().st_mtime_ns for p in hub.rglob("*")} == before
-    assert calls(hub) == [["repo", "clone", "team/product", str(hub / "product")]]
+    assert calls(hub) == [["api", "repos/team/product"], ["repo", "clone", "team/product", str(hub / "product")],
+                          ["api", "repos/team/product"]]
     assert run(hub, "--check") == 0
 
 
@@ -414,7 +598,7 @@ def test_registry_and_managed_permissions(offline, capsys):
 def test_source_label_created_only_in_kit(offline):
     assert run(offline, "--repo", "team/product") == 0
     state_file = offline.parent / "state"
-    state_file.write_text(json.dumps(json.loads(state_file.read_text()) | {"labels": LABELS}))
+    state_file.write_text(json.dumps(json.loads(state_file.read_text()) | {"kit_labels": LABELS}))
     assert run(offline, "--check") == 1
     assert run(offline, "--check", "--create-labels") == 0
     assert [c for c in calls(offline) if c[:2] == ["label", "create"]] == [
