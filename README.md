@@ -2,7 +2,7 @@
 
 Shared tooling for the owner's product repositories. Each product hub uses the same kit checkout. Start Claude Code in a hub and ask for work in plain words. The coordinator skill handles planning, issues, workers, review, and merging the checked PR head.
 
-From the shared kit checkout, run `uv run python workers/new_hub.py --install-user-skills` once. Then use `/new-project OWNER/NAME [FOLDER]` in any Claude Code session. Omit the folder to use an empty session start folder or, if it contains files, `/Volumes/DevSSD/dev/<NAME>`. Restart `claude` if you created the hub in the start folder. Otherwise, start `claude` in the new hub.
+From the shared kit checkout, run `uv run python workers/new_hub.py --install-user-skills` once. Then use `/new-project OWNER/NAME [FOLDER] [--create-repo]` in any Claude Code session. Add `--create-repo` to create a new private repository. If you omit `FOLDER`, setup uses the session's start folder when empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub. Restart `claude` if you created the hub in the start folder. Otherwise, start `claude` in the new hub.
 
 `/tidy-memory` audits the hub's memory and resume note and asks before applying changes. For the hub layout and pstack commands, see the [coordinator guide](skills/coordinator/guide.md).
 

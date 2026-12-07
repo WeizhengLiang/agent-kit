@@ -50,6 +50,8 @@ elif args[:2] == ["repo", "edit"]:
                       "allow_rebase_merge": "--enable-rebase-merge=false" not in args,
                       "delete_branch_on_merge": "--delete-branch-on-merge" in args}
 elif args[:3] == ["api", "--method", "PUT"]:
+    if state.get("protection_error"):
+        sys.exit(state["protection_error"])
     context, = [a.split("=", 1)[1] for a in args if a.startswith("required_status_checks[contexts][]=")]
     state["protection"] = {"strict": "required_status_checks[strict]=true" in args, "contexts": [context]}
 elif args == ["auth", "status"]:
@@ -174,6 +176,43 @@ def repo_state(hub, **updates):
     return state
 
 
+def test_offline_rerun_makes_zero_gh_calls(offline):
+    args = ("--repo", "team/product")
+    assert run(offline, *args) == 0
+    (offline.parent / "calls").write_text("")
+    repo_state(offline, exists=False, lookup_error="error connecting to api.github.com")
+    assert run(offline, *args) == 0
+    assert calls(offline) == []
+
+
+def test_kit_owner_create_skips_from_label(offline):
+    repo_state(offline, exists=False, labels=[], kit_labels=[])
+    assert run(KIT.parent, "--repo", "team/product", "--kit-owner", "--adopt", "--create-repo") == 0
+    assert repo_state(offline)["labels"] == LABELS
+    assert repo_state(offline)["kit_labels"] == []
+
+
+def test_only_missing_protection_prints_steps_4_and_5(offline):
+    repo_state(offline, protection=None)
+    result = project(offline)
+    assert result.returncode == 1
+    steps = result.stdout.split("First setup for team/product\n")[1].splitlines()
+    assert [line.split()[:2] for line in steps] == [["4.", "Protect"], ["5.", "Create"]]
+    assert "ci" in steps[0] and "--create-labels" in steps[1]
+
+
+def test_interrupted_create_hints_to_rerun_without_flag(offline):
+    repo_state(offline, exists=False, form=False, protection=None, protection_error="protection unavailable")
+    interrupted = project(offline, "--create-repo")
+    assert interrupted.returncode == 1 and "protection unavailable" in interrupted.stderr
+    retry = project(offline, "--create-repo")
+    assert retry.returncode == 1 and "already exists" in retry.stderr
+    assert "rerun without --create-repo" in retry.stderr.lower()
+    resumed = project(offline)
+    assert resumed.returncode == 1 and "FAIL team/product main protection" in resumed.stdout
+    assert (offline / "CLAUDE.md").is_file()
+
+
 @pytest.mark.parametrize("check", ["ci", "product-build"])
 def test_create_repo_seeds_main_before_protection_and_labels(offline, check):
     repo_state(offline, exists=False, form=False, protection=None, merge={}, labels=[], kit_labels=[])
@@ -260,21 +299,29 @@ def test_create_repo_rejects_invalid_job_id_before_create(offline):
     assert not repo_state(offline)["exists"] and not offline.exists()
 
 
-@pytest.mark.parametrize(("form", "protection"), [
-    (False, None), (True, None), (False, {"strict": True, "contexts": ["build"]}),
+@pytest.mark.parametrize(("updates", "step_numbers"), [
+    ({"merge": {}, "form": False, "protection": None}, [1, 2, 3, 4, 5]),
+    ({"form": False, "protection": None}, [2, 3, 4, 5]),
+    ({"form": False, "labels": []}, [2, 3, 5]),
 ])
-def test_existing_repo_ends_with_ordered_fix_steps(offline, capsys, form, protection):
-    repo_state(offline, form=form, protection=protection)
+def test_existing_repo_ends_with_ordered_fix_steps(offline, capsys, updates, step_numbers):
+    state = {"protection": {"strict": True, "contexts": ["build"]}}
+    repo_state(offline, **(state | updates))
     result = project(offline, "--required-check", "build")
     assert result.returncode == 1 and "FAIL " in result.stdout
     assert run(offline, "--check") == 1
+    instructions = {
+        1: ("gh repo edit team/product", "--delete-branch-on-merge"),
+        2: ("PR", "task.yml", "workflow", "build"),
+        3: ("merge", "green"),
+        4: ("Protect", "build"),
+        5: ("--create-labels",),
+    }
     for output in (result.stdout, capsys.readouterr().out):
-        settings, pr, merge, protect, labels = output.strip().splitlines()[-5:]
-        assert "gh repo edit team/product" in settings and "--delete-branch-on-merge" in settings
-        assert "PR" in pr and "task.yml" in pr and "workflow" in pr and "build" in pr
-        assert "merge" in merge.lower() and "green" in merge.lower()
-        assert "protect" in protect.lower() and "build" in protect
-        assert "--create-labels" in labels
+        steps = output.split("First setup for team/product\n")[1].splitlines()
+        assert [line.split()[0] for line in steps] == [f"{number}." for number in step_numbers]
+        for number, line in zip(step_numbers, steps):
+            assert all(text in line for text in instructions[number])
     assert not any("PUT" in cmd or "edit" in cmd or "create" in cmd for cmd in calls(offline))
 
 
@@ -401,8 +448,7 @@ def test_install_check_and_reinstall(offline):
     before = {p: p.lstat().st_mtime_ns for p in hub.rglob("*")}
     assert run(hub, *args) == 0
     assert {p: p.lstat().st_mtime_ns for p in hub.rglob("*")} == before
-    assert calls(hub) == [["api", "repos/team/product"], ["repo", "clone", "team/product", str(hub / "product")],
-                          ["api", "repos/team/product"]]
+    assert calls(hub) == [["api", "repos/team/product"], ["repo", "clone", "team/product", str(hub / "product")]]
     assert run(hub, "--check") == 0
 
 
