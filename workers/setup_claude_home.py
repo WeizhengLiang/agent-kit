@@ -13,11 +13,10 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
@@ -41,6 +40,7 @@ SLOT_POLL_S = 5.0
 # A logged-in run with claude.ai skill sync on downloads the account's skills to skills/synced.
 # With sync off, Claude Code moves them to skills/.trash and never loads them from there.
 SYNCED_SKILLS, TRASH = "synced", ".trash"
+REAL_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # What `claude auth status` reports for the worker home's own subscription login.
 LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
 # Variables that would replace that login with other credentials or another provider.
@@ -142,12 +142,46 @@ def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[
         f"pstack: pinned {version}, active in {home}: {enabled.get(PSTACK) or 'none'}"]
     problems += [f"plugin {name} is enabled in {home}; the worker home holds only pstack"
                  for name in sorted(enabled) if name != PSTACK and not name.endswith("@builtin")]
-    skills = home / "skills"
-    loaded = sorted(entry.name for entry in skills.iterdir()
-                    if not (entry.name == TRASH and entry.is_dir() and not entry.is_symlink())) if skills.is_dir() else []
-    if loaded:
-        problems.append(f"{skills} holds user skills {loaded}; the worker home holds only pstack")
-    return problems
+    with opened(home) as home_fd:
+        return problems + check_skills(home, home_fd)
+
+
+@contextmanager
+def opened(home: Path):
+    """Yield a descriptor of the home. Work relative to it stays in this folder when a parent folder is replaced."""
+    fd = os.open(home, REAL_FOLDER)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def check_skills(home: Path, home_fd: int, remove: tuple[str, ...] = ()) -> list[str]:
+    """The one rule for the home's skills path in readiness and setup. Setup first removes the real folders in remove.
+
+    A missing path is fine. Claude Code makes a real folder and loads each entry in it except a real .trash folder.
+    A file or a link in its place is not Claude Code's, even a link inside the home. Names must match exactly:
+    on a case-insensitive file system, a lookup of synced also finds Synced.
+    """
+    try:
+        skills = os.open("skills", REAL_FOLDER, dir_fd=home_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTDIR, errno.ELOOP):  # what a file or a link gives
+            raise
+        return [f"{home / 'skills'} must be a real folder, not a link or a file"]
+    try:
+        with os.scandir(skills) as entries:
+            folders = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
+        for name in remove:
+            if folders.get(name):
+                shutil.rmtree(name, dir_fd=skills)
+                del folders[name]
+    finally:
+        os.close(skills)
+    loaded = sorted(name for name, folder in folders.items() if not (name == TRASH and folder))
+    return [f"{home / 'skills'} holds user skills {loaded}; the worker home holds only pstack"] if loaded else []
 
 
 def check_files(home: Path, stack: dict) -> list[str]:
@@ -245,33 +279,6 @@ def write_atomic(path: Path, content: bytes) -> None:
         staged.replace(path)
 
 
-def remove_synced_skills(home: Path) -> None:
-    """Remove the skills/synced and skills/.trash folders that runs left before the settings turned sync off.
-
-    A claude command can replace a folder after worker_home() checked it. So the removal opens each folder
-    without following a link and works relative to it. A file or a link stays, and check_plugins reports it.
-    """
-    folder = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    home_fd = os.open(home, folder)
-    try:
-        skills = os.open("skills", folder, dir_fd=home_fd)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        if exc.errno not in (errno.ENOTDIR, errno.ELOOP):  # what a file or a link gives
-            raise
-        raise ValueError(f"{home / 'skills'} must be a real folder, not a link or a file") from exc
-    finally:
-        os.close(home_fd)
-    try:
-        for name in (SYNCED_SKILLS, TRASH):
-            with suppress(FileNotFoundError):
-                if stat.S_ISDIR(os.lstat(name, dir_fd=skills).st_mode):
-                    shutil.rmtree(name, dir_fd=skills)
-    finally:
-        os.close(skills)
-
-
 def prepare(stack: dict) -> Path:
     home = worker_home(stack)
     row = stack_home.pinned_row(stack, tool="pstack", kind="plugin")
@@ -280,20 +287,24 @@ def prepare(stack: dict) -> Path:
         raise ValueError("pstack marketplace_ref must be a 40-character commit SHA")
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
-    previous = markets.get(MARKETPLACE)
-    # Claude Code refuses to register a marketplace again from a different ref.
-    if previous and (previous.get("url"), previous.get("ref")) != (source, ref):
-        claude_cli(home, "plugin", "marketplace", "remove", MARKETPLACE, "--json")
-    claude_cli(home, "plugin", "marketplace", "add", f"{source}#{ref}", "--json")
-    markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
-    manifest = Path(markets[MARKETPLACE]["installLocation"]) / "harness/pstack/claude-code/.claude-plugin/plugin.json"
-    available = json.loads(manifest.read_text(encoding="utf-8"))["version"]
-    if available != version:
-        raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
-    claude_cli(home, "plugin", "install", PSTACK, "--json")
-    remove_synced_skills(home)
-    problems = check_plugins(home, version)
+    # A claude command can replace the home or a parent folder after worker_home() checked them.
+    # The skill removal works in the home that this descriptor holds.
+    with opened(home) as home_fd:
+        markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
+        previous = markets.get(MARKETPLACE)
+        # Claude Code refuses to register a marketplace again from a different ref.
+        if previous and (previous.get("url"), previous.get("ref")) != (source, ref):
+            claude_cli(home, "plugin", "marketplace", "remove", MARKETPLACE, "--json")
+        claude_cli(home, "plugin", "marketplace", "add", f"{source}#{ref}", "--json")
+        markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
+        manifest = (Path(markets[MARKETPLACE]["installLocation"])
+                    / "harness/pstack/claude-code/.claude-plugin/plugin.json")
+        available = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+        if available != version:
+            raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
+        claude_cli(home, "plugin", "install", PSTACK, "--json")
+        # check_plugins checks the skills path again, so it runs only when the skills pass.
+        problems = check_skills(home, home_fd, remove=(SYNCED_SKILLS, TRASH)) or check_plugins(home, version)
     if problems:
         raise ValueError("\n".join(problems))
 
