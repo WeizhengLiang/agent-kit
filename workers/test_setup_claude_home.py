@@ -1,0 +1,353 @@
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import setup_claude_home as setup
+import setup_codex_home
+from test_setup_codex_home import use_test_stack, write_test_stack
+
+WORKERS = Path(__file__).resolve().parent
+
+
+@pytest.fixture
+def ready_claude_home(tmp_path_factory, monkeypatch):
+    """A test stack whose build row is Claude Code. Applies after ready_worker_home when both are used."""
+    directory = tmp_path_factory.mktemp("kit")
+    write_test_stack(directory, default="claude")
+    use_test_stack(directory, monkeypatch)
+    return directory / "claude worker home"
+
+
+def break_claude_home(home, fault, monkeypatch):
+    path = home / "settings.json"
+    settings = json.loads(path.read_text())
+    if fault == "settings.json":
+        settings["sandbox"]["enabled"] = False
+    elif fault == "additionalDirectories":
+        settings["permissions"]["additionalDirectories"] = ["/tmp/uv-cache"]
+    elif fault == "credential read":
+        settings["permissions"]["deny"].remove("Read(~/.ssh/**)")
+    elif fault == "env":
+        settings["env"] = {"GH_TOKEN": "restored"}
+    elif fault == "hooks":
+        settings["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}
+    elif fault == "moved credential store":
+        monkeypatch.setenv("GH_CONFIG_DIR", str(home.parent / "launcher gh"))
+    elif fault == "pstack-models.md":
+        (home / setup.RULE).write_text("feature, refactoring: haiku low\n")
+    elif fault == "skills":
+        (home / "skills/grill-me").mkdir(parents=True)
+    else:
+        group, reply = {
+            "login": ("auth", {"loggedIn": False}),
+            "api_key": ("auth", {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty"}),
+            "pstack": ("plugin", [{"id": setup.PSTACK, "version": "1.2.30", "enabled": True}]),
+            "other@market": ("plugin", [{"id": setup.PSTACK, "version": "1.2.3", "enabled": True},
+                                        {"id": "other@market", "version": "1.0.0", "enabled": True}]),
+        }[fault]
+        ready = setup.claude_cli
+        monkeypatch.setattr(setup, "claude_cli", lambda path, *args, **kw: (
+            json.dumps(reply) if args[0] == group else ready(path, *args, **kw)))
+    path.write_text(json.dumps(settings))
+
+
+def held_slots(home):
+    """Count Claude run slots that another open file holds."""
+    held = 0
+    for path in (home / "slots").glob("*"):
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held += 1
+        finally:
+            os.close(fd)
+    return held
+
+
+def test_shipped_stack_makes_claude_the_default_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stack = setup_codex_home.load_stack()
+    assert stack["worker_claude_home"] == "~/.claude-workers"
+    assert setup.worker_home() == tmp_path / ".claude-workers"
+    assert setup.max_workers(stack) == 2
+    build = setup_codex_home.pinned_row(stack, job="build")
+    assert (build["tool"], build["model"], build["effort"]) == ("claude-code", "opus", "xhigh")
+
+
+@pytest.mark.parametrize("configured", ["~", "~/.claude", "~/.claude/workers"])
+def test_rejects_home_overlapping_owner_claude(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="worker_claude_home must be separate from"):
+        setup.worker_home({"worker_claude_home": configured})
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "2", None])
+def test_cap_must_be_a_positive_integer(value):
+    with pytest.raises(ValueError, match="claude_max_workers"):
+        setup.max_workers({} if value is None else {"claude_max_workers": value})
+
+
+def test_ready_home_passes(ready_claude_home):
+    assert setup.require_ready_home() == ready_claude_home
+
+
+@pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "skills", "settings.json",
+                                   "additionalDirectories", "credential read", "env", "hooks",
+                                   "moved credential store", "pstack-models.md"])
+def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeypatch, fault):
+    break_claude_home(ready_claude_home, fault, monkeypatch)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_ready_home()
+    message = str(error.value)
+    assert {"login": "not logged in", "api_key": "its own claude.ai login", "pstack": "1.2.30",
+            "additionalDirectories": "settings.json", "credential read": "settings.json",
+            "moved credential store": "settings.json"}.get(fault, fault) in message
+    assert "workers/setup_claude_home.py" in message
+    assert f"CLAUDE_CONFIG_DIR='{ready_claude_home}' claude auth login" in message
+
+
+AUTH_OVERRIDES = {"ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_AUTH_TOKEN": "test", "CLAUDE_CODE_OAUTH_TOKEN": "test",
+                  "CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_BASE_URL": "https://proxy.test"}
+
+
+def test_claude_commands_use_only_the_worker_home_login(tmp_path, monkeypatch):
+    for key, value in AUTH_OVERRIDES.items():
+        monkeypatch.setenv(key, value)
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(kw["env"])
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setenv("CMUX_CLAUDE_HOOKS_DISABLED", "0")  # a terminal that would add its hooks
+    setup.claude_cli(tmp_path, "auth", "status", "--json")
+    assert seen[0]["CLAUDE_CONFIG_DIR"] == str(tmp_path) and seen[0]["PATH"] == os.environ["PATH"]
+    assert not AUTH_OVERRIDES.keys() & seen[0].keys()
+    assert seen[0]["CMUX_CLAUDE_HOOKS_DISABLED"] == "1"
+
+
+PSTACK_STACK = {"row": [{"tool": "pstack", "kind": "plugin", "version": "1.2.3",
+                         "source": "https://example.org/cursor-plugins.git", "marketplace_ref": "a" * 40}]}
+
+
+def read_denied(path, rules):
+    """Whether a Read deny rule covers path, as Claude Code reads it: ~/ is HOME, // is the root."""
+    for rule in rules:
+        if not rule.startswith("Read("):
+            continue
+        pattern = rule[len("Read("):-1]
+        if pattern.startswith("~/"):
+            pattern = f"{Path.home()}/{pattern[2:]}"
+        elif pattern.startswith("//"):
+            pattern = pattern[1:]
+        else:
+            continue
+        if str(path) == pattern or (pattern.endswith("/**") and path.is_relative_to(pattern[:-3])):
+            return True
+    return False
+
+
+def test_worker_settings_deny_the_git_and_gh_stores_the_launcher_uses(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for key in ("XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    defaults = [Path.home() / ".config/git/credentials", Path.home() / ".config/gh/hosts.yml"]
+    moved = [tmp_path / "xdg/git/credentials", tmp_path / "xdg/gh/hosts.yml", tmp_path / "gh config/hosts.yml"]
+    for path in defaults + moved:  # synthetic credential stores
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic\n")
+    assert all(read_denied(path, setup.policy(PSTACK_STACK)["permissions"]["deny"]) for path in defaults)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh config"))
+    deny = setup.policy(PSTACK_STACK)["permissions"]["deny"]
+    assert [path for path in defaults + moved if not read_denied(path, deny)] == []
+    assert not read_denied(tmp_path / "xdg/other/config", deny)
+
+
+def test_readiness_check_never_creates_a_missing_home(ready_claude_home, monkeypatch):
+    calls = []
+    monkeypatch.setattr(setup, "claude_cli", lambda *args, **kw: calls.append(args))
+    (ready_claude_home / "settings.json").unlink()
+    (ready_claude_home / setup.RULE).unlink()
+    (ready_claude_home / "rules").rmdir()
+    ready_claude_home.rmdir()
+    with pytest.raises(setup.HomeNotReady, match="missing"):
+        setup.require_ready_home()
+    assert not ready_claude_home.exists() and not calls
+
+
+def fake_claude(home, market, calls, owner):
+    """Emulate the claude plugin commands on files, as Claude Code 2.1.339 does."""
+    state = home / "fake-plugins.json"
+
+    def run(cmd, **kw):
+        assert cmd[0] == "claude" and Path(kw["env"]["CLAUDE_CONFIG_DIR"]) == home and home.is_dir()
+        assert os.environ["CLAUDE_CONFIG_DIR"] == str(owner)
+        calls.append(cmd[1:])
+        data = json.loads(state.read_text()) if state.exists() else {"market": None, "plugins": []}
+        out = ""
+        if cmd[1:4] == ["plugin", "marketplace", "list"]:
+            out = json.dumps([] if not data["market"] else [
+                {"name": "cursor-plugins", "url": data["market"][0], "ref": data["market"][1],
+                 "installLocation": str(market)}])
+        elif cmd[1:4] == ["plugin", "marketplace", "add"]:
+            url, ref = cmd[4].split("#")
+            if data["market"] and data["market"] != [url, ref]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="its source doesn't match")
+            data["market"] = [url, ref]
+        elif cmd[1:4] == ["plugin", "marketplace", "remove"]:
+            data = {"market": None, "plugins": []}
+        elif cmd[1:3] == ["plugin", "install"]:
+            manifest = market / "harness/pstack/claude-code/.claude-plugin/plugin.json"
+            data["plugins"] = [{"id": cmd[3], "version": json.loads(manifest.read_text())["version"], "enabled": True}]
+        elif cmd[1:3] == ["plugin", "list"]:
+            out = json.dumps(data["plugins"])
+        else:
+            pytest.fail(f"unexpected command {cmd}")
+        state.write_text(json.dumps(data))
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    return run
+
+
+def test_setup_installs_only_pinned_pstack_and_writes_rule_and_settings(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "worker home"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    owner = tmp_path / ".claude"
+    owner.mkdir()
+    (owner / "settings.json").write_text('{"owner": true}')
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(owner))
+    market = tmp_path / "market"
+    manifest = market / "harness/pstack/claude-code/.claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"version": "1.2.3"}))
+    stack = tmp_path / "stack.toml"
+    source = "https://example.org/cursor-plugins.git"
+    codex_home = tmp_path / "codex workers"
+    text = f'''worker_claude_home = "{home}"
+worker_codex_home = "{codex_home}"
+claude_max_workers = 2
+[[row]]
+tool = "pstack"
+kind = "plugin"
+source = "{source}"
+marketplace_ref = "{'a' * 40}"
+version = "1.2.3"
+'''
+    stack.write_text(text)
+    calls = []
+    monkeypatch.setattr(subprocess, "run", fake_claude(home, market, calls, owner))
+
+    for first_run in (True, False):
+        assert setup.main(["--stack", str(stack)]) == 0
+        assert shlex.split(capsys.readouterr().out.strip()) == [f"CLAUDE_CONFIG_DIR={home}", "claude", "auth", "login"]
+        assert (home / "rules/pstack-models.md").read_bytes() == setup.TEMPLATE.read_bytes()
+        settings = json.loads((home / "settings.json").read_text())
+        assert settings["sandbox"]["enabled"] is True and settings["sandbox"]["allowUnsandboxedCommands"] is False
+        assert settings["sandbox"]["network"]["allowedDomains"] == ["*"]
+        permissions = settings["permissions"]
+        assert permissions["allow"] == ["Bash"] and permissions["defaultMode"] == "acceptEdits"
+        assert "additionalDirectories" not in permissions
+        assert {"Bash(git push *)", "Bash(rm -rf *)", "Bash(gh pr merge *)"} <= set(permissions["deny"])
+        assert {"Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.git-credentials)", "Read(~/.netrc)",
+                "Read(~/.config/git/credentials)", "Read(~/.claude/**)", "Read(~/.codex/**)",
+                "Read(~/Library/Keychains/**)", f"Read(/{codex_home}/**)"} <= set(permissions["deny"])
+        # The kit writes the whole file, including what `claude plugin` writes for the pinned plugin.
+        assert settings == setup.policy(tomllib.loads(text))
+        assert settings["enabledPlugins"] == {setup.PSTACK: True}
+        assert settings["extraKnownMarketplaces"] == {
+            "cursor-plugins": {"source": {"source": "git", "url": source, "ref": "a" * 40}}}
+        if first_run:  # keys from an older setup or by hand, which could restore a token or run a command
+            settings |= {"env": {"GH_TOKEN": "restored"}, "hooks": {"Stop": [{"hooks": []}]},
+                         "enabledPlugins": {setup.PSTACK: True, "other@market": True}}
+            settings["permissions"]["additionalDirectories"] = ["/old/grant"]
+            (home / "settings.json").write_text(json.dumps(settings))
+    installs = [c for c in calls if c[:2] == ["plugin", "install"]]
+    assert installs and all(c[2] == setup.PSTACK for c in installs)
+    assert ["plugin", "marketplace", "add", f"{source}#{'a' * 40}", "--json"] in calls
+    assert (owner / "settings.json").read_text() == '{"owner": true}'
+    assert [p.name for p in owner.iterdir()] == ["settings.json"]
+
+    calls.clear()
+    stack.write_text(text.replace("a" * 40, "b" * 40))
+    assert setup.main(["--stack", str(stack)]) == 0
+    capsys.readouterr()
+    order = [c[:3] for c in calls if c[:2] == ["plugin", "marketplace"] and c[2] != "list"]
+    assert order == [["plugin", "marketplace", "remove"], ["plugin", "marketplace", "add"]]
+
+    calls.clear()
+    manifest.write_text(json.dumps({"version": "1.2.4"}))
+    assert setup.main(["--stack", str(stack)]) == 1
+    assert not any(c[:2] == ["plugin", "install"] for c in calls)
+    message = capsys.readouterr()
+    assert "marketplace provides 1.2.4" in message.err and "claude auth login" not in message.out
+
+
+def test_setup_refuses_a_home_inside_the_owner_codex_home_before_any_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    owner = tmp_path / ".codex"
+    owner.mkdir()
+    stack = tmp_path / "stack.toml"
+    stack.write_text('worker_claude_home = "~/.codex"\n')
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kw: pytest.fail(f"ran {args}"))
+    assert setup.main(["--stack", str(stack)]) == 1
+    assert "worker_claude_home must be separate from" in capsys.readouterr().err
+    assert list(owner.iterdir()) == []
+
+
+@pytest.mark.parametrize("link", ["plugins/cache", "plugins/cache/cursor-plugins", "plugins/marketplaces",
+                                  "plugins/known_marketplaces.json", "plugins/installed_plugins.json"])
+def test_setup_refuses_a_home_whose_plugin_destinations_leave_it(tmp_path, monkeypatch, capsys, link):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    personal = tmp_path / ".claude" / link  # the owner's own plugin installation
+    personal.parent.mkdir(parents=True)
+    personal.write_text("owner") if personal.suffix else personal.mkdir()
+    home = tmp_path / "worker home"
+    (home / link).parent.mkdir(parents=True)
+    (home / link).symlink_to(personal)
+    stack = tmp_path / "stack.toml"
+    stack.write_text(f'worker_claude_home = "{home}"\n')
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kw: pytest.fail(f"ran {args}"))
+    assert setup.main(["--stack", str(stack)]) == 1
+    assert "must stay inside worker_claude_home" in capsys.readouterr().err
+    assert (personal.read_text() == "owner") if personal.suffix else list(personal.iterdir()) == []
+
+
+def test_slot_cap_spans_processes_and_waits_instead_of_failing(ready_claude_home):
+    stack = setup_codex_home.STACK_PATH
+    stack.write_text(stack.read_text().replace("claude_max_workers = 2", "claude_max_workers = 1"))
+    holder = subprocess.Popen([sys.executable, "-c", f'''
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(WORKERS)!r})
+import setup_codex_home, setup_claude_home
+setup_codex_home.STACK_PATH = Path({str(stack)!r})
+with setup_claude_home.slot():
+    print("held", flush=True)
+    sys.stdin.read()
+'''], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline() == "held\n"
+        acquired = threading.Event()
+
+        def wait_for_slot():
+            with setup.slot():
+                acquired.set()
+        waiter = threading.Thread(target=wait_for_slot)
+        waiter.start()
+        assert not acquired.wait(0.3)
+        holder.stdin.close()
+        assert acquired.wait(5)
+        waiter.join(5)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert held_slots(ready_claude_home) == 0

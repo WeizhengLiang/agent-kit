@@ -1,5 +1,6 @@
 """Exercise the queue, item workers and stop conditions without a GitHub login."""
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,7 +11,13 @@ import pytest
 from test_new_hub import runner_hubs, write_inventory
 
 import autopilot as ap
+import setup_claude_home
+import setup_codex_home
+from test_run_workers import hold_every_slot
+from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
+
+REAL_CLAUDE_CLI, REAL_CODEX_PLUGIN = setup_claude_home.claude_cli, setup_codex_home.codex_plugin
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -69,6 +76,11 @@ class World:
         self.conflicts = b"src/change\0"
         self.declared = set()
         self.clock = 0.
+        self.claude_home = None
+        self.slots = []
+        self.label_slots = []
+        self.worker_exit = 0
+        self.worker_reply = {"type": "result", "is_error": False, "result": "fixed", "num_turns": 1}
         monkeypatch.setattr(subprocess, "run", self.run)
 
     def advance_head(self, head):
@@ -95,6 +107,8 @@ class World:
             elif cmd[1:3] == ["label", "create"]:
                 self.declared.add(cmd[3])
             elif cmd[2:3] == ["edit"]:
+                if self.claude_home:
+                    self.label_slots.append(held_slots(self.claude_home))
                 items = self.issues if cmd[1] == "issue" else self.prs
                 item = next(i for i in items if str(i["number"]) == cmd[3])
                 name = cmd[cmd.index("--add-label") + 1]
@@ -169,7 +183,9 @@ class World:
             else:
                 prompt = kw["input"]
             self.prompts.append(prompt)
-            if "review" in cmd or cmd[0] == "claude":
+            if cmd[0] == "claude" and self.claude_home:
+                self.slots.append(held_slots(self.claude_home))
+            if "review" in cmd or "--json-schema" in cmd:
                 if cmd[0] == "codex":
                     assert cmd[cmd.index("--base") + 1] == "main" and "read-only" in cmd
                     out = json.dumps(self.verdict)
@@ -180,7 +196,12 @@ class World:
                                       "structured_output": self.verdict, "result": ""})
                 self.after_review()
             else:
+                rc = self.worker_exit
                 out = "fixed"
+                if cmd[0] == "claude":
+                    out = json.dumps(self.worker_reply)
+                    if hasattr(kw.get("stdout"), "write"):
+                        kw["stdout"].write(out)
                 self.resolved = True
                 self.after_fix()
             if "-o" in cmd:
@@ -212,13 +233,25 @@ class World:
         return [line.split("\t") for path in logs.glob("*.tsv") for line in path.read_text().splitlines()]
 
 
-@pytest.fixture
-def world(runner_hubs, monkeypatch, ready_worker_home):
-    w = World(runner_hubs[1], monkeypatch)
+def make_world(hub, monkeypatch):
+    w = World(hub, monkeypatch)
     monkeypatch.setenv("GH_TOKEN", "owner")
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
     monkeypatch.setattr(ap, "monotonic", lambda: w.clock)
     monkeypatch.setattr(ap, "sleep", lambda s: setattr(w, "clock", w.clock + s))
+    return w
+
+
+@pytest.fixture
+def world(runner_hubs, monkeypatch, ready_worker_home):
+    return make_world(runner_hubs[1], monkeypatch)
+
+
+@pytest.fixture
+def claude_world(runner_hubs, monkeypatch, ready_claude_home):
+    """A world whose stack makes Claude Code the build engine."""
+    w = make_world(runner_hubs[1], monkeypatch)
+    w.claude_home = ready_claude_home
     return w
 
 
@@ -256,7 +289,7 @@ def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_ho
     def run(cmd, **kw):
         result = world.run(cmd, **kw)
         if cmd[:2] == ["git", "diff"]:
-            (ready_worker_home / "auth.json").unlink()
+            (ready_worker_home.parent / "claude worker home/settings.json").unlink()
         return result
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute("--reviewer", "claude") == 1
@@ -296,6 +329,7 @@ def test_review_to_merge_on_reviewed_head(world, reviewer):
     if reviewer == "claude":
         cmd = next(c for c in world.calls if c[0] == "claude")
         assert cmd[cmd.index("--output-format") + 1] == "json"
+        assert cmd[cmd.index("--setting-sources") + 1] == "user"  # the PR cannot supply hooks or settings
         schema = json.loads(cmd[cmd.index("--json-schema") + 1])
         assert set(schema["required"]) == {"verdict", "findings"}
         assert set(schema["properties"]["verdict"]["enum"]) == {"approve", "changes"}
@@ -623,7 +657,8 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     workers = kit / "workers"
     workers.mkdir(parents=True)
     shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
-    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py"):
+    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "setup_claude_home.py", "merge_pr.py",
+                 "new_hub.py", "cleanup_worktrees.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -795,3 +830,132 @@ def test_remote_identity_mismatch_never_reaches_queue_on_retry(world, monkeypatc
     monkeypatch.setattr(subprocess, "run", redirected)
     assert world.execute() == 1
     assert not world.has("gh", "label") and not world.has("gh", "issue", "list")
+
+
+def test_claude_engine_launches_from_the_stack_and_holds_a_slot(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute() == 0
+    workers = [c for c in claude_world.calls if c[:2] == ["claude", "-p"] and "--json-schema" not in c]
+    assert len(workers) == 1 and claude_world.has("gh", "pr", "create") and claude_world.has("gh", "pr", "merge")
+    assert "Issue #1: Task 1" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert not claude_world.has("codex", "exec", "-s", "workspace-write")
+
+
+def test_claude_fix_round_uses_the_same_engine(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    assert claude_world.execute() == 0
+    assert claude_world.has("claude", "-p") and not claude_world.has("codex", "exec", "-s", "workspace-write")
+    assert "Fix PR #20" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
+
+
+def test_failed_claude_launch_is_a_failure(claude_world):
+    claude_world.prs = []
+    claude_world.worker_exit = 1
+    claude_world.execute()
+    assert not claude_world.has("gh", "pr", "create")
+    rows = claude_world.rows()
+    assert any(r[2] == "failure" and "claude exited 1" in r[3] for r in rows)
+    assert not any(r[2] == "opened" for r in rows)
+
+
+def test_claude_reviewer_holds_a_slot_and_engine_flag_picks_codex(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute("--engine", "codex", "--reviewer", "claude") == 0
+    assert claude_world.has("codex", "exec", "-s", "workspace-write") and claude_world.has("gh", "pr", "merge")
+    reviews = [c for c in claude_world.calls if c[0] == "claude"]
+    assert len(reviews) == 1 and "--json-schema" in reviews[0] and claude_world.slots == [1]
+
+
+def test_failed_claude_fix_publishes_nothing(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    claude_world.worker_reply = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": ""}
+    claude_world.execute()
+    assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
+    assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
+    assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
+
+
+def test_fix_round_is_reserved_only_while_it_holds_a_slot(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    assert claude_world.execute() == 0
+    assert claude_world.label_slots == [1] and claude_world.slots == [1]
+
+
+def test_fix_round_that_never_gets_a_slot_keeps_its_attempt(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    held = hold_every_slot(claude_world.claude_home)
+
+    def run_ends(seconds):
+        raise TimeoutError("the run ended while this fix waited")
+    monkeypatch.setattr(setup_claude_home, "sleep", run_ends)
+    try:
+        claude_world.execute()
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert not claude_world.has("gh", "pr", "edit") and not claude_world.has("claude", "-p")
+    assert not ap.tags(claude_world.prs[0])
+
+
+@pytest.mark.parametrize(("deadline", "commands"), [(250.0, 3), (200.0, 2)])
+def test_home_checks_share_one_deadline(ready_claude_home, monkeypatch, deadline, commands):
+    """Each readiness command gets only the time left, so the checks end by the run's deadline."""
+    clock, ends = [0.0], []
+    monkeypatch.setattr(setup_codex_home, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(setup_claude_home, "claude_cli", REAL_CLAUDE_CLI)
+    monkeypatch.setattr(setup_codex_home, "codex_plugin", REAL_CODEX_PLUGIN)
+    replies = {"plugin": [{"id": setup_claude_home.PSTACK, "version": "1.2.3", "enabled": True}],
+               "auth": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"},
+               "codex": {"installed": [{"pluginId": setup_codex_home.PSTACK, "enabled": True, "version": "1.2.3"}]}}
+
+    def slow(cmd, **kw):
+        ends.append(clock[0] + kw["timeout"])
+        clock[0] += kw["timeout"]  # each command uses all the time it gets
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(replies["codex" if cmd[0] == "codex" else cmd[1]]), "")
+    monkeypatch.setattr(subprocess, "run", slow)
+    token = ap.DEADLINE.set(deadline)
+    try:
+        if commands == 3:
+            ap.require_homes("claude", "codex")
+        else:
+            with pytest.raises(ap.launcher.HomeNotReady):  # no time is left for the Codex check
+                ap.require_homes("claude", "codex")
+    finally:
+        ap.DEADLINE.reset(token)
+    assert len(ends) == commands and max(ends) <= deadline
+
+
+@pytest.mark.parametrize("change", ["paused", "edited"])
+def test_queued_launch_rechecks_the_issue_before_it_creates_a_worktree(claude_world, monkeypatch, change):
+    claude_world.prs = []
+    held = hold_every_slot(claude_world.claude_home)
+    issue = claude_world.issues[0]
+
+    def owner_acts_while_the_launch_waits(seconds):
+        if change == "paused":
+            issue["labels"].extend(labels("needs-owner"))
+        else:
+            issue["body"] = issue["body"].replace("src/**", "docs/**")
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
+    claude_world.execute()
+    assert any(r[2] == "skip" and "paused or edited" in r[3] for r in claude_world.rows())
+    if change == "paused":
+        assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts
+    else:  # a later tick launches from the edited issue
+        assert claude_world.prompts and all("docs/**" in p and "src/**" not in p for p in claude_world.prompts)
+
+
+def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    publishing = []
+
+    def run(cmd, **kw):
+        if cmd[:2] in (["git", "add"], ["git", "commit"], ["git", "push"]):
+            publishing.append(held_slots(claude_world.claude_home))
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 0
+    assert claude_world.slots == [1] and claude_world.has("git", "push") and publishing == [0, 0, 0]

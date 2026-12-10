@@ -1,13 +1,20 @@
 # Start workers
 
+Workers run on one of two engines. The `build` row in the kit's `stack.toml` names the default engine.
+The default is Claude Code (`claude -p` with Opus at `xhigh` effort). Add `--engine codex` to use Codex (`codex exec`).
+Codex runs without fast mode, to save the limit of the Plus plan.
+
 1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
    Only the kit-owner hub dispatches kit workers.
 2. Set `checkout` to the local product checkout. Pass all parallel issue numbers to one launcher invocation.
    The launcher compares their globs. Sequence overlapping issues because concurrent workers could change the same files.
 3. Replace the example numbers below with the approved issue numbers. Preview and start that group in the same shell.
-   The launcher provides each worker a worktree, an empty `GH_CONFIG_DIR`, and the configured worker Codex home.
+   The launcher gives each worker a worktree, an empty `GH_CONFIG_DIR`, and the worker home of its engine.
+   It refuses to start a worker when that home is not ready. It then prints the setup and login commands.
+   At most `claude_max_workers` kit-started Claude runs go at once across all hubs. Other Claude runs wait for a slot.
+   A Claude launch takes its slot before it creates the worktree, and checks the home again after the wait.
    Never copy credentials. The launcher publishes the PR using the coordinator's access.
-4. Record the PID and log path. Read each worker report in its PR before deciding the outcome.
+4. Record the PID and log path. Read each worker report and the `Worker usage` line in its PR before deciding the outcome.
 
 ```sh
 set -e
@@ -19,3 +26,45 @@ log=$(mktemp "$logs/dispatch.XXXXXX")
 nohup python3 "$kit/workers/run_workers.py" --repo "$checkout" "$@" >"$log" 2>&1 </dev/null &
 echo "$! $log"
 ```
+
+## Prepare the worker homes
+
+Run each setup once, and again after the pstack pin or the kit's worker settings change.
+`stack.toml` names the homes: `worker_claude_home` and `worker_codex_home`.
+
+```sh
+cd "$kit" && uv run python workers/setup_claude_home.py
+cd "$kit" && uv run python workers/setup_codex_home.py
+```
+
+Each setup prints a one-time login command. Give it to the owner, for example `CLAUDE_CONFIG_DIR=~/.claude-workers claude auth login`.
+The two worker homes must be separate from each other and from the owner's `~/.claude` and `~/.codex`.
+`new_hub.py --check` and `stack_check.py --installed` check both homes.
+
+The Claude home holds only the pinned pstack, the pstack model rule and the worker settings.
+The model rule comes from `templates/claude-workers/pstack-models.md`.
+Setup writes the whole `settings.json`. The readiness check refuses any other key, such as `env` or `hooks`.
+Setup also refuses a home whose plugin folders link out of it.
+The home must use its own claude.ai login. The kit removes API keys and other login overrides from every Claude run.
+Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks to worker runs.
+The settings run Bash in the sandbox with network access and without permission prompts.
+Sandboxed commands can write only to the worktree and the uv cache.
+The run adds the worktree with `--add-dir` and grants the uv cache as a sandbox write path.
+The cache is not an added directory, so a `CLAUDE.md` that one build leaves there never reaches the next build.
+The home settings grant no other directory.
+The settings deny the commands that `hooks/codex-guard.rules` forbids.
+They also deny reads of credential stores to Bash and to Claude's file tools:
+`~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, the login keychain
+(`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
+When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
+Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
+The keychain rule matters because `gh` keeps its token there.
+Each Claude run loads only the home's settings (`--setting-sources user`).
+A checkout's `.claude/settings.json` therefore cannot turn the sandbox off or add hooks.
+The run loads the repository's own `CLAUDE.md`. It excludes the hub's `CLAUDE.md` and the other instruction files above the worktree.
+The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as active work.
+
+The Codex home must not set `service_tier`, so Codex workers never use fast mode. Setup removes the key.
+Each Codex run also passes `-c service_tier="default"`, which outranks a trusted checkout's `.codex/config.toml`.
+`stack_check.py` requires `worker_claude_home` and `claude_max_workers` when a build row uses Claude Code.
+It also requires the `build` and `build-option` rows to name different engines.

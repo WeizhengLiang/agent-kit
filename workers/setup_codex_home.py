@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -11,6 +12,7 @@ import sys
 import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 KIT = Path(__file__).resolve().parents[1]
 STACK_PATH = KIT / "stack.toml"
@@ -18,6 +20,12 @@ LEGACY_WORKER_HOME = Path("/Volumes/DevSSD/dev/production/.codex-workers")
 MARKETPLACE = "cursor-plugins"
 PSTACK = "pstack@" + MARKETPLACE
 MODEL_KEYS = ("model", "model_reasoning_effort")
+UNSET_KEYS = ("service_tier",)  # Workers run on the normal tier, so fast mode never spends the Plus limit.
+BUILD_JOBS = ("build", "build-option")  # The build row's tool is the default worker engine.
+ENTRIES = ("config.toml", "auth.json", "rules", f"plugins/cache/{MARKETPLACE}/pstack",
+           f".tmp/marketplaces/{MARKETPLACE}")
+PERSONAL_HOMES = (".claude", ".codex")  # the owner's own agent homes, under ~
+WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
 PLUGIN_TIMEOUT = 120
 
 
@@ -25,32 +33,53 @@ class HomeNotReady(ValueError):
     """The operator must prepare the worker home before dispatch."""
 
 
-def worker_home(stack: dict | None = None) -> Path:
-    if stack is None:
-        stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
-    value = stack.get("worker_codex_home")
+def load_stack() -> dict:
+    return tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
+
+
+def configured_home(stack: dict, key: str) -> Path:
+    value = stack.get(key)
     path = Path(os.path.expanduser(value)) if isinstance(value, str) else None
     if path is None or not path.is_absolute():
-        raise ValueError("worker_codex_home must be an absolute path")
-    home = path.resolve()
-    owner = (Path.home() / ".codex").resolve()
-    if home.is_relative_to(owner) or owner.is_relative_to(home):
-        raise ValueError(f"worker_codex_home must be separate from {owner}")
+        raise ValueError(f"{key} must be an absolute path")
+    return path.resolve()
+
+
+def worker_home(stack: dict | None = None, key: str = "worker_codex_home",
+                entries: tuple[str, ...] = ENTRIES) -> Path:
+    if stack is None:
+        stack = load_stack()
+    home = configured_home(stack, key)
+    others = [(Path.home() / name).resolve() for name in PERSONAL_HOMES]
+    others += [configured_home(stack, other) for other in WORKER_HOME_KEYS if other != key and other in stack]
+    for other in others:
+        if home.is_relative_to(other) or other.is_relative_to(home):
+            raise ValueError(f"{key} must be separate from {other}")
     for directory in (home, *home.parents):
         if (directory / ".git").exists() or (
                 (directory / "HEAD").is_file() and (directory / "objects").is_dir()):
-            raise ValueError(f"worker_codex_home must be outside the repository at {directory}")
-    for entry in ("config.toml", "auth.json", "rules", f"plugins/cache/{MARKETPLACE}/pstack",
-                  f".tmp/marketplaces/{MARKETPLACE}"):
+            raise ValueError(f"{key} must be outside the repository at {directory}")
+    for entry in entries:
         if not (home / entry).resolve().is_relative_to(home):
-            raise ValueError(f"{entry} must stay inside worker_codex_home {home}")
+            raise ValueError(f"{entry} must stay inside {key} {home}")
     return home
 
 
-def codex_plugin(home: Path, *args: str, timeout: float = PLUGIN_TIMEOUT) -> dict:
-    result = subprocess.run(["codex", "plugin", *args, "--json"], cwd=home,
-                            env=dict(os.environ, CODEX_HOME=str(home)), check=True,
-                            capture_output=True, text=True, timeout=min(PLUGIN_TIMEOUT, timeout))
+def budget(deadline: float) -> float:
+    """Seconds one readiness command may run: PLUGIN_TIMEOUT at most, and never past the deadline."""
+    seconds = min(PLUGIN_TIMEOUT, deadline - monotonic())
+    if seconds <= 0:
+        raise subprocess.TimeoutExpired("readiness check", 0)
+    return seconds
+
+
+def environ(home: Path) -> dict[str, str]:
+    return dict(os.environ, CODEX_HOME=str(home))
+
+
+def codex_plugin(home: Path, *args: str, deadline: float = math.inf) -> dict:
+    result = subprocess.run(["codex", "plugin", *args, "--json"], cwd=home, env=environ(home), check=True,
+                            capture_output=True, text=True, timeout=budget(deadline))
     return json.loads(result.stdout)
 
 
@@ -62,6 +91,14 @@ def pinned_row(stack: dict, **fields: str) -> dict:
     return rows[0]
 
 
+def engine_row(stack: dict, tool: str) -> dict:
+    rows = [row for row in stack.get("row", []) if isinstance(row, dict) and row.get("job") in BUILD_JOBS
+            and row.get("tool") == tool and row.get("kind") == "cli"]
+    if len(rows) != 1:
+        raise ValueError(f"expected one {tool} row among the {', '.join(BUILD_JOBS)} jobs in the stack")
+    return rows[0]
+
+
 def model_pins(row: dict) -> dict[str, str]:
     for key in MODEL_KEYS:
         if not isinstance(row.get(key), str) or not row[key].strip():
@@ -69,10 +106,11 @@ def model_pins(row: dict) -> dict[str, str]:
     return {key: row[key] for key in MODEL_KEYS}
 
 
-def write_model_pins(config: Path, pins: dict[str, str]) -> None:
+def write_config(config: Path, pins: dict[str, str]) -> None:
+    """Set the model pins and drop UNSET_KEYS, keeping every other statement and table."""
     original = config.read_text(encoding="utf-8") if config.exists() else ""
     current = tomllib.loads(original)
-    if all(current.get(k) == v for k, v in pins.items()):
+    if all(current.get(k) == v for k, v in pins.items()) and current.keys().isdisjoint(UNSET_KEYS):
         return
     lines = original.splitlines(keepends=True)
     output = [f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in pins.items()]
@@ -88,7 +126,7 @@ def write_model_pins(config: Path, pins: dict[str, str]) -> None:
             fields = tomllib.loads(statement)
         except tomllib.TOMLDecodeError:
             continue  # The complete document was validated above.
-        if pins.keys().isdisjoint(fields):
+        if pins.keys().isdisjoint(fields) and fields.keys().isdisjoint(UNSET_KEYS):
             output.append(statement)
         statement = ""
     updated = "".join(output)
@@ -100,7 +138,7 @@ def write_model_pins(config: Path, pins: dict[str, str]) -> None:
         staged.replace(config)
 
 
-def check_model_pins(home: Path, row: dict) -> list[str]:
+def check_config(home: Path, row: dict) -> list[str]:
     config = home / "config.toml"
     try:
         current = tomllib.loads(config.read_text(encoding="utf-8"))
@@ -109,12 +147,13 @@ def check_model_pins(home: Path, row: dict) -> list[str]:
     except (OSError, ValueError) as exc:
         return [f"cannot read {config}: {exc}"]
     return [f"{key}: pinned {value}, configured in {config}: {current.get(key, 'missing')}"
-            for key, value in model_pins(row).items() if current.get(key) != value]
+            for key, value in model_pins(row).items() if current.get(key) != value] + [
+        f"{key}: workers use the normal tier, remove it from {config}" for key in UNSET_KEYS if key in current]
 
 
-def check_pstack(home: Path, version: str, timeout: float = PLUGIN_TIMEOUT) -> list[str]:
+def check_pstack(home: Path, version: str, deadline: float = math.inf) -> list[str]:
     try:
-        installed = codex_plugin(home, "list", "--marketplace", MARKETPLACE, timeout=timeout)["installed"]
+        installed = codex_plugin(home, "list", "--marketplace", MARKETPLACE, deadline=deadline)["installed"]
         active = next((p["version"] for p in installed if p["pluginId"] == PSTACK and p["enabled"]), None)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         return [f"pstack: cannot check installation in {home}: {exc}"]
@@ -127,10 +166,10 @@ def login_command(home: Path) -> str:
     return f"CODEX_HOME={shlex.quote(str(home))} codex login"
 
 
-def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
+def require_ready_home(*, deadline: float = math.inf) -> Path:
     setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_codex_home.py"
     try:
-        stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
+        stack = load_stack()
         home = worker_home(stack)
         needs_move = not home.exists() and LEGACY_WORKER_HOME.is_dir()
     except (OSError, ValueError) as exc:
@@ -141,9 +180,9 @@ def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
     try:
         if not (home / "auth.json").is_file():
             raise ValueError(f"missing {home / 'auth.json'}")
-        build = pinned_row(stack, job="build", tool="codex", kind="cli")
+        build = engine_row(stack, "codex")
         plugin = pinned_row(stack, tool="pstack", kind="plugin")
-        problems = check_model_pins(home, build) + check_pstack(home, plugin["version"], timeout)
+        problems = check_config(home, build) + check_pstack(home, plugin["version"], deadline)
         if problems:
             raise ValueError("\n".join(problems))
     except (OSError, KeyError, ValueError) as exc:
@@ -153,7 +192,7 @@ def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
 
 def prepare(stack: dict) -> Path:
     home = worker_home(stack)
-    pins = model_pins(pinned_row(stack, job="build", tool="codex", kind="cli"))
+    pins = model_pins(engine_row(stack, "codex"))
     row = pinned_row(stack, tool="pstack", kind="plugin")
     ref, version = row["marketplace_ref"], row["version"]
     if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{40}", ref):
@@ -161,7 +200,7 @@ def prepare(stack: dict) -> Path:
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.toml"
-    write_model_pins(config, pins)
+    write_config(config, pins)
     # Codex requires removing the previous source before registering a different ref.
     previous = tomllib.loads(config.read_text(encoding="utf-8")).get("marketplaces", {}).get(MARKETPLACE, {})
     if previous.get("source") == row["source"] and previous.get("ref") != ref:

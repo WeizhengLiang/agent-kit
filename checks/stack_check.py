@@ -2,7 +2,7 @@
 
 Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
 Exit 0 when clean. Exit 1 and print one line per problem otherwise.
---installed checks CLI versions, the active pstack version and the worker home's build settings.
+--installed checks CLI versions, pstack in both worker homes and the worker Codex home's build settings.
 """
 
 from __future__ import annotations
@@ -19,9 +19,20 @@ from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
-from setup_codex_home import MODEL_KEYS, check_model_pins, check_pstack, worker_home
+import setup_claude_home
+from setup_codex_home import BUILD_JOBS, MODEL_KEYS, check_config, check_pstack, worker_home
 
 SCHEMA = 1
+# Each worker engine's build row pins its model settings. The keys follow each CLI's own names.
+ENGINE_KEYS = {"codex": MODEL_KEYS, "claude-code": setup_claude_home.MODEL_KEYS}
+MODEL_FIELDS = {key for keys in ENGINE_KEYS.values() for key in keys}
+HOME_KEYS = {
+    "worker_codex_home": worker_home,
+    "worker_claude_home": setup_claude_home.worker_home,
+    "claude_max_workers": setup_claude_home.max_workers,
+}
+# Top-level settings that an engine's runs need. Without them, a launch fails only at dispatch.
+ENGINE_SETTINGS = {"claude-code": ("worker_claude_home", "claude_max_workers")}
 KINDS = {"cli", "skill", "hook", "action", "plugin"}
 REQUIRED: dict[str, type] = {
     "job": str,
@@ -58,14 +69,15 @@ def check_rows(data: dict) -> list[str]:
     problems: list[str] = []
     if data.get("schema") != SCHEMA:
         problems.append(f"schema must be {SCHEMA}")
-    unknown_top = set(data) - {"schema", "row", "worker_codex_home"}
+    unknown_top = set(data) - {"schema", "row", *HOME_KEYS}
     if unknown_top:
         problems.append(f"unknown top-level keys: {sorted(unknown_top)}")
-    if "worker_codex_home" in data:
-        try:
-            worker_home(data)
-        except ValueError as exc:
-            problems.append(str(exc))
+    for key, check in HOME_KEYS.items():
+        if key in data:
+            try:
+                check(data)
+            except ValueError as exc:
+                problems.append(str(exc))
     rows = data.get("row", [])
     if not isinstance(rows, list) or not rows:
         return problems + ["stack.toml needs at least one [[row]]"]
@@ -78,8 +90,11 @@ def check_rows(data: dict) -> list[str]:
         where = f"row {i} ({row.get('job', '?')})"
         kind = row.get("kind")
         extra = EXTRA_BY_KIND.get(kind, {}) if isinstance(kind, str) else {}
-        if row.get("job") == "build" and row.get("tool") == "codex" and kind == "cli":
-            extra = extra | dict.fromkeys(MODEL_KEYS, str)
+        if row.get("job") in BUILD_JOBS and kind == "cli":
+            if row.get("tool") in ENGINE_KEYS:
+                extra = extra | dict.fromkeys(ENGINE_KEYS[row["tool"]], str)
+            else:
+                problems.append(f"{where}: build tool must be one of {sorted(ENGINE_KEYS)}")
         if kind == "plugin" and row.get("tool") == "pstack":
             extra = {"marketplace_ref": str}
             ref = row.get("marketplace_ref")
@@ -91,7 +106,7 @@ def check_rows(data: dict) -> list[str]:
                 problems.append(f"{where}: missing field '{field}'")
             elif not isinstance(row[field], ftype):
                 problems.append(f"{where}: '{field}' must be {ftype.__name__}")
-            elif field in MODEL_KEYS and not row[field].strip():
+            elif field in MODEL_FIELDS and not row[field].strip():
                 problems.append(f"{where}: '{field}' must be a non-empty string")
         for field in sorted(set(row) - set(allowed)):
             problems.append(f"{where}: unknown field '{field}' for kind '{kind}'")
@@ -122,6 +137,14 @@ def check_rows(data: dict) -> list[str]:
             if key in triggers:
                 problems.append(f"{where}: trigger '{trig}' already used by skill '{triggers[key]}'")
             triggers.setdefault(key, str(row.get("tool")))
+
+    # The launcher finds each engine's row by its tool, so the two build rows must name different engines.
+    engines = [row.get("tool") for row in rows if row.get("job") in BUILD_JOBS and row.get("kind") == "cli"]
+    if len(engines) != len(set(engines)):
+        problems.append(f"the {' and '.join(BUILD_JOBS)} rows must name different engines")
+    for tool in dict.fromkeys(engines):
+        problems += [f"{key} is required: a build row uses {tool}"
+                     for key in ENGINE_SETTINGS.get(tool, ()) if key not in data]
 
     tools = {row.get("tool"): row.get("job") for row in rows}
     for i, row in enumerate(rows, start=1):
@@ -195,16 +218,19 @@ def _is_code(path: Path) -> bool:
         return handle.read(2) == b"#!"
 
 
-def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None) -> list[str]:
+def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None,
+                    claude_home: Path | None = None) -> list[str]:
     home = home or worker_home()
     run = run or partial(_run, home=home)
     problems: list[str] = []
     for row in rows:
         if row.get("kind") == "plugin" and row.get("tool") == "pstack":
             problems.extend(check_pstack(home, row["version"]))
+            if claude_home:
+                problems.extend(setup_claude_home.check_plugins(claude_home, row["version"]))
             continue
-        if row.get("job") == "build" and row.get("tool") == "codex" and row.get("kind") == "cli":
-            problems.extend(check_model_pins(home, row))
+        if row.get("job") in BUILD_JOBS and row.get("tool") == "codex" and row.get("kind") == "cli":
+            problems.extend(check_config(home, row))
         cmd = row.get("version_cmd")
         if row.get("kind") != "cli" or not isinstance(cmd, str):
             continue
@@ -243,7 +269,8 @@ def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
     problems = check_rows(data) + check_tree(args.path.resolve().parent, rows)
     if args.installed and not problems:
         home = worker_home(data) if "worker_codex_home" in data else worker_home()
-        problems += check_installed(rows, run, home)
+        claude_home = setup_claude_home.worker_home(data) if "worker_claude_home" in data else None
+        problems += check_installed(rows, run, home, claude_home)
     for problem in problems:
         print(f"stack_check: {problem}")
     if problems:

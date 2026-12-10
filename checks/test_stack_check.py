@@ -60,10 +60,18 @@ def kit(tmp_path: Path, rows: list[dict], skills: tuple[str, ...] = ()) -> Path:
     return tmp_path / "stack.toml"
 
 
-def problems(rows: list[dict], schema: int = 1) -> list[str]:
+def problems(rows: list[dict], schema: int = 1, **top: object) -> list[str]:
     import tomllib
 
-    return stack_check.check_rows(tomllib.loads(dump(rows, schema)))
+    return stack_check.check_rows(tomllib.loads(dump(rows, schema)) | top)
+
+
+CLAUDE_KEYS = {"worker_claude_home": "~/.claude-workers", "claude_max_workers": 2}
+
+
+def claude_row(**over: object) -> dict:
+    return cli_row(job="build", tool="claude-code", version_cmd="claude --version", model="opus",
+                   effort="xhigh") | over
 
 
 # --- the real file -------------------------------------------------------------
@@ -317,6 +325,55 @@ def test_build_row_requires_nonempty_model_pins(field):
     assert any(field in p for p in problems([row | {field: " "}]))
 
 
+@pytest.mark.parametrize("job", ["build", "build-option"])
+@pytest.mark.parametrize(("tool", "fields", "foreign"), [
+    ("codex", ("model", "model_reasoning_effort"), "effort"),
+    ("claude-code", ("model", "effort"), "model_reasoning_effort"),
+])
+def test_engine_rows_require_their_own_model_settings(tmp_path, monkeypatch, job, tool, fields, foreign):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    row = cli_row(job=job, tool=tool, **dict.fromkeys(fields, "high"))
+    top = CLAUDE_KEYS if tool == "claude-code" else {}
+    assert problems([row], **top) == []
+    for field in fields:
+        assert any(field in p for p in problems([{k: v for k, v in row.items() if k != field}], **top))
+        assert any(field in p for p in problems([row | {field: " "}], **top))
+    assert any(f"unknown field '{foreign}'" in p for p in problems([row | {foreign: "high"}], **top))
+
+
+def test_build_tool_must_be_a_worker_engine():
+    assert any("build tool must be one of" in p for p in problems([cli_row(job="build", tool="gh")]))
+
+
+@pytest.mark.parametrize("job", ["build", "build-option"])
+@pytest.mark.parametrize("missing", sorted(CLAUDE_KEYS))
+def test_claude_engine_needs_its_worker_home_and_cap(tmp_path, monkeypatch, job, missing):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert problems([claude_row(job=job)], **CLAUDE_KEYS) == []
+    found = problems([claude_row(job=job)], **{k: v for k, v in CLAUDE_KEYS.items() if k != missing})
+    assert found and all(missing in p for p in found)
+
+
+def test_build_jobs_name_different_engines(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex = cli_row(job="build-option", model="test-model", model_reasoning_effort="high")
+    assert problems([claude_row(), codex], **CLAUDE_KEYS) == []
+    found = problems([claude_row(), claude_row(job="build-option")], **CLAUDE_KEYS)
+    assert found and all("different engines" in p for p in found)
+
+
+@pytest.mark.parametrize(("key", "value", "valid"), [
+    ("claude_max_workers", 2, True), ("claude_max_workers", 0, False), ("claude_max_workers", "2", False),
+    ("worker_claude_home", "~/.claude-workers", True), ("worker_claude_home", "~/.claude/workers", False),
+    ("worker_claude_home", "relative", False),
+])
+def test_worker_claude_settings(tmp_path, monkeypatch, key, value, valid):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    found = stack_check.check_rows({"schema": 1, key: value, "row": [cli_row()]})
+    assert (found == []) == valid
+    assert all(key in p for p in found)
+
+
 @pytest.mark.parametrize(("model", "effort"), [
     ("test-model", "high"), ("other-model", "high"), ("test-model", "low"), (None, None),
 ])
@@ -358,6 +415,33 @@ def test_installed_checks_enabled_pstack_in_configured_home(tmp_path, monkeypatc
     assert stack_check.main([str(path), "--installed"]) == result
     if result:
         assert "pstack" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("claude_plugins", "result"), [
+    ([], 1), ([("0.15.51", False)], 1), ([("0.15.51", True), ("other@market", True)], 1), ([("0.15.51", True)], 0),
+])
+def test_installed_checks_pstack_in_the_claude_worker_home(tmp_path, monkeypatch, capsys, claude_plugins, result):
+    codex_home, claude_home = tmp_path / "codex workers", tmp_path / "claude workers"
+    codex_home.mkdir()
+    claude_home.mkdir()
+    path = kit(tmp_path, [cli_row(), pstack_row()])
+    path.write_text(f'worker_codex_home = "{codex_home}"\nworker_claude_home = "{claude_home}"\n' + path.read_text())
+
+    def run(cmd, **kw):
+        if cmd == ["codex", "--version"]:
+            out = "codex-cli 1.2.3"
+        elif cmd[:3] == ["codex", "plugin", "list"]:
+            out = json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "version": "0.15.51",
+                                             "enabled": True}]})
+        else:
+            assert cmd[:3] == ["claude", "plugin", "list"] and kw["env"]["CLAUDE_CONFIG_DIR"] == str(claude_home)
+            out = json.dumps([{"id": "pstack@cursor-plugins" if version[0].isdigit() else version,
+                               "version": version, "enabled": on} for version, on in claude_plugins])
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert stack_check.main([str(path), "--installed"]) == result
+    if result:
+        assert str(claude_home) in capsys.readouterr().out
 
 
 def test_installer_template_is_allowed_only_at_its_source_path(tmp_path):

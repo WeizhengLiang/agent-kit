@@ -7,8 +7,9 @@ enforced_by = ["workers/merge_pr.py", "workers/test_merge_pr.py"]
 
 [[rule]]
 id = "worker-no-github-login"
-source = "2026-12-05 #10: Workers inherited the launcher's GitHub credentials."
-enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py"]
+source = "2026-12-05 #10: Workers inherited the launcher's GitHub credentials. 2026-12-09 #57 review: a sandboxed Claude worker could read the gh token from the login keychain, then the git credential store and a moved gh config folder."
+enforced_by = ["workers/run_workers.py", "workers/test_run_workers.py",
+               "workers/setup_claude_home.py", "workers/test_setup_claude_home.py"]
 
 [[rule]]
 id = "worker-worktree"
@@ -84,7 +85,7 @@ enforced_by = ["checks/rules_check.py", "checks/test_rules_check.py"]
 
 [[rule]]
 id = "autopilot-approved-queue"
-source = "2026-12-05 #19: Unattended dispatch needs owner opt-in, closed blockers and disjoint worker scopes."
+source = "2026-12-05 #19: Unattended dispatch needs owner opt-in, closed blockers and disjoint worker scopes. 2026-12-09 #57 review: a launch that waited for a run slot did not check the issue again."
 enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
 
 [[rule]]
@@ -109,9 +110,11 @@ enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_mer
 
 [[rule]]
 id = "worker-codex-home"
-source = "2026-12-05 #22 isolated worker plugins and guard rules from personal sessions. #25 found the worker home lacked build pins and dispatch skipped readiness checks."
+source = "2026-12-05 #22 isolated worker plugins and guard rules from personal sessions. #25 found the worker home lacked build pins and dispatch skipped readiness checks. 2026-12-09 #57 gave Claude Code workers the same separate, checked home. Its review found checkout settings, grants and API keys that bypassed the checks, then extra settings keys, linked plugin folders and a checkout that selected the Codex fast tier."
 enforced_by = [
     "workers/setup_codex_home.py", "workers/test_setup_codex_home.py",
+    "workers/new_hub.py", "workers/test_new_hub.py",
+    "workers/setup_claude_home.py", "workers/test_setup_claude_home.py",
     "workers/run_workers.py", "workers/test_run_workers.py",
     "workers/autopilot.py", "workers/test_autopilot.py",
     "checks/stack_check.py", "checks/test_stack_check.py",

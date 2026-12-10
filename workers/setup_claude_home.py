@@ -1,0 +1,281 @@
+"""Prepare the configured worker Claude home and print its one-time login command.
+
+Claude workers run with CLAUDE_CONFIG_DIR set to this home, so the owner's ~/.claude settings,
+plugins, skills and rules stay out of worker runs.
+"""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import sleep
+
+if __package__:
+    from . import setup_codex_home as stack_home
+else:
+    import setup_codex_home as stack_home
+
+HomeNotReady = stack_home.HomeNotReady
+KIT = stack_home.KIT
+MARKETPLACE, PSTACK = stack_home.MARKETPLACE, stack_home.PSTACK
+MODEL_KEYS = ("model", "effort")
+RULE = Path("rules/pstack-models.md")
+TEMPLATE = KIT / "templates/claude-workers/pstack-models.md"
+GUARD = KIT / "hooks/codex-guard.rules"
+# `claude plugin` writes below these paths, so none of them may link out of the home.
+ENTRIES = (".claude.json", "settings.json", "rules", "skills", "slots", f"plugins/cache/{MARKETPLACE}/pstack",
+           f"plugins/marketplaces/{MARKETPLACE}", "plugins/known_marketplaces.json", "plugins/installed_plugins.json")
+SLOT_POLL_S = 5.0
+# What `claude auth status` reports for the worker home's own subscription login.
+LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
+# Variables that would replace that login with other credentials or another provider.
+AUTH_OVERRIDES = re.compile(r"ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE\w*(TOKEN|KEY|OAUTH|AUTH|CREDS)")
+# Credential stores under ~ that a worker must not read. The login keychain holds the gh token.
+SECRET_DIRS = (".ssh", ".config/gh", "Library/Keychains", *stack_home.PERSONAL_HOMES)
+SECRET_FILES = (".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
+SANDBOX = {
+    "enabled": True,
+    "failIfUnavailable": True,
+    "autoAllowBashIfSandboxed": True,
+    "allowUnsandboxedCommands": False,
+    "network": {"allowedDomains": ["*"]},
+}
+
+
+def worker_home(stack: dict | None = None) -> Path:
+    return stack_home.worker_home(stack, "worker_claude_home", ENTRIES)
+
+
+def max_workers(stack: dict) -> int:
+    value = stack.get("claude_max_workers")
+    if type(value) is not int or value < 1:
+        raise ValueError("claude_max_workers must be a positive integer")
+    return value
+
+
+def environ(home: Path) -> dict[str, str]:
+    """The environment of a claude command in the worker home. Only the home's own login applies.
+
+    The cmux terminal's claude wrapper would otherwise merge its notification hooks into the run's settings.
+    """
+    env = {key: value for key, value in os.environ.items() if not AUTH_OVERRIDES.match(key)}
+    env |= {"CLAUDE_CONFIG_DIR": str(home), "CMUX_CLAUDE_HOOKS_DISABLED": "1"}
+    return env
+
+
+def guard_denies() -> list[str]:
+    """Deny the commands that the Codex guard forbids, with and without arguments."""
+    patterns = re.findall(r'prefix_rule\(pattern=(\[[^]]*\]), decision="forbidden"\)',
+                          GUARD.read_text(encoding="utf-8"))
+    return [rule for words in patterns for prefix in [" ".join(json.loads(words))]
+            for rule in (f"Bash({prefix})", f"Bash({prefix} *)")]
+
+
+def read_denies(stack: dict) -> list[str]:
+    """Read rules cover Claude's file tools and the Bash sandbox alike. A `//` rule is an absolute path.
+
+    git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them,
+    so a home set up under other values fails the readiness check.
+    """
+    folders = [f"~/{name}" for name in SECRET_DIRS]
+    files = [f"~/{name}" for name in SECRET_FILES]
+    def rooted(value: str) -> str:
+        return f"/{Path(value).expanduser().absolute()}"
+    if config := os.environ.get("XDG_CONFIG_HOME"):
+        folders.append(f"{rooted(config)}/gh")
+        files.append(f"{rooted(config)}/git/credentials")
+    if gh := os.environ.get("GH_CONFIG_DIR"):
+        folders.append(rooted(gh))
+    if "worker_codex_home" in stack:
+        folders.append(f"/{stack_home.worker_home(stack)}")
+    return [f"Read({folder}/**)" for folder in folders] + [f"Read({name})" for name in files]
+
+
+def policy(stack: dict) -> dict:
+    """The worker home's whole settings.json. Workers run Bash in the sandbox without prompts.
+
+    The run adds the worktree and the uv cache at launch, so the home grants no other directory.
+    `claude plugin` writes the two plugin keys for the pinned pstack. Any other key, such as env or hooks,
+    could restore a credential or run a command, so the readiness check refuses it.
+    """
+    row = stack_home.pinned_row(stack, tool="pstack", kind="plugin")
+    return {
+        "sandbox": SANDBOX,
+        "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"],
+                        "deny": guard_denies() + read_denies(stack)},
+        "autoMemoryEnabled": False,
+        "enabledPlugins": {PSTACK: True},
+        "extraKnownMarketplaces": {
+            MARKETPLACE: {"source": {"source": "git", "url": row["source"], "ref": row["marketplace_ref"]}}},
+    }
+
+
+def claude_cli(home: Path, *args: str, check: bool = True, deadline: float = math.inf) -> str:
+    result = subprocess.run(["claude", *args], cwd=home, env=environ(home), check=check,
+                            capture_output=True, text=True, timeout=stack_home.budget(deadline))
+    return result.stdout
+
+
+def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[str]:
+    try:
+        plugins = json.loads(claude_cli(home, "plugin", "list", "--json", deadline=deadline))
+        enabled = {p["id"]: p.get("version") for p in plugins if p.get("enabled")}
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError, ValueError) as exc:
+        return [f"pstack: cannot check installation in {home}: {exc}"]
+    problems = [] if enabled.get(PSTACK) == version else [
+        f"pstack: pinned {version}, active in {home}: {enabled.get(PSTACK) or 'none'}"]
+    problems += [f"plugin {name} is enabled in {home}; the worker home holds only pstack"
+                 for name in sorted(enabled) if name != PSTACK and not name.endswith("@builtin")]
+    skills = home / "skills"
+    if skills.is_dir() and any(skills.iterdir()):
+        problems.append(f"{skills} holds user skills; the worker home holds only pstack")
+    return problems
+
+
+def check_files(home: Path, stack: dict) -> list[str]:
+    problems, expected = [], policy(stack)
+    try:
+        settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+        if settings != expected:
+            extra = sorted(set(settings) - set(expected)) if isinstance(settings, dict) else []
+            problems.append(f"{home / 'settings.json'}: differs from the kit's settings"
+                            + (f", unexpected keys {extra}" if extra else ""))
+    except (OSError, ValueError) as exc:
+        problems.append(f"cannot read {home / 'settings.json'}: {exc}")
+    try:
+        if (home / RULE).read_bytes() != TEMPLATE.read_bytes():
+            problems.append(f"{home / RULE} differs from {TEMPLATE}")
+    except OSError as exc:
+        problems.append(f"cannot read {home / RULE}: {exc}")
+    return problems
+
+
+def check_login(home: Path, deadline: float = math.inf) -> list[str]:
+    try:
+        status = json.loads(claude_cli(home, "auth", "status", "--json", check=False, deadline=deadline))
+        found = {key: status.get(key) for key in LOGIN}
+    except (OSError, subprocess.SubprocessError, AttributeError, ValueError) as exc:
+        return [f"cannot check the login in {home}: {exc}"]
+    if found == LOGIN:
+        return []
+    if found["loggedIn"] is not True:
+        return [f"not logged in to {home}"]
+    return [f"{home} must use its own claude.ai login, not authMethod {found['authMethod']} "
+            f"with apiProvider {found['apiProvider']}"]
+
+
+def login_command(home: Path) -> str:
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(home))} claude auth login"
+
+
+def require_ready_home(*, deadline: float = math.inf) -> Path:
+    setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_claude_home.py"
+    try:
+        stack = stack_home.load_stack()
+        home = worker_home(stack)
+    except (OSError, ValueError) as exc:
+        raise HomeNotReady(f"{exc}\n{setup}\nUse the worker login command printed by setup.") from exc
+    try:
+        if not home.is_dir():
+            raise ValueError(f"missing {home}")
+        version = stack_home.pinned_row(stack, tool="pstack", kind="plugin")["version"]
+        problems = check_files(home, stack) + check_plugins(home, version, deadline) + check_login(home, deadline)
+        if problems:
+            raise ValueError("\n".join(problems))
+    except (OSError, KeyError, ValueError) as exc:
+        raise HomeNotReady(f"Worker Claude home is not ready: {exc}\n{setup}\n{login_command(home)}") from exc
+    return home
+
+
+@contextmanager
+def slot():
+    """Hold one of claude_max_workers slots. Every hub shares them through the worker home.
+
+    Yields the lock descriptor so the claude process can keep the slot if the launcher dies.
+    """
+    stack = stack_home.load_stack()
+    home, cap = worker_home(stack), max_workers(stack)
+    folder = home / "slots"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    waiting = False
+    while True:
+        for index in range(cap):
+            fd = os.open(folder / f"{index}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            try:
+                yield (fd,)
+            finally:
+                os.close(fd)
+            return
+        if not waiting:
+            print(f"waiting for a free Claude worker slot ({cap} in use)", file=sys.stderr, flush=True)
+            waiting = True
+        sleep(SLOT_POLL_S)
+
+
+def write_atomic(path: Path, content: bytes) -> None:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_bytes(content)
+        staged.chmod(0o600)
+        staged.replace(path)
+
+
+def prepare(stack: dict) -> Path:
+    home = worker_home(stack)
+    row = stack_home.pinned_row(stack, tool="pstack", kind="plugin")
+    source, ref, version = row["source"], row["marketplace_ref"], row["version"]
+    if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{40}", ref):
+        raise ValueError("pstack marketplace_ref must be a 40-character commit SHA")
+
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
+    previous = markets.get(MARKETPLACE)
+    # Claude Code refuses to register a marketplace again from a different ref.
+    if previous and (previous.get("url"), previous.get("ref")) != (source, ref):
+        claude_cli(home, "plugin", "marketplace", "remove", MARKETPLACE, "--json")
+    claude_cli(home, "plugin", "marketplace", "add", f"{source}#{ref}", "--json")
+    markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
+    manifest = Path(markets[MARKETPLACE]["installLocation"]) / "harness/pstack/claude-code/.claude-plugin/plugin.json"
+    available = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+    if available != version:
+        raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
+    claude_cli(home, "plugin", "install", PSTACK, "--json")
+    problems = check_plugins(home, version)
+    if problems:
+        raise ValueError("\n".join(problems))
+
+    write_atomic(home / RULE, TEMPLATE.read_bytes())
+    write_atomic(home / "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
+    return home
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stack", type=Path, default=stack_home.STACK_PATH, help="kit stack.toml")
+    args = parser.parse_args(argv)
+    try:
+        home = prepare(tomllib.loads(args.stack.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"setup_claude_home: {getattr(exc, 'stderr', None) or exc}", file=sys.stderr)
+        return 1
+    print(login_command(home))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
