@@ -10,3 +10,13 @@ Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.
 
 `--create-repo` requires an unused name. It creates a private repo, seeds the task form and CI workflow on `main`, configures squash merges and branch deletion, protects `main`, then adds labels.
 For an existing repo, configure merge settings, open a first PR with the form and workflow, merge on green, protect `main`, then add labels. Report the script's launch step, failures and fix steps.
+
+## Where CI runs
+
+Each CI job reads its runner from the `CI_RUNS_ON` repository variable. Without the variable, the job runs on GitHub-hosted `ubuntu-latest`.
+
+- To move a repo to the desktop runner, run `gh variable set CI_RUNS_ON --repo OWNER/NAME --body '["self-hosted","linux","x64"]'`.
+- To move it back, run `gh variable delete CI_RUNS_ON --repo OWNER/NAME`.
+- A personal account cannot share one runner across repos. So each repo needs its own runner registration on the desktop.
+- Use self-hosted runners only on private repos, because the runner executes the code of every PR branch.
+- Set the variable only after the repo's runner shows as online.
