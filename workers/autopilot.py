@@ -114,25 +114,29 @@ def parse_review(raw, reviewer):
 
 
 def review_diff(wt):
-    """Return the PR diff for a prompt, naming binary and oversized files without their bodies."""
-    diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
-    sections = re.split(r"(?m)^(?=diff --git )", diff)
-    for i, section in enumerate(sections):
-        binary = re.search(r"(?m)^Binary files .* differ$", section)
-        oversized = (len(section.encode()) > REVIEW_DIFF_MAX_BYTES
-                     or max(map(len, section.split("\n"))) > REVIEW_DIFF_MAX_LINE)
-        if not binary and not oversized:
-            continue
-        old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", section).groups()
-        blob = new if new.strip("0") else old
-        if binary:
-            size = int(run(["git", "cat-file", "-s", blob], cwd=wt).stdout)
-            sections[i] += f"(Binary file, size {size:,} bytes.)\n"
-        else:
-            data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
-            sections[i] = (section.partition("\n@@")[0] + "\n(Diff body left out of this prompt. "
-                           f"File size {len(data):,} bytes, line count {len(data.splitlines()):,}. "
-                           "Read the file if you need it.)\n")
+    diff = run(["git", "diff", "--no-color", "--no-ext-diff", "main...HEAD", "--"], cwd=wt, text=False).stdout
+    sections = []
+    for raw in re.split(rb"(?m)^(?=diff --git )", diff):
+        binary = re.search(rb"(?m)^Binary files .* differ$", raw)
+        if not binary and len(raw) <= REVIEW_DIFF_MAX_BYTES:
+            text = raw.decode(errors="replace")
+            if max(map(len, text.split("\n"))) <= REVIEW_DIFF_MAX_LINE:
+                sections.append(text)
+                continue
+        header = raw.partition(b"\n@@")[0].decode(errors="replace").rstrip("\n")
+        old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", header).groups()
+        deleted = not new.strip("0")
+        blob = old if deleted else new
+        data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
+        lines = "N/A (binary)" if binary else f"{len(data.splitlines()):,}"
+        where = "the file"
+        if deleted:
+            copy = wt / ".git" / "autopilot-review-deleted" / blob
+            copy.parent.mkdir(exist_ok=True)
+            copy.write_bytes(data)
+            where = f"the deleted file at {copy}"
+        sections.append(f"{header}\n(Diff body left out of this prompt. File size {len(data):,} bytes, "
+                        f"line count {lines}. Read {where} if you need it.)\n")
     return "".join(sections)
 
 

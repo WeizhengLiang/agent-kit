@@ -1,6 +1,7 @@
 """Exercise the queue, item workers and stop conditions without a GitHub login."""
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -345,40 +346,58 @@ def test_claude_review_names_binary_and_oversized_files_without_their_bodies(wor
         REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
                  capture_output=True)
 
+    def write(path, content):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(content)
+
+    skipped = {
+        "public/assets/tracks/case1.json": (json.dumps([[f / 24] * 16 for f in range(17_000)]).encode(), "1",
+                                            False),
+        "wide.txt": (b"w" * 12_000 + b"\n", "1", False),
+        "tall.txt": ((b"t" * 99 + b"\n") * 3_000, "3,000", False),
+        "latin1.txt": ("café\n".encode("latin-1") * 50_000, "50,000", False),
+        "piece.glb": (b"glTF\x02\x00\x00\x00" + bytes(1_000), "N/A (binary)", False),
+        "retired.json": (b"[" + b"0," * 150_000 + b"0]", "1", True),
+        "retired.glb": (b"glTF\x02\x00\x00\x00" + bytes(range(256)) * 8, "N/A (binary)", True),
+    }
     git("init", "-q", "-b", "main")
-    (repo / "src").mkdir()
-    (repo / "src/app.py").write_text("print('old')\n")
+    git("config", "color.diff", "always")
+    write("src/app.py", b"print('old')\n")
+    for path, (content, _, deleted) in skipped.items():
+        if deleted:
+            write(path, content)
     git("add", "-A")
     git("commit", "-qm", "base")
     git("switch", "-qc", "topic")
-    skipped = {  # path: (content, line count or None for a binary file)
-        "public/assets/tracks/case1.json": (json.dumps([[f / 24] * 16 for f in range(17_000)]).encode(), 1),
-        "wide.txt": (b"w" * 12_000 + b"\n", 1),
-        "tall.txt": ((b"t" * 99 + b"\n") * 3_000, 3_000),
-        "piece.glb": (b"glTF\x02\x00\x00\x00" + bytes(1_000), None),
-    }
-    for path, (content, _) in skipped.items():
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_bytes(content)
-    (repo / "src/app.py").write_text("print('reviewed')\n")
+    for path, (content, _, deleted) in skipped.items():
+        if deleted:
+            (repo / path).unlink()
+        else:
+            write(path, content)
+    write("src/app.py", b"print('reviewed')\n")
+    write("notes.txt", "café\n".encode("latin-1"))
     git("add", "-A")
     git("commit", "-qm", "topic")
+
+    copies = {}
 
     def run(cmd, **kw):
         if cmd[:2] in (["git", "diff"], ["git", "cat-file"]):
             return REAL_RUN(cmd, **{**kw, "cwd": repo})
+        if cmd[0] == "claude":
+            copies.update((p, Path(p).read_bytes()) for p in re.findall(r" at (/.+?) if you need it", kw["input"]))
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute("--reviewer", "claude") == 0 and world.has("gh", "pr", "merge")
 
     prompt = world.prompts[0]
-    assert "+print('reviewed')" in prompt
+    assert "+print('reviewed')" in prompt and "+caf\ufffd" in prompt and "\x1b[" not in prompt
     sections = prompt.split("diff --git ")
-    for path, (content, lines) in skipped.items():
+    for path, (content, lines, deleted) in skipped.items():
         section = next(s for s in sections if s.startswith(f"a/{path} b/{path}"))
-        assert f"{len(content):,} bytes" in section
-        assert lines is None or f"line count {lines:,}" in section
+        assert f"File size {len(content):,} bytes, line count {lines}." in section
         assert len(section) < 1_000
+        assert not deleted or copies[re.search(r" at (/.+?) if you need it", section)[1]] == content
 
 
 @pytest.mark.parametrize("revision", [HEAD, BASE], ids=["added-at-head", "deleted-at-head"])
