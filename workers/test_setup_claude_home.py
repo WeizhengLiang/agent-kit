@@ -43,8 +43,13 @@ def break_claude_home(home, fault, monkeypatch):
         monkeypatch.setenv("GH_CONFIG_DIR", str(home.parent / "launcher gh"))
     elif fault == "pstack-models.md":
         (home / setup.RULE).write_text("feature, refactoring: haiku low\n")
+    elif fault == "skill sync":
+        settings["syncClaudeAiSkills"] = True
     elif fault == "skills":
         (home / "skills/grill-me").mkdir(parents=True)
+    elif fault == "synced":  # claude.ai skills that a logged-in run downloaded
+        (home / "skills/synced/docx").mkdir(parents=True)
+        (home / "skills/.trash/pdf").mkdir(parents=True)
     else:
         group, reply = {
             "login": ("auth", {"loggedIn": False}),
@@ -96,12 +101,16 @@ def test_cap_must_be_a_positive_integer(value):
         setup.max_workers({} if value is None else {"claude_max_workers": value})
 
 
-def test_ready_home_passes(ready_claude_home):
+@pytest.mark.parametrize("folders", [[], ["skills"], ["skills/.trash/docx"]])
+def test_ready_home_passes(ready_claude_home, folders):
+    """Claude Code moves the claude.ai skills that it no longer loads to skills/.trash."""
+    for folder in folders:
+        (ready_claude_home / folder).mkdir(parents=True)
     assert setup.require_ready_home() == ready_claude_home
 
 
-@pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "skills", "settings.json",
-                                   "additionalDirectories", "credential read", "env", "hooks",
+@pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "skills", "synced", "skill sync",
+                                   "settings.json", "additionalDirectories", "credential read", "env", "hooks",
                                    "moved credential store", "pstack-models.md"])
 def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeypatch, fault):
     break_claude_home(ready_claude_home, fault, monkeypatch)
@@ -109,8 +118,8 @@ def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeyp
         setup.require_ready_home()
     message = str(error.value)
     assert {"login": "not logged in", "api_key": "its own claude.ai login", "pstack": "1.2.30",
-            "additionalDirectories": "settings.json", "credential read": "settings.json",
-            "moved credential store": "settings.json"}.get(fault, fault) in message
+            "skill sync": "settings.json", "additionalDirectories": "settings.json",
+            "credential read": "settings.json", "moved credential store": "settings.json"}.get(fault, fault) in message
     assert "workers/setup_claude_home.py" in message
     assert f"CLAUDE_CONFIG_DIR='{ready_claude_home}' claude auth login" in message
 
@@ -253,6 +262,8 @@ version = "1.2.3"
         settings = json.loads((home / "settings.json").read_text())
         assert settings["sandbox"]["enabled"] is True and settings["sandbox"]["allowUnsandboxedCommands"] is False
         assert settings["sandbox"]["network"]["allowedDomains"] == ["*"]
+        assert settings["syncClaudeAiSkills"] is False
+        assert not (home / "skills/synced").exists() and not (home / "skills/.trash").exists()
         permissions = settings["permissions"]
         assert permissions["allow"] == ["Bash"] and permissions["defaultMode"] == "acceptEdits"
         assert "additionalDirectories" not in permissions
@@ -270,6 +281,10 @@ version = "1.2.3"
                          "enabledPlugins": {setup.PSTACK: True, "other@market": True}}
             settings["permissions"]["additionalDirectories"] = ["/old/grant"]
             (home / "settings.json").write_text(json.dumps(settings))
+            # claude.ai skills that a logged-in run downloaded before setup turned sync off
+            for skill in ("skills/synced/docx", "skills/.trash/pdf"):
+                (home / skill).mkdir(parents=True)
+                (home / skill / "SKILL.md").write_text("---\nname: synthetic\n---\n")
     installs = [c for c in calls if c[:2] == ["plugin", "install"]]
     assert installs and all(c[2] == setup.PSTACK for c in installs)
     assert ["plugin", "marketplace", "add", f"{source}#{'a' * 40}", "--json"] in calls

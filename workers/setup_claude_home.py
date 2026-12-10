@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -35,6 +36,9 @@ GUARD = KIT / "hooks/codex-guard.rules"
 ENTRIES = (".claude.json", "settings.json", "rules", "skills", "slots", f"plugins/cache/{MARKETPLACE}/pstack",
            f"plugins/marketplaces/{MARKETPLACE}", "plugins/known_marketplaces.json", "plugins/installed_plugins.json")
 SLOT_POLL_S = 5.0
+# A logged-in run with claude.ai skill sync on downloads the account's skills to skills/synced.
+# With sync off, Claude Code moves them to skills/.trash and never loads them from there.
+SYNCED_SKILLS, TRASH = "synced", ".trash"
 # What `claude auth status` reports for the worker home's own subscription login.
 LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
 # Variables that would replace that login with other credentials or another provider.
@@ -113,6 +117,7 @@ def policy(stack: dict) -> dict:
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"],
                         "deny": guard_denies() + read_denies(stack)},
         "autoMemoryEnabled": False,
+        "syncClaudeAiSkills": False,
         "enabledPlugins": {PSTACK: True},
         "extraKnownMarketplaces": {
             MARKETPLACE: {"source": {"source": "git", "url": row["source"], "ref": row["marketplace_ref"]}}},
@@ -136,8 +141,9 @@ def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[
     problems += [f"plugin {name} is enabled in {home}; the worker home holds only pstack"
                  for name in sorted(enabled) if name != PSTACK and not name.endswith("@builtin")]
     skills = home / "skills"
-    if skills.is_dir() and any(skills.iterdir()):
-        problems.append(f"{skills} holds user skills; the worker home holds only pstack")
+    loaded = sorted(entry.name for entry in skills.iterdir() if entry.name != TRASH) if skills.is_dir() else []
+    if loaded:
+        problems.append(f"{skills} holds user skills {loaded}; the worker home holds only pstack")
     return problems
 
 
@@ -255,6 +261,9 @@ def prepare(stack: dict) -> Path:
     if available != version:
         raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
     claude_cli(home, "plugin", "install", PSTACK, "--json")
+    for name in (SYNCED_SKILLS, TRASH):  # from runs before the settings turned sync off
+        if (home / "skills" / name).exists():
+            shutil.rmtree(home / "skills" / name)
     problems = check_plugins(home, version)
     if problems:
         raise ValueError("\n".join(problems))
