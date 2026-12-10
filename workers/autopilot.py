@@ -42,6 +42,12 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyErro
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
 
 
+def require_homes(*engines, timeout=math.inf):
+    """Refuse to work unless the worker home of every engine in use is ready."""
+    for engine in dict.fromkeys(engines):
+        launcher.ENGINES[engine].ready(timeout=timeout)
+
+
 def remaining():
     seconds = DEADLINE.get() - monotonic()
     if seconds <= 0:
@@ -152,6 +158,7 @@ class Job:
     pr: dict = field(default_factory=dict)
     checks: list = field(default_factory=list)
     start: str = ""
+    engine: str = ""  # the queue always sets it
 
     @property
     def item(self):
@@ -185,7 +192,7 @@ class Job:
             raise Stale("an open PR already closes this issue")
 
     def label(self, kind, name):
-        launcher.require_ready_home()
+        require_homes(self.engine, self.reviewer)
         item = self.pr if kind == "pr" else self.issue
         run(["gh", kind, "edit", str(item["number"]), "--repo", self.remote, "--add-label", name],
             cwd=self.repo)
@@ -200,9 +207,9 @@ class Job:
             return run(cmd, **kw)
 
         report = launcher.work(self.issue["number"], Path(self.repo), False, False, guarded,
-                               start_point=self.start, issue=self.issue)
+                               start_point=self.start, engine=self.engine, issue=self.issue)
         evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
-        if ": codex " in report:
+        if f": {self.engine} " in report:  # the engine failed or made no changes
             raise RuntimeError(report)
         self.record("opened", report, evidence / f"{self.issue['number']}.log")
 
@@ -287,9 +294,10 @@ class Job:
         _, current = self.live()
         if INVALID_REVIEW_LABELS[-1] in tags(current):
             raise Stale("two invalid reviews already recorded")
-        env = launcher.worker_env(scratch / "gh")
+        env = launcher.worker_env(scratch / "gh", self.reviewer)
         try:
-            completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, **input_args)
+            with launcher.ENGINES[self.reviewer].slot() as fds:
+                completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
             raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
             print(raw, flush=True)
             return parse_review(raw, self.reviewer)
@@ -345,13 +353,15 @@ class Job:
             else:
                 baseline = run(["git", "write-tree"], cwd=wt).stdout.strip()
 
-        env = launcher.worker_env(scratch / "gh")
+        env = launcher.worker_env(scratch / "gh", self.engine)
+        engine = launcher.ENGINES[self.engine]
         with self.fix_round() as label:
-            prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False)
+            prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
             prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
             cache = run(["uv", "cache", "dir"]).stdout.strip()
-            cmd = launcher.codex_cmd(wt, scratch / "fix.md", cache)
-            run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S)
+            cmd = engine.command(wt, scratch / "fix.md", cache)
+            with engine.slot() as fds:
+                run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
             self.live()
             branch = self.pr["headRefName"]
             if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
@@ -603,7 +613,8 @@ class Queue:
             candidates = [issues[n] for n in numbers if n in issues and "autopilot" in tags(issues[n])]
             if not candidates:
                 continue
-            job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr)
+            job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr,
+                      engine=self.args.engine)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
             if any(paused) and (not fixes_exhausted or reviews_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
@@ -639,7 +650,8 @@ class Queue:
         for n, issue in sorted(issues.items()):
             if "autopilot" not in tags(issue):
                 continue
-            job = Job(self.repo, remote, url, self.args.reviewer, self.log, issue, "launch")
+            job = Job(self.repo, remote, url, self.args.reviewer, self.log, issue, "launch",
+                      engine=self.args.engine)
             if not approved(issue) or n in linked:
                 job.record("skip", "issue has needs-owner" if "needs-owner" in tags(issue) else "open closing PR")
                 continue
@@ -683,6 +695,8 @@ def main(argv=None, *, start_job=start_job):
     parser.add_argument("--hours", type=float, default=8, help="maximum run time in hours (default: 8)")
     parser.add_argument("--max-workers", type=int, default=3, help="maximum concurrent workers (default: 3)")
     parser.add_argument("--reviewer", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--engine", choices=sorted(launcher.ENGINES),
+                        help="engine for launches and fix rounds (default: the stack's build row)")
     parser.add_argument("--interval", type=float, default=180, help="seconds between ticks (default: 180)")
     parser.add_argument("--dry-run", action="store_true", help="print one planning tick")
     args = parser.parse_args(argv)
@@ -691,6 +705,7 @@ def main(argv=None, *, start_job=start_job):
     try:
         args.remote, repo = owned_repo(args.repo)
         directory = worktree_root(repo) / "logs"
+        args.engine = args.engine or launcher.default_engine()
     except ERRORS as exc:
         print(detail(exc), file=sys.stderr)
         return 1
@@ -715,7 +730,7 @@ def main(argv=None, *, start_job=start_job):
             try:
                 finished = queue.collect()
                 if not args.dry_run:
-                    launcher.require_ready_home(timeout=max(0, deadline - monotonic()))
+                    require_homes(args.engine, args.reviewer, timeout=max(0, deadline - monotonic()))
             except launcher.HomeNotReady as exc:
                 if monotonic() >= deadline:
                     break

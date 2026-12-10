@@ -18,6 +18,9 @@ LEGACY_WORKER_HOME = Path("/Volumes/DevSSD/dev/production/.codex-workers")
 MARKETPLACE = "cursor-plugins"
 PSTACK = "pstack@" + MARKETPLACE
 MODEL_KEYS = ("model", "model_reasoning_effort")
+BUILD_JOBS = ("build", "build-option")  # The build row's tool is the default worker engine.
+ENTRIES = ("config.toml", "auth.json", "rules", f"plugins/cache/{MARKETPLACE}/pstack",
+           f".tmp/marketplaces/{MARKETPLACE}")
 PLUGIN_TIMEOUT = 120
 
 
@@ -25,25 +28,29 @@ class HomeNotReady(ValueError):
     """The operator must prepare the worker home before dispatch."""
 
 
-def worker_home(stack: dict | None = None) -> Path:
+def load_stack() -> dict:
+    return tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
+
+
+def worker_home(stack: dict | None = None, key: str = "worker_codex_home", owner: str = ".codex",
+                entries: tuple[str, ...] = ENTRIES) -> Path:
     if stack is None:
-        stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
-    value = stack.get("worker_codex_home")
+        stack = load_stack()
+    value = stack.get(key)
     path = Path(os.path.expanduser(value)) if isinstance(value, str) else None
     if path is None or not path.is_absolute():
-        raise ValueError("worker_codex_home must be an absolute path")
+        raise ValueError(f"{key} must be an absolute path")
     home = path.resolve()
-    owner = (Path.home() / ".codex").resolve()
-    if home.is_relative_to(owner) or owner.is_relative_to(home):
-        raise ValueError(f"worker_codex_home must be separate from {owner}")
+    personal = (Path.home() / owner).resolve()
+    if home.is_relative_to(personal) or personal.is_relative_to(home):
+        raise ValueError(f"{key} must be separate from {personal}")
     for directory in (home, *home.parents):
         if (directory / ".git").exists() or (
                 (directory / "HEAD").is_file() and (directory / "objects").is_dir()):
-            raise ValueError(f"worker_codex_home must be outside the repository at {directory}")
-    for entry in ("config.toml", "auth.json", "rules", f"plugins/cache/{MARKETPLACE}/pstack",
-                  f".tmp/marketplaces/{MARKETPLACE}"):
+            raise ValueError(f"{key} must be outside the repository at {directory}")
+    for entry in entries:
         if not (home / entry).resolve().is_relative_to(home):
-            raise ValueError(f"{entry} must stay inside worker_codex_home {home}")
+            raise ValueError(f"{entry} must stay inside {key} {home}")
     return home
 
 
@@ -59,6 +66,14 @@ def pinned_row(stack: dict, **fields: str) -> dict:
             and all(row.get(k) == v for k, v in fields.items())]
     if len(rows) != 1:
         raise ValueError(f"expected one {' '.join(fields.values())} row in the stack")
+    return rows[0]
+
+
+def engine_row(stack: dict, tool: str) -> dict:
+    rows = [row for row in stack.get("row", []) if isinstance(row, dict) and row.get("job") in BUILD_JOBS
+            and row.get("tool") == tool and row.get("kind") == "cli"]
+    if len(rows) != 1:
+        raise ValueError(f"expected one {tool} row among the {', '.join(BUILD_JOBS)} jobs in the stack")
     return rows[0]
 
 
@@ -130,7 +145,7 @@ def login_command(home: Path) -> str:
 def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
     setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_codex_home.py"
     try:
-        stack = tomllib.loads(STACK_PATH.read_text(encoding="utf-8"))
+        stack = load_stack()
         home = worker_home(stack)
         needs_move = not home.exists() and LEGACY_WORKER_HOME.is_dir()
     except (OSError, ValueError) as exc:
@@ -141,7 +156,7 @@ def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
     try:
         if not (home / "auth.json").is_file():
             raise ValueError(f"missing {home / 'auth.json'}")
-        build = pinned_row(stack, job="build", tool="codex", kind="cli")
+        build = engine_row(stack, "codex")
         plugin = pinned_row(stack, tool="pstack", kind="plugin")
         problems = check_model_pins(home, build) + check_pstack(home, plugin["version"], timeout)
         if problems:
@@ -153,7 +168,7 @@ def require_ready_home(*, timeout: float = PLUGIN_TIMEOUT) -> Path:
 
 def prepare(stack: dict) -> Path:
     home = worker_home(stack)
-    pins = model_pins(pinned_row(stack, job="build", tool="codex", kind="cli"))
+    pins = model_pins(engine_row(stack, "codex"))
     row = pinned_row(stack, tool="pstack", kind="plugin")
     ref, version = row["marketplace_ref"], row["version"]
     if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{40}", ref):

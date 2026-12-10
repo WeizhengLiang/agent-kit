@@ -10,6 +10,7 @@ import pytest
 from test_new_hub import runner_hubs, write_inventory
 
 import autopilot as ap
+from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
 HEAD = "a" * 40
@@ -69,6 +70,9 @@ class World:
         self.conflicts = b"src/change\0"
         self.declared = set()
         self.clock = 0.
+        self.claude_home = None
+        self.slots = []
+        self.worker_exit = 0
         monkeypatch.setattr(subprocess, "run", self.run)
 
     def advance_head(self, head):
@@ -169,7 +173,9 @@ class World:
             else:
                 prompt = kw["input"]
             self.prompts.append(prompt)
-            if "review" in cmd or cmd[0] == "claude":
+            if cmd[0] == "claude" and self.claude_home:
+                self.slots.append(held_slots(self.claude_home))
+            if "review" in cmd or "--json-schema" in cmd:
                 if cmd[0] == "codex":
                     assert cmd[cmd.index("--base") + 1] == "main" and "read-only" in cmd
                     out = json.dumps(self.verdict)
@@ -180,7 +186,12 @@ class World:
                                       "structured_output": self.verdict, "result": ""})
                 self.after_review()
             else:
+                rc = self.worker_exit
                 out = "fixed"
+                if cmd[0] == "claude":
+                    out = json.dumps({"type": "result", "is_error": False, "result": "fixed", "num_turns": 1})
+                    if hasattr(kw.get("stdout"), "write"):
+                        kw["stdout"].write(out)
                 self.resolved = True
                 self.after_fix()
             if "-o" in cmd:
@@ -212,13 +223,25 @@ class World:
         return [line.split("\t") for path in logs.glob("*.tsv") for line in path.read_text().splitlines()]
 
 
-@pytest.fixture
-def world(runner_hubs, monkeypatch, ready_worker_home):
-    w = World(runner_hubs[1], monkeypatch)
+def make_world(hub, monkeypatch):
+    w = World(hub, monkeypatch)
     monkeypatch.setenv("GH_TOKEN", "owner")
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
     monkeypatch.setattr(ap, "monotonic", lambda: w.clock)
     monkeypatch.setattr(ap, "sleep", lambda s: setattr(w, "clock", w.clock + s))
+    return w
+
+
+@pytest.fixture
+def world(runner_hubs, monkeypatch, ready_worker_home):
+    return make_world(runner_hubs[1], monkeypatch)
+
+
+@pytest.fixture
+def claude_world(runner_hubs, monkeypatch, ready_claude_home):
+    """A world whose stack makes Claude Code the build engine."""
+    w = make_world(runner_hubs[1], monkeypatch)
+    w.claude_home = ready_claude_home
     return w
 
 
@@ -256,7 +279,7 @@ def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_ho
     def run(cmd, **kw):
         result = world.run(cmd, **kw)
         if cmd[:2] == ["git", "diff"]:
-            (ready_worker_home / "auth.json").unlink()
+            (ready_worker_home.parent / "claude worker home/settings.json").unlink()
         return result
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute("--reviewer", "claude") == 1
@@ -623,7 +646,8 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     workers = kit / "workers"
     workers.mkdir(parents=True)
     shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
-    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py"):
+    for name in ("autopilot.py", "run_workers.py", "setup_codex_home.py", "setup_claude_home.py", "merge_pr.py",
+                 "new_hub.py", "cleanup_worktrees.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -795,3 +819,38 @@ def test_remote_identity_mismatch_never_reaches_queue_on_retry(world, monkeypatc
     monkeypatch.setattr(subprocess, "run", redirected)
     assert world.execute() == 1
     assert not world.has("gh", "label") and not world.has("gh", "issue", "list")
+
+
+def test_claude_engine_launches_from_the_stack_and_holds_a_slot(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute() == 0
+    workers = [c for c in claude_world.calls if c[:2] == ["claude", "-p"] and "--json-schema" not in c]
+    assert len(workers) == 1 and claude_world.has("gh", "pr", "create") and claude_world.has("gh", "pr", "merge")
+    assert "Issue #1: Task 1" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert not claude_world.has("codex", "exec", "-s", "workspace-write")
+
+
+def test_claude_fix_round_uses_the_same_engine(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    assert claude_world.execute() == 0
+    assert claude_world.has("claude", "-p") and not claude_world.has("codex", "exec", "-s", "workspace-write")
+    assert "Fix PR #20" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
+
+
+def test_failed_claude_launch_is_a_failure(claude_world):
+    claude_world.prs = []
+    claude_world.worker_exit = 1
+    claude_world.execute()
+    assert not claude_world.has("gh", "pr", "create")
+    rows = claude_world.rows()
+    assert any(r[2] == "failure" and "claude exited 1" in r[3] for r in rows)
+    assert not any(r[2] == "opened" for r in rows)
+
+
+def test_claude_reviewer_holds_a_slot_and_engine_flag_picks_codex(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute("--engine", "codex", "--reviewer", "claude") == 0
+    assert claude_world.has("codex", "exec", "-s", "workspace-write") and claude_world.has("gh", "pr", "merge")
+    reviews = [c for c in claude_world.calls if c[0] == "claude"]
+    assert len(reviews) == 1 and "--json-schema" in reviews[0] and claude_world.slots == [1]

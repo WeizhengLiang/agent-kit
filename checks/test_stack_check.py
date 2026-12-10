@@ -317,6 +317,36 @@ def test_build_row_requires_nonempty_model_pins(field):
     assert any(field in p for p in problems([row | {field: " "}]))
 
 
+@pytest.mark.parametrize("job", ["build", "build-option"])
+@pytest.mark.parametrize(("tool", "fields", "foreign"), [
+    ("codex", ("model", "model_reasoning_effort"), "effort"),
+    ("claude-code", ("model", "effort"), "model_reasoning_effort"),
+])
+def test_engine_rows_require_their_own_model_settings(job, tool, fields, foreign):
+    row = cli_row(job=job, tool=tool, **dict.fromkeys(fields, "high"))
+    assert problems([row]) == []
+    for field in fields:
+        assert any(field in p for p in problems([{k: v for k, v in row.items() if k != field}]))
+        assert any(field in p for p in problems([row | {field: " "}]))
+    assert any(f"unknown field '{foreign}'" in p for p in problems([row | {foreign: "high"}]))
+
+
+def test_build_tool_must_be_a_worker_engine():
+    assert any("build tool must be one of" in p for p in problems([cli_row(job="build", tool="gh")]))
+
+
+@pytest.mark.parametrize(("key", "value", "valid"), [
+    ("claude_max_workers", 2, True), ("claude_max_workers", 0, False), ("claude_max_workers", "2", False),
+    ("worker_claude_home", "~/.claude-workers", True), ("worker_claude_home", "~/.claude/workers", False),
+    ("worker_claude_home", "relative", False),
+])
+def test_worker_claude_settings(tmp_path, monkeypatch, key, value, valid):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    found = stack_check.check_rows({"schema": 1, key: value, "row": [cli_row()]})
+    assert (found == []) == valid
+    assert all(key in p for p in found)
+
+
 @pytest.mark.parametrize(("model", "effort"), [
     ("test-model", "high"), ("other-model", "high"), ("test-model", "low"), (None, None),
 ])

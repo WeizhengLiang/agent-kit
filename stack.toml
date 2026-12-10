@@ -3,11 +3,27 @@
 # why (one line), conflicts (tools that must not be in this stack).
 # kind = "cli" also needs version_cmd; kind = "skill" also needs trigger and skills/<tool>/SKILL.md.
 schema = 1
-# Prepare this home with `uv run python workers/setup_codex_home.py`.
+# The build row's tool is the default worker engine; `run_workers.py --engine` picks the other one.
+# Prepare each home with `uv run python workers/setup_claude_home.py` or `workers/setup_codex_home.py`.
+worker_claude_home = "~/.claude-workers"
 worker_codex_home = "~/.codex-workers"
+# At most this many kit-started `claude -p` runs at once across all hubs. Others wait for a slot.
+claude_max_workers = 2
 
 [[row]]
 job = "build"
+tool = "claude-code"
+kind = "cli"
+version = "2.1.339"
+version_cmd = "claude --version"
+model = "opus"
+effort = "xhigh"
+source = "https://github.com/anthropics/claude-code"
+why = "Default worker engine from 2026-12-09, when Codex moved to the Plus plan (owner)."
+conflicts = []
+
+[[row]]
+job = "build-option"
 tool = "codex"
 kind = "cli"
 version = "0.172.0"
@@ -15,14 +31,14 @@ version_cmd = "codex --version"
 model = "gpt-6.2-astra"
 model_reasoning_effort = "xhigh"
 source = "https://github.com/openai/codex"
-why = "All 18 iteration 1 worker PRs merged with this model and effort without a rework round."
+why = "Worker engine with --engine codex. All 18 iteration 1 worker PRs merged with this model and effort."
 conflicts = []
 
 [[row]]
 job = "plan-host"
 tool = "claude-code"
 kind = "cli"
-version = "2.1.337"
+version = "2.1.339"
 version_cmd = "claude --version"
 source = "https://github.com/anthropics/claude-code"
 why = "The owner's session: plans work and writes issues with the owner."
@@ -55,5 +71,5 @@ kind = "plugin"
 version = "0.15.51"
 source = "https://github.com/cursor/plugins.git"
 marketplace_ref = "ab87fbc2134ca71833bfb23e44ac4cb398960053"
-why = "Playbooks and skills for Codex workers, installed in the worker Codex home."
+why = "Playbooks and skills for workers, installed in both worker homes."
 conflicts = ["mattpocock-skills"]

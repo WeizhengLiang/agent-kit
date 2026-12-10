@@ -1,15 +1,18 @@
-"""Run several Codex workers in parallel, one per GitHub issue.
+"""Run several workers in parallel, one per GitHub issue.
 
-Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--pstack ISSUE] [--dry-run] [--allow-overlap]
+Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--engine claude|codex] [--pstack ISSUE]
+       [--dry-run] [--allow-overlap]
 
 Use the issue form's Allowed paths field or an "Allowed paths:" line in older issues.
 Separate globs with commas or spaces. Backticks can quote a path containing either.
 Use *, ?, and bracket classes within a name, and ** for recursive directory matching.
 
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
-worktree on branch <n>-<slug> at that commit and one `codex exec` run in fast mode
-(workspace-write sandbox, network on). Codex leaves its changes uncommitted. Then this script commits them,
-pushes the branch and opens a PR that closes the issue. The owner merges.
+worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
+engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on), with at most
+claude_max_workers runs at once across all hubs. Codex runs `codex exec` (workspace-write sandbox, network on).
+The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
+that closes the issue. The owner merges.
 """
 
 from __future__ import annotations
@@ -24,18 +27,23 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 if __package__:
     from .new_hub import ERRORS, detail, owned_repo, worktree_root
-    from .setup_codex_home import HomeNotReady, require_ready_home
+    from . import setup_claude_home as claude_home, setup_codex_home as codex_home
 else:
     from new_hub import ERRORS, detail, owned_repo, worktree_root
-    from setup_codex_home import HomeNotReady, require_ready_home
+    import setup_claude_home as claude_home
+    import setup_codex_home as codex_home
 
+HomeNotReady = codex_home.HomeNotReady
 HEADER = """Read any documents the issue names. Edit only its allowed paths.
 Do not seek GitHub access, commit, push, merge or open pull requests.
 Write tests first where practical. Run the project's tests and lint if available.
@@ -45,8 +53,10 @@ Issue #{n}: {title}
 
 {body}
 """
-PSTACK_PREFIX = "$pstack:poteto-mode\n\n"
 TIMEOUT_S = 3 * 60 * 60
+TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+# Instruction files Claude Code loads from every folder above its working directory.
+INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/rules/**")
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -55,15 +65,9 @@ def slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].rstrip("-")
 
 
-def brief(n: int, title: str, body: str, pstack: bool) -> str:
-    text = HEADER.format(n=n, title=title, body=body.strip())
-    return PSTACK_PREFIX + text if pstack else text
-
-
 def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     return [
         "codex", "exec",
-        "-c", 'service_tier="fast"',
         "-s", "workspace-write",
         "-c", "sandbox_workspace_write.network_access=true",
         "--add-dir", uv_cache,
@@ -73,14 +77,88 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     ]
 
 
+def claude_cmd(worktree: Path, *_: object) -> list[str]:
+    """The worker home's settings hold the sandbox and the uv cache. The run adds only the hub exclusions."""
+    row = codex_home.engine_row(codex_home.load_stack(), "claude-code")
+    hub_guides = [f"{folder}/{name}" for folder in worktree.parents if folder != folder.parent
+                  for name in INHERITED_GUIDES]
+    return [
+        "claude", "-p",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format", "json",
+        "--model", row["model"],
+        "--effort", row["effort"],
+        "--settings", json.dumps({"claudeMdExcludes": hub_guides}),
+    ]
+
+
+@dataclass(frozen=True)
+class Engine:
+    tool: str  # the stack.toml tool of its build row
+    label: str  # how commit messages and PR bodies name the run
+    home_var: str  # points the CLI at its worker home
+    pstack: str  # starts a brief in poteto-mode
+    ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
+    slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
+    command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
+    json: bool  # prints a JSON result on stdout
+
+
+ENGINES = {
+    "claude": Engine("claude-code", "claude -p", "CLAUDE_CONFIG_DIR", "/pstack:poteto-mode\n\n",
+                     claude_home.require_ready_home, claude_home.slot, claude_cmd, json=True),
+    "codex": Engine("codex", "codex exec", "CODEX_HOME", "$pstack:poteto-mode\n\n",
+                    codex_home.require_ready_home, lambda: nullcontext(()), codex_cmd, json=False),
+}
+
+
+def default_engine() -> str:
+    tool = codex_home.pinned_row(codex_home.load_stack(), job="build").get("tool")
+    names = [name for name, engine in ENGINES.items() if engine.tool == tool]
+    if not names:
+        raise ValueError(f"the build row's tool {tool!r} is not a worker engine")
+    return names[0]
+
+
+def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
+    text = HEADER.format(n=n, title=title, body=body.strip())
+    return ENGINES[engine].pstack + text if pstack else text
+
+
+def claude_result(raw: Path, result: Path, seconds: float) -> str:
+    """Save the worker report from Claude's JSON result. Return the PR's usage line.
+
+    A background subagent that finishes after a reply starts another result. The printed result then
+    holds duration_ms, num_turns and usage for its own part only, so the line takes the run's wall
+    time, and tokens from modelUsage, which covers the whole session like total_cost_usd.
+    """
+    data = json.loads(raw.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("is_error") or not isinstance(data.get("result"), str):
+        raise ValueError(f"claude returned no successful result, see {raw}")
+    result.write_text(data["result"], encoding="utf-8")
+    models = list((data.get("modelUsage") or {}).values())
+    cached = sum(m.get("cacheReadInputTokens", 0) for m in models)
+    read = cached + sum(m.get("inputTokens", 0) + m.get("cacheCreationInputTokens", 0) for m in models)
+    written = sum(m.get("outputTokens", 0) for m in models)
+    turns = f"{data.get('num_turns', 0)} turns"
+    if data.get("result_index"):
+        turns += f" in the last of {data['result_index'] + 1} results"
+    agents = (data.get("subagent_stats") or {}).get("spawned", 0)
+    return (f"Worker usage: {seconds / 60:.1f} min, {turns}, {read:,} input tokens ({cached:,} cache reads), "
+            f"{written:,} output tokens, ${data.get('total_cost_usd', 0):.2f} estimated cost, {agents} subagents.")
+
+
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("text", True)
     return subprocess.run(cmd, capture_output=True, **kw)
 
 
-def worker_env(gh_config: str | Path) -> dict[str, str]:
-    env = dict(os.environ, CODEX_HOME=str(require_ready_home()), GH_CONFIG_DIR=str(gh_config))
-    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
+    spec = ENGINES[engine]
+    env = dict(os.environ, GH_CONFIG_DIR=str(gh_config))
+    env[spec.home_var] = str(spec.ready())
+    for key in TOKEN_VARS:
         env.pop(key, None)
     return env
 
@@ -195,8 +273,9 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
-         *, start_point: str, issue: dict[str, str] | None = None) -> str:
+         *, start_point: str, engine: str, issue: dict[str, str] | None = None) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
+    spec = ENGINES[engine]
     if issue is None:
         issue = _read_issue(n, repo, run)
     if issue["state"] != "OPEN":
@@ -205,23 +284,29 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     branch = f"{n}-{slug(issue['title'])}"
     root = worktree_root(repo)
     wt, logs = root / branch, root / "logs"
-    result, log = logs / f"{n}.result.md", logs / f"{n}.log"
+    result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.json"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
-    codex = codex_cmd(wt, result, uv_cache)
+    cmd = spec.command(wt, result, uv_cache)
     if dry:
-        return f"#{n}: would run in {wt} on {branch} from {start_point}: {' '.join(codex)}"
+        return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
     with TemporaryDirectory(prefix="worker-gh-") as gh_config:
-        env = worker_env(gh_config)
+        env = worker_env(gh_config, engine)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
-        text = brief(n, issue["title"], issue["body"], pstack)
+        text = brief(n, issue["title"], issue["body"], pstack, engine)
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
-        with log.open("w", encoding="utf-8") as out:
-            done = subprocess.run(codex, env=env, input=text, stdout=out, stderr=subprocess.STDOUT,
-                                  text=True, timeout=TIMEOUT_S)
+        with (log.open("w", encoding="utf-8") as out,
+              raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout,
+              spec.slot() as fds):
+            started = monotonic()
+            done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
+                                  stderr=subprocess.STDOUT if stdout is out else out,
+                                  text=True, timeout=TIMEOUT_S, pass_fds=fds)
+            seconds = monotonic() - started
     if done.returncode != 0:
-        return f"#{n}: codex exited {done.returncode}, see {log}"
+        return f"#{n}: {engine} exited {done.returncode}, see {log}"
+    usage = claude_result(raw, result, seconds) + "\n\n" if spec.json else ""
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
     head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
@@ -231,26 +316,27 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     run(["git", "add", "-A"], cwd=wt, check=True)
     staged = _changed_paths(wt, run, "--cached")
     if not staged:
-        return f"#{n}: codex made no changes, see {result}"
+        return f"#{n}: {engine} made no changes, see {result}"
     if allowed:
         _check_changed_paths(staged, allowed)
 
-    mode = "codex exec, fast mode" + (", pstack poteto-mode" if pstack else "")
+    mode = spec.label + (", pstack poteto-mode" if pstack else "")
     run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
     if allowed:
         _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
-    body = f"Closes #{n}.\n\nWorker: {mode}.\n\n## Worker report\n\n{report}"
+    body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}## Worker report\n\n{report}"
     pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body", body],
              cwd=wt, check=True).stdout.strip()
     return f"#{n}: {pr}"
 
 
 def main(argv: list[str] | None = None, run: Run = _run) -> int:
-    parser = argparse.ArgumentParser(description="Run one Codex worker per issue, in parallel.")
+    parser = argparse.ArgumentParser(description="Run one worker per issue, in parallel.")
     parser.add_argument("issues", nargs="+", type=int)
     parser.add_argument("--repo", required=True, type=Path)
+    parser.add_argument("--engine", choices=sorted(ENGINES), help="worker engine (default: the stack's build row)")
     parser.add_argument("--pstack", type=int, action="append", default=[], help="issue that starts with poteto-mode")
     parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
@@ -259,6 +345,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     try:
         remote, repo = owned_repo(args.repo)
         worktree_root(repo)
+        engine = args.engine or default_engine()
     except ERRORS as exc:
         print(detail(exc), file=sys.stderr)
         return 1
@@ -277,7 +364,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
 
     if not args.dry_run:
         try:
-            require_ready_home()
+            ENGINES[engine].ready()
         except HomeNotReady as exc:
             print(exc, file=sys.stderr)
             return 1
@@ -307,7 +394,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     def one(n: int) -> str:
         try:
             return work(n, repo, n in args.pstack, args.dry_run, run, args.base,
-                        start_point=start_point, issue=issues.get(n))
+                        start_point=start_point, engine=engine, issue=issues.get(n))
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
             return _failure(n, exc)
 

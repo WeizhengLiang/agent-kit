@@ -7,21 +7,39 @@ from pathlib import Path
 
 import pytest
 
+import setup_claude_home
 import setup_codex_home as setup
 
 
-def write_test_stack(directory):
+def write_test_stack(directory, default="codex"):
+    """Write a stack with ready Codex and Claude worker homes. Return the Codex home."""
     home = directory / "worker home"
     home.mkdir()
     (home / "auth.json").touch()
     (home / "config.toml").write_text('model = "test-model"\nmodel_reasoning_effort = "high"\n')
+    claude = directory / "claude worker home"
+    (claude / "rules").mkdir(parents=True)
+    (claude / setup_claude_home.RULE).write_bytes(setup_claude_home.TEMPLATE.read_bytes())
+    settings = setup_claude_home.policy()
+    settings["permissions"]["additionalDirectories"] = ["/tmp/uv-cache"]
+    (claude / "settings.json").write_text(json.dumps(settings))
+    jobs = {"codex": "build", "claude": "build-option"} if default == "codex" else {
+        "codex": "build-option", "claude": "build"}
     (directory / "stack.toml").write_text(f'''worker_codex_home = "{home}"
+worker_claude_home = "{claude}"
+claude_max_workers = 2
 [[row]]
-job = "build"
+job = "{jobs['codex']}"
 tool = "codex"
 kind = "cli"
 model = "test-model"
 model_reasoning_effort = "high"
+[[row]]
+job = "{jobs['claude']}"
+tool = "claude-code"
+kind = "cli"
+model = "opus"
+effort = "xhigh"
 [[row]]
 tool = "pstack"
 kind = "plugin"
@@ -30,16 +48,32 @@ version = "1.2.3"
     return home
 
 
+def use_test_stack(directory, monkeypatch):
+    """Point both setup modules at the test stack. Fake each CLI's view of a ready home."""
+    codex_home, claude_home = directory / "worker home", directory / "claude worker home"
+    monkeypatch.setattr(setup, "STACK_PATH", directory / "stack.toml")
+
+    def plugins(home, *args, timeout):
+        assert home == codex_home and args == ("list", "--marketplace", "cursor-plugins")
+        return {"installed": [{"pluginId": setup.PSTACK, "enabled": True, "version": "1.2.3"}]}
+    monkeypatch.setattr(setup, "codex_plugin", plugins)
+
+    def claude(home, *args, check=True, timeout=None):
+        assert home == claude_home
+        if args == ("auth", "status", "--json"):
+            return json.dumps({"loggedIn": True})
+        assert args == ("plugin", "list", "--json")
+        return json.dumps([{"id": setup.PSTACK, "version": "1.2.3", "enabled": True},
+                           {"id": "cc-plugin-verbs@builtin", "version": "unknown", "enabled": True}])
+    monkeypatch.setattr(setup_claude_home, "claude_cli", claude)
+    monkeypatch.setattr(setup_claude_home, "SLOT_POLL_S", 0.01)
+
+
 @pytest.fixture
 def ready_worker_home(tmp_path_factory, monkeypatch):
     directory = tmp_path_factory.mktemp("kit")
     home = write_test_stack(directory)
-    monkeypatch.setattr(setup, "STACK_PATH", directory / "stack.toml")
-
-    def plugins(codex_home, *args, timeout):
-        assert codex_home == home and args == ("list", "--marketplace", "cursor-plugins")
-        return {"installed": [{"pluginId": setup.PSTACK, "enabled": True, "version": "1.2.3"}]}
-    monkeypatch.setattr(setup, "codex_plugin", plugins)
+    use_test_stack(directory, monkeypatch)
     return home
 
 
@@ -61,8 +95,8 @@ def test_shipped_worker_home(tmp_path, monkeypatch):
     stack = tomllib.loads(setup.STACK_PATH.read_text())
     assert stack["worker_codex_home"] == "~/.codex-workers"
     assert setup.worker_home() == tmp_path / ".codex-workers"
-    build = next(row for row in stack["row"] if row["job"] == "build")
-    assert (build["model"], build["model_reasoning_effort"]) == ("gpt-6.2-astra", "xhigh")
+    codex = setup.engine_row(stack, "codex")
+    assert (codex["job"], codex["model"], codex["model_reasoning_effort"]) == ("build-option", "gpt-6.2-astra", "xhigh")
 
 
 @pytest.mark.parametrize("configured", ["~", "~/.codex", "~/.codex/workers"])

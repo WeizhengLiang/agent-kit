@@ -1,4 +1,4 @@
-"""Tests for workers/run_workers.py. No test starts Codex or touches GitHub."""
+"""Tests for workers/run_workers.py. No test starts Codex or Claude Code or touches GitHub."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import json
 import os
 import subprocess
 import sys
+import time
+from fnmatch import fnmatchcase
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Lock
 
 import pytest
 
@@ -15,6 +17,8 @@ from test_new_hub import runner_hubs, write_inventory
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
+import setup_codex_home  # noqa: E402
+from test_setup_claude_home import break_claude_home, held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
@@ -69,12 +73,13 @@ def test_slug_is_short_and_safe():
     assert len(run_workers.slug("x" * 99)) == 40
 
 
-def test_brief_carries_rules_and_issue():
-    text = run_workers.brief(4, "Title", "Body text", pstack=False)
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_brief_carries_rules_and_issue(engine):
+    text = run_workers.brief(4, "Title", "Body text", False, engine)
     assert "Issue #4: Title\n\nBody text" in text
     assert "Read any documents the issue names." in text
     assert "Do not seek GitHub access, commit, push, merge or open pull requests." in text
-    assert not text.startswith("$pstack")
+    assert text.startswith("Read any documents")
 
 
 @pytest.mark.parametrize("term", ["poker", "plan.md"])
@@ -86,14 +91,15 @@ def test_brief_header_is_at_most_12_lines():
     assert len(run_workers.HEADER.splitlines()) <= 12
 
 
-def test_brief_with_pstack_starts_poteto_mode():
-    assert run_workers.brief(4, "T", "B", pstack=True).startswith("$pstack:poteto-mode\n")
+@pytest.mark.parametrize(("engine", "start"), [("claude", "/pstack:poteto-mode\n"), ("codex", "$pstack:poteto-mode\n")])
+def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
+    assert run_workers.brief(4, "T", "B", True, engine).startswith(start)
 
 
-def test_codex_cmd_uses_fast_mode_sandbox_and_stdin():
+def test_codex_cmd_uses_sandbox_and_stdin_without_fast_mode():
     cmd = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
     assert cmd[:2] == ["codex", "exec"]
-    assert 'service_tier="fast"' in cmd and "workspace-write" in cmd
+    assert not any("service_tier" in arg for arg in cmd) and "workspace-write" in cmd
     assert "sandbox_workspace_write.network_access=true" in cmd
     assert cmd[cmd.index("-C") + 1] == "/w" and cmd[cmd.index("-o") + 1] == "/r.md"
     assert cmd[-1] == "-"
@@ -101,7 +107,8 @@ def test_codex_cmd_uses_fast_mode_sandbox_and_stdin():
 
 def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
     run, calls = fake()
-    line = run_workers.work(2, tmp_path / "pokerlab", pstack=False, dry=True, run=run, start_point="main")
+    line = run_workers.work(2, tmp_path / "pokerlab", pstack=False, dry=True, run=run, start_point="main",
+                            engine="codex")
     assert line.startswith("#2: would run in") and "2-replay-a-hand-pokerkit" in line
     assert not any(c[0] == "git" for c in calls)
 
@@ -132,7 +139,7 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch, ready
 
     monkeypatch.setattr(subprocess, "run", subprocess_run)
     for n in (1, 2):
-        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False, start_point="a" * 40)
+        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False, start_point="a" * 40, engine="codex")
 
     assert [cmd[1] for cmd in calls if cmd[0] == "gh"] == ["issue", "pr"] * 2
     assert len(set(worker_dirs)) == 2
@@ -169,7 +176,7 @@ def test_home_lost_during_fetch_refuses_worker(tmp_path, monkeypatch, capsys, re
 
 def test_closed_issue_is_skipped(tmp_path: Path):
     run, _ = fake(state="CLOSED")
-    line = run_workers.work(3, tmp_path, pstack=False, dry=True, run=run, start_point="main")
+    line = run_workers.work(3, tmp_path, pstack=False, dry=True, run=run, start_point="main", engine="codex")
     assert line == "#3: skipped, issue is CLOSED"
 
 
@@ -375,7 +382,7 @@ def test_lone_worker_rejects_real_staged_file(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     issue = {"state": "OPEN", "title": "Task", "body": "Allowed paths: src/ok.py"}
     with pytest.raises(ValueError) as exc:
-        run_workers.work(1, tmp_path / "repo", False, False, local, start_point=SHA, issue=issue)
+        run_workers.work(1, tmp_path / "repo", False, False, local, start_point=SHA, engine="codex", issue=issue)
     assert repr(unexpected) in str(exc.value)
     assert not any(c[:2] in (["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
 
@@ -422,3 +429,151 @@ def test_runner_uses_shared_kits_registry(runner_hubs, capsys):
     run, calls = fake()
     assert run_workers.main(["--repo", str(hub / "project"), "--dry-run", "1"], run=run) == 1
     assert not calls and str(owner / "agent-kit") in capsys.readouterr().err
+
+
+# --- Claude Code engine ----------------------------------------------------------
+
+CLAUDE_RESULT = {
+    "type": "result", "subtype": "success", "is_error": False, "result": "Changed workers/file.py.",
+    "duration_ms": 900, "num_turns": 42, "total_cost_usd": 3.456, "subagent_stats": {"spawned": 3},
+    "modelUsage": {
+        "claude-opus-5-5": {"inputTokens": 1_000, "outputTokens": 2_000, "cacheReadInputTokens": 300_000,
+                            "cacheCreationInputTokens": 50_000},
+        "claude-haiku-5-5": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 0,
+                             "cacheCreationInputTokens": 0},
+    },
+}
+
+
+def claude_worker(run, reply=CLAUDE_RESULT, returncode=0):
+    """Make `claude -p` print its JSON result on stdout, as Claude Code does."""
+    def subprocess_run(cmd, **kw):
+        done = run(cmd, **kw)
+        if cmd[:2] == ["claude", "-p"]:
+            kw["stdout"].write(json.dumps(reply))
+            done.returncode = returncode
+        return done
+    return subprocess_run
+
+
+def test_build_row_picks_claude_and_the_flag_picks_codex(tmp_path, capsys, ready_claude_home):
+    run, _ = fake()
+    args = ["--repo", str(tmp_path / "repo"), "--dry-run", "1"]
+    assert run_workers.main(args, run=run) == 0
+    line = capsys.readouterr().out
+    assert ": claude -p " in line and "--model opus --effort xhigh" in line
+    assert run_workers.main([*args, "--engine", "codex"], run=run) == 0
+    line = capsys.readouterr().out
+    assert ": codex exec " in line and "service_tier" not in line
+
+
+def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tmp_path, monkeypatch, ready_claude_home):
+    owner = {"CLAUDE_CONFIG_DIR": str(tmp_path / "owner-claude"), "GH_CONFIG_DIR": str(tmp_path / "owner"),
+             "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
+    for key, value in owner.items():
+        monkeypatch.setenv(key, value)
+    run, calls = fake()
+    runs = []
+
+    def checked(cmd, **kw):
+        if cmd[:2] == ["claude", "-p"]:
+            env = kw["env"]
+            assert Path(env["CLAUDE_CONFIG_DIR"]) == ready_claude_home
+            assert Path(env["GH_CONFIG_DIR"]) != Path(owner["GH_CONFIG_DIR"])
+            assert list(Path(env["GH_CONFIG_DIR"]).iterdir()) == []
+            assert not {"GH_TOKEN", "GITHUB_TOKEN"} & env.keys()
+            assert held_slots(ready_claude_home) == 1
+            runs.append(kw)
+        return run(cmd, **kw)
+
+    clock = iter([100.0, 850.0])  # the run's start and end on the launcher's clock
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", claude_worker(checked))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--pstack", "1", "1"]) == 0
+
+    wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
+    cmd = next(c for c in calls if c[:2] == ["claude", "-p"])
+    assert runs[0]["cwd"] == wt
+    assert runs[0]["input"].startswith("/pstack:poteto-mode\n\nRead any documents") and "Issue #1:" in runs[0]["input"]
+    assert {"--strict-mcp-config", "--no-session-persistence"} <= set(cmd)
+    assert cmd[cmd.index("--output-format") + 1] == "json"
+    assert (cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]) == ("opus", "xhigh")
+    excluded = json.loads(cmd[cmd.index("--settings") + 1])["claudeMdExcludes"]
+    for guide in ("CLAUDE.md", "AGENTS.md", ".claude/rules/coordinator.md", "repo-wt/CLAUDE.md"):
+        assert any(fnmatchcase(str(tmp_path / guide), pattern) for pattern in excluded), guide
+    assert not any(fnmatchcase(str(wt / "CLAUDE.md"), pattern) for pattern in excluded)
+
+    assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == "Changed workers/file.py."
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    body = create[create.index("--body") + 1]
+    assert "Worker: claude -p, pstack poteto-mode." in body and body.endswith("Changed workers/file.py.")
+    assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
+        "Worker usage: 12.5 min, 42 turns, 351,010 input tokens (300,000 cache reads), 2,020 output tokens, "
+        "$3.46 estimated cost, 3 subagents."]
+    assert held_slots(ready_claude_home) == 0
+
+
+def test_claude_workers_over_the_cap_wait_for_a_slot(tmp_path, monkeypatch, capsys, ready_claude_home):
+    stack = setup_codex_home.STACK_PATH
+    stack.write_text(stack.read_text().replace("claude_max_workers = 2", "claude_max_workers = 1"))
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
+    both_workers, lock, running, peak = Barrier(2), Lock(), [0], [0]
+
+    def busy(cmd, **kw):
+        if cmd == ["uv", "cache", "dir"]:
+            both_workers.wait(timeout=5)
+        elif cmd[:2] == ["claude", "-p"]:
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            time.sleep(0.2)
+            with lock:
+                running[0] -= 1
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", claude_worker(busy))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1", "2"]) == 0
+    assert peak == [1] and sum(c[:3] == ["gh", "pr", "create"] for c in calls) == 2
+    assert "waiting for a free Claude worker slot" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault", ["login", "pstack", "settings.json"])
+def test_launcher_refuses_unready_claude_home(tmp_path, monkeypatch, capsys, ready_claude_home, fault):
+    break_claude_home(ready_claude_home, fault, monkeypatch)
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    output = capsys.readouterr()
+    message = output.out + output.err
+    assert "workers/setup_claude_home.py" in message
+    assert f"CLAUDE_CONFIG_DIR='{ready_claude_home}' claude auth login" in message
+    assert not calls
+
+
+def test_codex_option_keeps_the_worker_codex_home_check(tmp_path, monkeypatch, capsys, ready_claude_home):
+    (ready_claude_home.parent / "worker home/auth.json").unlink()
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 1
+    output = capsys.readouterr()
+    assert "workers/setup_codex_home.py" in output.err and "codex login" in output.err
+    assert not calls
+
+
+@pytest.mark.parametrize(("returncode", "reply"), [
+    (1, CLAUDE_RESULT), (0, CLAUDE_RESULT | {"is_error": True, "subtype": "error_max_turns"}),
+])
+def test_failed_claude_run_publishes_nothing(tmp_path, monkeypatch, capsys, ready_claude_home, returncode, reply):
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, reply, returncode))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    assert "#1:" in capsys.readouterr().out
+    assert not any(c[:2] in (["git", "add"], ["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
+
+
+def test_usage_line_marks_turns_counted_only_for_the_last_result(tmp_path):
+    raw, result = tmp_path / "1.json", tmp_path / "1.result.md"
+    raw.write_text(json.dumps(CLAUDE_RESULT | {"result_index": 2, "result": "Report."}))
+    line = run_workers.claude_result(raw, result, 90.0)
+    assert line.startswith("Worker usage: 1.5 min, 42 turns in the last of 3 results, 351,010 input tokens")
+    assert result.read_text() == "Report."

@@ -109,9 +109,10 @@ enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_mer
 
 [[rule]]
 id = "worker-codex-home"
-source = "2026-12-05 #22 isolated worker plugins and guard rules from personal sessions. #25 found the worker home lacked build pins and dispatch skipped readiness checks."
+source = "2026-12-05 #22 isolated worker plugins and guard rules from personal sessions. #25 found the worker home lacked build pins and dispatch skipped readiness checks. 2026-12-09 #57 gave Claude Code workers the same separate, checked home."
 enforced_by = [
     "workers/setup_codex_home.py", "workers/test_setup_codex_home.py",
+    "workers/setup_claude_home.py", "workers/test_setup_claude_home.py",
     "workers/run_workers.py", "workers/test_run_workers.py",
     "workers/autopilot.py", "workers/test_autopilot.py",
     "checks/stack_check.py", "checks/test_stack_check.py",
