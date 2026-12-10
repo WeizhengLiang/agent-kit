@@ -94,7 +94,7 @@ if args[:2] in (["repo", "create"], ["repo", "edit"], ["label", "create"]) or "P
 @pytest.fixture
 def kit(tmp_path):
     kit = tmp_path / "production/agent-kit"
-    for name in ("workers", "templates", "skills"):
+    for name in ("workers", "templates", "skills", "hooks"):
         shutil.copytree(KIT / name, kit / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
     return kit
 
@@ -133,11 +133,19 @@ os.execlp("git", "git", "receive-pack", root / "remote.git")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
     claude = tmp_path / "claude"
     claude.write_text("""#!/usr/bin/env python3
-import sys
+import json, os, sys
 from pathlib import Path
+if os.environ.get("CLAUDE_CONFIG_DIR"):  # the worker Claude home is ready
+    if sys.argv[1:] == ["auth", "status", "--json"]:
+        print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}))
+        sys.exit()
+    assert sys.argv[1:] == ["plugin", "list", "--json"]
+    print(json.dumps([{"id": "pstack@cursor-plugins", "enabled": True, "version": "1.2.3"}]))
+    sys.exit()
 assert sys.argv[1:] == ["plugin", "list", "--json"]
 print((Path.cwd() / "plugins.json").read_text() if Path("plugins.json").exists() else "[]")
 """)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     claude.chmod(0o755)
     codex = tmp_path / "codex"
     codex.write_text("""#!/usr/bin/env python3
@@ -467,6 +475,16 @@ def test_adopt_preserves_files_and_remembers_sibling_clones(offline, capsys):
     shutil.rmtree(other)
     assert run(hub, "--check") == 1
     assert any("FAIL" in s and "other/second" in s and "clone" in s for s in capsys.readouterr().out.splitlines())
+
+
+def test_check_requires_the_worker_claude_home(offline, ready_worker_home, capsys):
+    hub = offline
+    assert run(hub, "--repo", "team/product") == 0
+    assert run(hub, "--check") == 0
+    (ready_worker_home.parent / "claude worker home/settings.json").write_text("{}")
+    capsys.readouterr()
+    assert run(hub, "--check") == 1
+    assert any("FAIL" in line and "Claude home" in line for line in capsys.readouterr().out.splitlines())
 
 
 def test_check_reports_independent_failures_and_only_creates_missing_labels(offline, ready_worker_home, capsys):

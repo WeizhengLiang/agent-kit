@@ -7,6 +7,7 @@ plugins, skills and rules stay out of worker runs.
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -31,8 +32,14 @@ RULE = Path("rules/pstack-models.md")
 TEMPLATE = KIT / "templates/claude-workers/pstack-models.md"
 GUARD = KIT / "hooks/codex-guard.rules"
 ENTRIES = (".claude.json", "settings.json", "rules", "plugins", "skills", "slots")
-CLI_TIMEOUT = 120
 SLOT_POLL_S = 5.0
+# What `claude auth status` reports for the worker home's own subscription login.
+LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
+# Variables that would replace that login with other credentials or another provider.
+AUTH_OVERRIDES = re.compile(r"ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE\w*(TOKEN|KEY|OAUTH|AUTH|CREDS)")
+# Credential stores under ~ that a worker must not read. The login keychain holds the gh token.
+SECRET_DIRS = (".ssh", ".config/gh", "Library/Keychains", *stack_home.PERSONAL_HOMES)
+SECRET_FILES = (".git-credentials", ".netrc", ".claude.json")
 SANDBOX = {
     "enabled": True,
     "failIfUnavailable": True,
@@ -43,7 +50,7 @@ SANDBOX = {
 
 
 def worker_home(stack: dict | None = None) -> Path:
-    return stack_home.worker_home(stack, "worker_claude_home", ".claude", ENTRIES)
+    return stack_home.worker_home(stack, "worker_claude_home", ENTRIES)
 
 
 def max_workers(stack: dict) -> int:
@@ -51,6 +58,13 @@ def max_workers(stack: dict) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("claude_max_workers must be a positive integer")
     return value
+
+
+def environ(home: Path) -> dict[str, str]:
+    """The environment of a claude command in the worker home. Only the home's own login applies."""
+    env = {key: value for key, value in os.environ.items() if not AUTH_OVERRIDES.match(key)}
+    env["CLAUDE_CONFIG_DIR"] = str(home)
+    return env
 
 
 def guard_denies() -> list[str]:
@@ -61,30 +75,41 @@ def guard_denies() -> list[str]:
             for rule in (f"Bash({prefix})", f"Bash({prefix} *)")]
 
 
-def policy() -> dict:
-    """Settings the kit owns in the worker home. Workers run Bash in the sandbox without prompts."""
+def read_denies(stack: dict) -> list[str]:
+    """Read rules cover Claude's file tools and the Bash sandbox alike."""
+    other = [f"/{stack_home.worker_home(stack)}"] if "worker_codex_home" in stack else []
+    return ([f"Read({folder}/**)" for folder in [*(f"~/{name}" for name in SECRET_DIRS), *other]]
+            + [f"Read(~/{name})" for name in SECRET_FILES])
+
+
+def policy(stack: dict) -> dict:
+    """Settings the kit owns in the worker home. Workers run Bash in the sandbox without prompts.
+
+    The run adds the uv cache and the worktree with --add-dir, so the home grants no other directory.
+    """
     return {
         "sandbox": SANDBOX,
-        "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"], "deny": guard_denies()},
+        "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"],
+                        "deny": guard_denies() + read_denies(stack)},
         "autoMemoryEnabled": False,
     }
 
 
-def claude_cli(home: Path, *args: str, check: bool = True, timeout: float = CLI_TIMEOUT) -> str:
-    result = subprocess.run(["claude", *args], cwd=home, env=dict(os.environ, CLAUDE_CONFIG_DIR=str(home)),
-                            check=check, capture_output=True, text=True, timeout=min(CLI_TIMEOUT, timeout))
+def claude_cli(home: Path, *args: str, check: bool = True, deadline: float = math.inf) -> str:
+    result = subprocess.run(["claude", *args], cwd=home, env=environ(home), check=check,
+                            capture_output=True, text=True, timeout=stack_home.budget(deadline))
     return result.stdout
 
 
-def check_plugins(home: Path, version: str, timeout: float = CLI_TIMEOUT) -> list[str]:
+def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[str]:
     try:
-        plugins = json.loads(claude_cli(home, "plugin", "list", "--json", timeout=timeout))
+        plugins = json.loads(claude_cli(home, "plugin", "list", "--json", deadline=deadline))
         enabled = {p["id"]: p.get("version") for p in plugins if p.get("enabled")}
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError, ValueError) as exc:
         return [f"pstack: cannot check installation in {home}: {exc}"]
     problems = [] if enabled.get(PSTACK) == version else [
         f"pstack: pinned {version}, active in {home}: {enabled.get(PSTACK) or 'none'}"]
-    problems += [f"plugin {name} is enabled; the worker home holds only pstack"
+    problems += [f"plugin {name} is enabled in {home}; the worker home holds only pstack"
                  for name in sorted(enabled) if name != PSTACK and not name.endswith("@builtin")]
     skills = home / "skills"
     if skills.is_dir() and any(skills.iterdir()):
@@ -92,13 +117,11 @@ def check_plugins(home: Path, version: str, timeout: float = CLI_TIMEOUT) -> lis
     return problems
 
 
-def check_files(home: Path) -> list[str]:
-    problems, expected = [], policy()
+def check_files(home: Path, stack: dict) -> list[str]:
+    problems, expected = [], policy(stack)
     try:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
         current = {key: settings.get(key) for key in expected}
-        current["permissions"] = {key: value for key, value in (current["permissions"] or {}).items()
-                                  if key != "additionalDirectories"}
         if current != expected:
             problems.append(f"{home / 'settings.json'}: sandbox and permission settings differ from the kit")
     except (OSError, ValueError, AttributeError) as exc:
@@ -111,21 +134,25 @@ def check_files(home: Path) -> list[str]:
     return problems
 
 
-def check_login(home: Path, timeout: float = CLI_TIMEOUT) -> list[str]:
+def check_login(home: Path, deadline: float = math.inf) -> list[str]:
     try:
-        status = json.loads(claude_cli(home, "auth", "status", "--json", check=False, timeout=timeout))
-        if status.get("loggedIn") is True:
-            return []
+        status = json.loads(claude_cli(home, "auth", "status", "--json", check=False, deadline=deadline))
+        found = {key: status.get(key) for key in LOGIN}
     except (OSError, subprocess.SubprocessError, AttributeError, ValueError) as exc:
         return [f"cannot check the login in {home}: {exc}"]
-    return [f"not logged in to {home}"]
+    if found == LOGIN:
+        return []
+    if found["loggedIn"] is not True:
+        return [f"not logged in to {home}"]
+    return [f"{home} must use its own claude.ai login, not authMethod {found['authMethod']} "
+            f"with apiProvider {found['apiProvider']}"]
 
 
 def login_command(home: Path) -> str:
     return f"CLAUDE_CONFIG_DIR={shlex.quote(str(home))} claude auth login"
 
 
-def require_ready_home(*, timeout: float = CLI_TIMEOUT) -> Path:
+def require_ready_home(*, deadline: float = math.inf) -> Path:
     setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_claude_home.py"
     try:
         stack = stack_home.load_stack()
@@ -136,7 +163,7 @@ def require_ready_home(*, timeout: float = CLI_TIMEOUT) -> Path:
         if not home.is_dir():
             raise ValueError(f"missing {home}")
         version = stack_home.pinned_row(stack, tool="pstack", kind="plugin")["version"]
-        problems = check_files(home) + check_plugins(home, version, timeout) + check_login(home, timeout)
+        problems = check_files(home, stack) + check_plugins(home, version, deadline) + check_login(home, deadline)
         if problems:
             raise ValueError("\n".join(problems))
     except (OSError, KeyError, ValueError) as exc:
@@ -189,7 +216,6 @@ def prepare(stack: dict) -> Path:
     source, ref, version = row["source"], row["marketplace_ref"], row["version"]
     if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{40}", ref):
         raise ValueError("pstack marketplace_ref must be a 40-character commit SHA")
-    uv_cache = subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip()
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
@@ -211,8 +237,7 @@ def prepare(stack: dict) -> Path:
     write_atomic(home / RULE, TEMPLATE.read_bytes())
     path = home / "settings.json"
     settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    settings |= policy()
-    settings["permissions"]["additionalDirectories"] = [uv_cache]
+    settings |= policy(stack)
     write_atomic(path, (json.dumps(settings, indent=2) + "\n").encode())
     return home
 

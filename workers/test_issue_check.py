@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+import run_workers
+
 SCRIPT = Path(__file__).with_name("issue_check.py")
 BODY = """### Goal
 Read input.
@@ -90,3 +92,15 @@ def test_warns_only_for_overlapping_active_work(check, tmp_path):
     out = result.stdout + result.stderr
     assert "#6" in out and "#8" in out and "warn" in out.lower()
     assert not any(f"#{n}" in out for n in [5, 7, 9])
+
+
+def test_warns_for_a_running_claude_build(check, tmp_path):
+    wt = tmp_path / "local hub/project-wt/8-report"
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    subprocess.run(["git", "-C", str(wt), "remote", "add", "origin", "git@github.com:org/project.git"], check=True)
+    command = run_workers.claude_cmd(wt, wt.parent / "logs/8.result.md", "/cache/uv")
+    (tmp_path / "processes").write_text(" ".join(["/usr/local/bin/claude", *command[1:]]) + "\n")
+    (tmp_path / "issue").write_text(json.dumps([{"number": 8, "body": "Allowed paths: tests/test_x.py"}]))
+    result = check(BODY)
+    assert result.returncode == 0, result.stderr
+    assert "#8" in result.stdout and "warn" in result.stdout.lower()

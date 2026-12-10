@@ -9,8 +9,9 @@ Use *, ?, and bracket classes within a name, and ** for recursive directory matc
 
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
-engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on), with at most
-claude_max_workers runs at once across all hubs. Codex runs `codex exec` (workspace-write sandbox, network on).
+engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
+only), with at most claude_max_workers runs at once across all hubs. A launch takes its run slot before it
+creates the worktree. Codex runs `codex exec` (workspace-write sandbox, network on).
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
 """
@@ -77,8 +78,8 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     ]
 
 
-def claude_cmd(worktree: Path, *_: object) -> list[str]:
-    """The worker home's settings hold the sandbox and the uv cache. The run adds only the hub exclusions."""
+def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
+    """The worker home's settings hold the sandbox and permissions. The checkout supplies no settings."""
     row = codex_home.engine_row(codex_home.load_stack(), "claude-code")
     hub_guides = [f"{folder}/{name}" for folder in worktree.parents if folder != folder.parent
                   for name in INHERITED_GUIDES]
@@ -89,15 +90,27 @@ def claude_cmd(worktree: Path, *_: object) -> list[str]:
         "--output-format", "json",
         "--model", row["model"],
         "--effort", row["effort"],
+        # Project and local settings could turn the sandbox off or add hooks, so load only the home's.
+        "--setting-sources", "user",
         "--settings", json.dumps({"claudeMdExcludes": hub_guides}),
+        "--add-dir", uv_cache,
+        # With CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, this loads the repository's own CLAUDE.md,
+        # which user-only setting sources would skip.
+        "--add-dir", str(worktree),
+        # workers/issue_check.py finds a running build by this worktree path.
+        "--name", str(worktree),
     ]
+
+
+def claude_environ(home: Path) -> dict[str, str]:
+    return dict(claude_home.environ(home), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="1")
 
 
 @dataclass(frozen=True)
 class Engine:
     tool: str  # the stack.toml tool of its build row
     label: str  # how commit messages and PR bodies name the run
-    home_var: str  # points the CLI at its worker home
+    environ: Callable[[Path], dict[str, str]]  # the process environment for a run in this worker home
     pstack: str  # starts a brief in poteto-mode
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
@@ -106,9 +119,9 @@ class Engine:
 
 
 ENGINES = {
-    "claude": Engine("claude-code", "claude -p", "CLAUDE_CONFIG_DIR", "/pstack:poteto-mode\n\n",
+    "claude": Engine("claude-code", "claude -p", claude_environ, "/pstack:poteto-mode\n\n",
                      claude_home.require_ready_home, claude_home.slot, claude_cmd, json=True),
-    "codex": Engine("codex", "codex exec", "CODEX_HOME", "$pstack:poteto-mode\n\n",
+    "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
                     codex_home.require_ready_home, lambda: nullcontext(()), codex_cmd, json=False),
 }
 
@@ -126,6 +139,18 @@ def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
     return ENGINES[engine].pstack + text if pstack else text
 
 
+def claude_report(output: str) -> dict:
+    """Parse the JSON result that `claude -p` prints. Raise ValueError unless the run succeeded.
+
+    Claude can exit 0 with is_error set, for example after its turn limit, so the exit status alone
+    does not show success.
+    """
+    data = json.loads(output)
+    if not isinstance(data, dict) or data.get("is_error") or not isinstance(data.get("result"), str):
+        raise ValueError("claude returned no successful result")
+    return data
+
+
 def claude_result(raw: Path, result: Path, seconds: float) -> str:
     """Save the worker report from Claude's JSON result. Return the PR's usage line.
 
@@ -133,9 +158,10 @@ def claude_result(raw: Path, result: Path, seconds: float) -> str:
     holds duration_ms, num_turns and usage for its own part only, so the line takes the run's wall
     time, and tokens from modelUsage, which covers the whole session like total_cost_usd.
     """
-    data = json.loads(raw.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("is_error") or not isinstance(data.get("result"), str):
-        raise ValueError(f"claude returned no successful result, see {raw}")
+    try:
+        data = claude_report(raw.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{exc}, see {raw}") from exc
     result.write_text(data["result"], encoding="utf-8")
     models = list((data.get("modelUsage") or {}).values())
     cached = sum(m.get("cacheReadInputTokens", 0) for m in models)
@@ -155,9 +181,10 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 
 def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
+    """Check the worker home and return the run's environment, with no GitHub login."""
     spec = ENGINES[engine]
-    env = dict(os.environ, GH_CONFIG_DIR=str(gh_config))
-    env[spec.home_var] = str(spec.ready())
+    env = spec.environ(spec.ready())
+    env["GH_CONFIG_DIR"] = str(gh_config)
     for key in TOKEN_VARS:
         env.pop(key, None)
     return env
@@ -290,15 +317,16 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
-    with TemporaryDirectory(prefix="worker-gh-") as gh_config:
+    # Wait for a run slot before creating the branch and worktree, so a launch that ends in the queue
+    # leaves nothing behind. Check the home again after the wait: it can change while this launch waits.
+    with TemporaryDirectory(prefix="worker-gh-") as gh_config, spec.slot() as fds:
         env = worker_env(gh_config, engine)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
         text = brief(n, issue["title"], issue["body"], pstack, engine)
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
-              raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout,
-              spec.slot() as fds):
+              raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
             started = monotonic()
             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
                                   stderr=subprocess.STDOUT if stdout is out else out,

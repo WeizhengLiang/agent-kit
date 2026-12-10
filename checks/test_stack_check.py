@@ -390,6 +390,33 @@ def test_installed_checks_enabled_pstack_in_configured_home(tmp_path, monkeypatc
         assert "pstack" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("claude_plugins", "result"), [
+    ([], 1), ([("0.15.51", False)], 1), ([("0.15.51", True), ("other@market", True)], 1), ([("0.15.51", True)], 0),
+])
+def test_installed_checks_pstack_in_the_claude_worker_home(tmp_path, monkeypatch, capsys, claude_plugins, result):
+    codex_home, claude_home = tmp_path / "codex workers", tmp_path / "claude workers"
+    codex_home.mkdir()
+    claude_home.mkdir()
+    path = kit(tmp_path, [cli_row(), pstack_row()])
+    path.write_text(f'worker_codex_home = "{codex_home}"\nworker_claude_home = "{claude_home}"\n' + path.read_text())
+
+    def run(cmd, **kw):
+        if cmd == ["codex", "--version"]:
+            out = "codex-cli 1.2.3"
+        elif cmd[:3] == ["codex", "plugin", "list"]:
+            out = json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "version": "0.15.51",
+                                             "enabled": True}]})
+        else:
+            assert cmd[:3] == ["claude", "plugin", "list"] and kw["env"]["CLAUDE_CONFIG_DIR"] == str(claude_home)
+            out = json.dumps([{"id": "pstack@cursor-plugins" if version[0].isdigit() else version,
+                               "version": version, "enabled": on} for version, on in claude_plugins])
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert stack_check.main([str(path), "--installed"]) == result
+    if result:
+        assert str(claude_home) in capsys.readouterr().out
+
+
 def test_installer_template_is_allowed_only_at_its_source_path(tmp_path):
     path = tmp_path / "templates/hub/CLAUDE.md"
     path.parent.mkdir(parents=True)

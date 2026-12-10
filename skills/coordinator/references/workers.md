@@ -12,6 +12,7 @@ Codex runs without fast mode, to save the limit of the Plus plan.
    The launcher gives each worker a worktree, an empty `GH_CONFIG_DIR`, and the worker home of its engine.
    It refuses to start a worker when that home is not ready. It then prints the setup and login commands.
    At most `claude_max_workers` kit-started Claude runs go at once across all hubs. Other Claude runs wait for a slot.
+   A Claude launch takes its slot before it creates the worktree, and checks the home again after the wait.
    Never copy credentials. The launcher publishes the PR using the coordinator's access.
 4. Record the PID and log path. Read each worker report and the `Worker usage` line in its PR before deciding the outcome.
 
@@ -37,9 +38,23 @@ cd "$kit" && uv run python workers/setup_codex_home.py
 ```
 
 Each setup prints a one-time login command. Give it to the owner, for example `CLAUDE_CONFIG_DIR=~/.claude-workers claude auth login`.
+The two worker homes must be separate from each other and from the owner's `~/.claude` and `~/.codex`.
+`new_hub.py --check` and `stack_check.py --installed` check both homes.
+
 The Claude home holds only the pinned pstack, the pstack model rule and the worker settings.
 The model rule comes from `templates/claude-workers/pstack-models.md`.
+The home must use its own claude.ai login. The kit removes API keys and other login overrides from every Claude run.
 The settings run Bash in the sandbox with network access and without permission prompts.
-Sandboxed commands can write only to the worktree and the uv cache.
+Sandboxed commands can write only to the worktree and the uv cache. The run grants both with `--add-dir`.
+The home settings grant no other directory.
 The settings deny the commands that `hooks/codex-guard.rules` forbids.
-Each Claude run excludes the hub's `CLAUDE.md` and the other instruction files above the worktree.
+They also deny reads of credential stores to Bash and to Claude's file tools:
+`~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, the login keychain (`~/Library/Keychains`),
+the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
+The keychain rule matters because `gh` keeps its token there.
+Each Claude run loads only the home's settings (`--setting-sources user`).
+A checkout's `.claude/settings.json` therefore cannot turn the sandbox off or add hooks.
+The run loads the repository's own `CLAUDE.md`. It excludes the hub's `CLAUDE.md` and the other instruction files above the worktree.
+The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as active work.
+
+The Codex home must not set `service_tier`, so Codex workers never use fast mode. Setup removes the key.

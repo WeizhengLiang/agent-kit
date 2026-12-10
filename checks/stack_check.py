@@ -2,7 +2,7 @@
 
 Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
 Exit 0 when clean. Exit 1 and print one line per problem otherwise.
---installed checks CLI versions, the active pstack version and the worker Codex home's build settings.
+--installed checks CLI versions, pstack in both worker homes and the worker Codex home's build settings.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 import setup_claude_home
-from setup_codex_home import BUILD_JOBS, MODEL_KEYS, check_model_pins, check_pstack, worker_home
+from setup_codex_home import BUILD_JOBS, MODEL_KEYS, check_config, check_pstack, worker_home
 
 SCHEMA = 1
 # Each worker engine's build row pins its model settings. The keys follow each CLI's own names.
@@ -208,16 +208,19 @@ def _is_code(path: Path) -> bool:
         return handle.read(2) == b"#!"
 
 
-def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None) -> list[str]:
+def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None,
+                    claude_home: Path | None = None) -> list[str]:
     home = home or worker_home()
     run = run or partial(_run, home=home)
     problems: list[str] = []
     for row in rows:
         if row.get("kind") == "plugin" and row.get("tool") == "pstack":
             problems.extend(check_pstack(home, row["version"]))
+            if claude_home:
+                problems.extend(setup_claude_home.check_plugins(claude_home, row["version"]))
             continue
         if row.get("job") in BUILD_JOBS and row.get("tool") == "codex" and row.get("kind") == "cli":
-            problems.extend(check_model_pins(home, row))
+            problems.extend(check_config(home, row))
         cmd = row.get("version_cmd")
         if row.get("kind") != "cli" or not isinstance(cmd, str):
             continue
@@ -256,7 +259,8 @@ def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
     problems = check_rows(data) + check_tree(args.path.resolve().parent, rows)
     if args.installed and not problems:
         home = worker_home(data) if "worker_codex_home" in data else worker_home()
-        problems += check_installed(rows, run, home)
+        claude_home = setup_claude_home.worker_home(data) if "worker_claude_home" in data else None
+        problems += check_installed(rows, run, home, claude_home)
     for problem in problems:
         print(f"stack_check: {problem}")
     if problems:

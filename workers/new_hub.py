@@ -17,8 +17,9 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import setup_codex_home
+    from . import setup_claude_home, setup_codex_home
 else:
+    import setup_claude_home
     import setup_codex_home
 
 FIX_LABELS = ("autopilot-fix-1", "autopilot-fix-2")
@@ -692,8 +693,11 @@ def check_hub(hub, create_labels):
                 raise ValueError(f"declare {repo} in {hub / 'hub.toml'} before running it")
     for repo, check in repos.items():
         check_repo(report, hub, repo, check, create_labels)
-    with report.item("worker Codex home"):
-        setup_codex_home.require_ready_home()
+    # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
+    # Codex by default, so both worker homes must be ready.
+    for name, home in (("worker Claude home", setup_claude_home), ("worker Codex home", setup_codex_home)):
+        with report.item(name):
+            home.require_ready_home()
     check_claude_pstack(hub)
     if not links_to(user_skill_link(), NEW_PROJECT):
         print("WARN /new-project: ~/.claude/skills/new-project should link to this kit's skills/new-project "

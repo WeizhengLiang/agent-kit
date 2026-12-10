@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -20,12 +21,10 @@ def write_test_stack(directory, default="codex"):
     claude = directory / "claude worker home"
     (claude / "rules").mkdir(parents=True)
     (claude / setup_claude_home.RULE).write_bytes(setup_claude_home.TEMPLATE.read_bytes())
-    settings = setup_claude_home.policy()
-    settings["permissions"]["additionalDirectories"] = ["/tmp/uv-cache"]
-    (claude / "settings.json").write_text(json.dumps(settings))
     jobs = {"codex": "build", "claude": "build-option"} if default == "codex" else {
         "codex": "build-option", "claude": "build"}
-    (directory / "stack.toml").write_text(f'''worker_codex_home = "{home}"
+    stack = directory / "stack.toml"
+    stack.write_text(f'''worker_codex_home = "{home}"
 worker_claude_home = "{claude}"
 claude_max_workers = 2
 [[row]]
@@ -45,6 +44,8 @@ tool = "pstack"
 kind = "plugin"
 version = "1.2.3"
 ''')
+    policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
+    (claude / "settings.json").write_text(json.dumps(policy))
     return home
 
 
@@ -53,15 +54,15 @@ def use_test_stack(directory, monkeypatch):
     codex_home, claude_home = directory / "worker home", directory / "claude worker home"
     monkeypatch.setattr(setup, "STACK_PATH", directory / "stack.toml")
 
-    def plugins(home, *args, timeout):
+    def plugins(home, *args, deadline=math.inf):
         assert home == codex_home and args == ("list", "--marketplace", "cursor-plugins")
         return {"installed": [{"pluginId": setup.PSTACK, "enabled": True, "version": "1.2.3"}]}
     monkeypatch.setattr(setup, "codex_plugin", plugins)
 
-    def claude(home, *args, check=True, timeout=None):
+    def claude(home, *args, check=True, deadline=math.inf):
         assert home == claude_home
         if args == ("auth", "status", "--json"):
-            return json.dumps({"loggedIn": True})
+            return json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"})
         assert args == ("plugin", "list", "--json")
         return json.dumps([{"id": setup.PSTACK, "version": "1.2.3", "enabled": True},
                            {"id": "cc-plugin-verbs@builtin", "version": "unknown", "enabled": True}])
@@ -104,6 +105,35 @@ def test_rejects_expanded_path_overlapping_owner(tmp_path, monkeypatch, configur
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(ValueError, match="must be separate from"):
         setup.worker_home({"worker_codex_home": configured})
+
+
+@pytest.mark.parametrize(("key", "configured"), [
+    ("worker_codex_home", "~/.claude"), ("worker_codex_home", "~/.claude/codex-workers"),
+    ("worker_claude_home", "~/.codex"), ("worker_claude_home", "~/.codex/claude-workers"),
+])
+def test_worker_home_stays_out_of_the_other_personal_home(tmp_path, monkeypatch, key, configured):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = setup.worker_home if key == "worker_codex_home" else setup_claude_home.worker_home
+    with pytest.raises(ValueError, match=f"{key} must be separate from"):
+        home({key: configured})
+
+
+@pytest.mark.parametrize(("codex", "claude"), [
+    ("~/workers", "~/workers"), ("~/workers", "~/workers/claude"), ("~/workers/codex", "~/workers"),
+])
+def test_worker_homes_stay_apart(tmp_path, monkeypatch, codex, claude):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stack = {"worker_codex_home": codex, "worker_claude_home": claude}
+    for key, home in (("worker_codex_home", setup.worker_home), ("worker_claude_home", setup_claude_home.worker_home)):
+        with pytest.raises(ValueError, match=f"{key} must be separate from"):
+            home(stack)
+
+
+def test_fast_tier_in_the_worker_config_is_refused(ready_worker_home):
+    config = ready_worker_home / "config.toml"
+    config.write_text('service_tier = "fast"\n' + config.read_text())
+    with pytest.raises(setup.HomeNotReady, match="service_tier"):
+        setup.require_ready_home()
 
 
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
@@ -236,6 +266,12 @@ version = "1.2.3"
     assert any(c[:4] == ["codex", "plugin", "marketplace", "add"] and source in c and
                c[c.index("--ref") + 1] == ref for c in calls)
     assert any(c[:4] == ["codex", "plugin", "add", "pstack@cursor-plugins"] for c in calls)
+
+    config = home / "config.toml"
+    config.write_text('service_tier = "fast"\n' + config.read_text())
+    assert setup.main(["--stack", str(stack)]) == 0
+    capsys.readouterr()
+    assert "service_tier" not in tomllib.loads(config.read_text())
 
     calls.clear()
     manifest.write_text(json.dumps({"version": "1.2.4"}))

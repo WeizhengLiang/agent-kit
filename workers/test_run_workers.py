@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -17,8 +18,9 @@ from test_new_hub import runner_hubs, write_inventory
 
 sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
+import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
-from test_setup_claude_home import break_claude_home, held_slots, ready_claude_home
+from test_setup_claude_home import AUTH_OVERRIDES, break_claude_home, held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
@@ -469,7 +471,7 @@ def test_build_row_picks_claude_and_the_flag_picks_codex(tmp_path, capsys, ready
 
 def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tmp_path, monkeypatch, ready_claude_home):
     owner = {"CLAUDE_CONFIG_DIR": str(tmp_path / "owner-claude"), "GH_CONFIG_DIR": str(tmp_path / "owner"),
-             "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github"}
+             "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github", **AUTH_OVERRIDES}
     for key, value in owner.items():
         monkeypatch.setenv(key, value)
     run, calls = fake()
@@ -481,7 +483,8 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
             assert Path(env["CLAUDE_CONFIG_DIR"]) == ready_claude_home
             assert Path(env["GH_CONFIG_DIR"]) != Path(owner["GH_CONFIG_DIR"])
             assert list(Path(env["GH_CONFIG_DIR"]).iterdir()) == []
-            assert not {"GH_TOKEN", "GITHUB_TOKEN"} & env.keys()
+            assert not {"GH_TOKEN", "GITHUB_TOKEN", *AUTH_OVERRIDES} & env.keys()
+            assert env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] == "1"
             assert held_slots(ready_claude_home) == 1
             runs.append(kw)
         return run(cmd, **kw)
@@ -496,6 +499,9 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
     assert runs[0]["cwd"] == wt
     assert runs[0]["input"].startswith("/pstack:poteto-mode\n\nRead any documents") and "Issue #1:" in runs[0]["input"]
     assert {"--strict-mcp-config", "--no-session-persistence"} <= set(cmd)
+    assert cmd[cmd.index("--setting-sources") + 1] == "user"  # no project or local settings from the checkout
+    assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"] == ["/tmp/uv-cache", str(wt)]
+    assert cmd[cmd.index("--name") + 1] == str(wt)
     assert cmd[cmd.index("--output-format") + 1] == "json"
     assert (cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]) == ("opus", "xhigh")
     excluded = json.loads(cmd[cmd.index("--settings") + 1])["claudeMdExcludes"]
@@ -535,6 +541,47 @@ def test_claude_workers_over_the_cap_wait_for_a_slot(tmp_path, monkeypatch, caps
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1", "2"]) == 0
     assert peak == [1] and sum(c[:3] == ["gh", "pr", "create"] for c in calls) == 2
     assert "waiting for a free Claude worker slot" in capsys.readouterr().err
+
+
+def hold_every_slot(home):
+    folder = home / "slots"
+    folder.mkdir(exist_ok=True)
+    fds = [os.open(folder / f"{index}.lock", os.O_RDWR | os.O_CREAT) for index in range(2)]
+    for fd in fds:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fds
+
+
+def test_claude_launch_takes_a_slot_before_it_creates_the_worktree(tmp_path, monkeypatch, capsys, ready_claude_home):
+    held = hold_every_slot(ready_claude_home)
+
+    def run_ends(seconds):
+        raise TimeoutError("the run ended while this launch waited")
+    monkeypatch.setattr(setup_claude_home, "sleep", run_ends)
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    try:
+        assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert "#1: failed" in capsys.readouterr().out
+    assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
+
+
+def test_claude_launch_checks_the_home_again_after_waiting_for_a_slot(tmp_path, monkeypatch, capsys, ready_claude_home):
+    held = hold_every_slot(ready_claude_home)
+
+    def other_run_ends(seconds):
+        break_claude_home(ready_claude_home, "settings.json", monkeypatch)
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", other_run_ends)
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    assert "Worker Claude home is not ready" in capsys.readouterr().out
+    assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
 
 
 @pytest.mark.parametrize("fault", ["login", "pstack", "settings.json"])

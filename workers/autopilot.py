@@ -42,10 +42,13 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyErro
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
 
 
-def require_homes(*engines, timeout=math.inf):
-    """Refuse to work unless the worker home of every engine in use is ready."""
+def require_homes(*engines):
+    """Refuse to work unless the worker home of every engine in use is ready.
+
+    Every check shares the run's deadline, so together they never keep the run past --hours.
+    """
     for engine in dict.fromkeys(engines):
-        launcher.ENGINES[engine].ready(timeout=timeout)
+        launcher.ENGINES[engine].ready(deadline=DEADLINE.get())
 
 
 def remaining():
@@ -278,8 +281,10 @@ class Job:
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
             diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
+            # The PR's checkout must not supply settings or hooks, so load only the worker home's.
             cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
-                   "--tools", "Read,Grep,Glob", "--output-format", "json", "--json-schema", schema]
+                   "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
+                   "--json-schema", schema]
             input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
         else:
             # The pinned Codex CLI makes --base and a positional prompt mutually exclusive.
@@ -291,20 +296,21 @@ class Job:
                    "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
                    "-o", str(result)]
             input_args = {"stdin": subprocess.DEVNULL}
-        _, current = self.live()
-        if INVALID_REVIEW_LABELS[-1] in tags(current):
-            raise Stale("two invalid reviews already recorded")
-        env = launcher.worker_env(scratch / "gh", self.reviewer)
-        try:
-            with launcher.ENGINES[self.reviewer].slot() as fds:
+        with launcher.ENGINES[self.reviewer].slot() as fds:
+            # The home and the PR can change while the review waits for a slot.
+            env = launcher.worker_env(scratch / "gh", self.reviewer)
+            _, current = self.live()
+            if INVALID_REVIEW_LABELS[-1] in tags(current):
+                raise Stale("two invalid reviews already recorded")
+            try:
                 completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
-            raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
-            print(raw, flush=True)
-            return parse_review(raw, self.reviewer)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
-                self.escalate(INVALID_REVIEW_LABELS)
-            raise
+                raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
+                print(raw, flush=True)
+                return parse_review(raw, self.reviewer)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
+                    self.escalate(INVALID_REVIEW_LABELS)
+                raise
 
     def escalate(self, rounds):
         issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
@@ -327,7 +333,8 @@ class Job:
 
     @contextmanager
     def fix_round(self):
-        label = self.record_attempt(FIX_LABELS)  # reserve the fix even if its worker crashes
+        # Revalidate the PR and reserve the fix right before the engine starts, even if it then crashes.
+        label = self.record_attempt(FIX_LABELS)
         try:
             yield label
         except Exception:
@@ -353,37 +360,39 @@ class Job:
             else:
                 baseline = run(["git", "write-tree"], cwd=wt).stdout.strip()
 
-        env = launcher.worker_env(scratch / "gh", self.engine)
         engine = launcher.ENGINES[self.engine]
-        with self.fix_round() as label:
-            prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
-            prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
-            cache = run(["uv", "cache", "dir"]).stdout.strip()
-            cmd = engine.command(wt, scratch / "fix.md", cache)
-            with engine.slot() as fds:
-                run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
-            self.live()
-            branch = self.pr["headRefName"]
-            if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
-                    run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
-                raise ValueError("worker changed branch or committed")
-            if conflict:
-                if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.pr["baseRefOid"]:
-                    raise ValueError("merge parent changed")
-                if launcher._changed_paths(wt, run, "--diff-filter=U"):
-                    raise ValueError("worker left unresolved conflicts in the index")
-            run(["git", "add", "-A"], cwd=wt)
-            staged = launcher._changed_paths(wt, run, "--cached", baseline)
-            launcher._check_changed_paths(staged, allowed)
-            if not staged and not conflict:
-                raise ValueError("fix worker made no changes")
-            run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}"], cwd=wt)
-            commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
-            launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
-            self.live()
-            run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
-            self.pr["headRefOid"] = commit
-            self.record("push", f"{label} {commit}")
+        prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
+        prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
+        cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
+        # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
+        with engine.slot() as fds:
+            env = launcher.worker_env(scratch / "gh", self.engine)  # the home can change during the wait
+            with self.fix_round() as label:
+                done = run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
+                if engine.json:
+                    launcher.claude_report(done.stdout)
+                self.live()
+                branch = self.pr["headRefName"]
+                if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
+                        run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
+                    raise ValueError("worker changed branch or committed")
+                if conflict:
+                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.pr["baseRefOid"]:
+                        raise ValueError("merge parent changed")
+                    if launcher._changed_paths(wt, run, "--diff-filter=U"):
+                        raise ValueError("worker left unresolved conflicts in the index")
+                run(["git", "add", "-A"], cwd=wt)
+                staged = launcher._changed_paths(wt, run, "--cached", baseline)
+                launcher._check_changed_paths(staged, allowed)
+                if not staged and not conflict:
+                    raise ValueError("fix worker made no changes")
+                run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}"], cwd=wt)
+                commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
+                self.live()
+                run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+                self.pr["headRefOid"] = commit
+                self.record("push", f"{label} {commit}")
 
     def pause_fork(self):
         self.label("pr", "needs-owner")
@@ -730,7 +739,7 @@ def main(argv=None, *, start_job=start_job):
             try:
                 finished = queue.collect()
                 if not args.dry_run:
-                    require_homes(args.engine, args.reviewer, timeout=max(0, deadline - monotonic()))
+                    require_homes(args.engine, args.reviewer)
             except launcher.HomeNotReady as exc:
                 if monotonic() >= deadline:
                     break

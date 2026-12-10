@@ -40,12 +40,19 @@ def validate(body):
         raise ValueError("Blocked by must contain #N references or none")
 
 
+# The launcher's commands name their worktree: codex_cmd with -C, claude_cmd with --name.
+# Worktree paths can contain spaces; the <n>-<slug> branch folder never does.
+WORKER_COMMANDS = (
+    re.compile(r"(?:^|[/ ])codex exec .*?-C (.+?) -o .+?\.result\.md -(?:\s|$)"),
+    re.compile(r"(?:^|[/ ])claude -p .*?--name (/.*?-wt/\d+-[a-z0-9-]*)(?:\s|$)"),
+)
+
+
 def running_issues(repo):
-    # Match the launcher's actual codex_cmd, including worktree paths containing spaces.
     # Worktrees and logs survive a finished worker, so neither is evidence of a live process.
     numbers = set()
     for line in command("ps", "-axww", "-o", "command=").splitlines():
-        match = re.search(r"(?:^|[/ ])codex exec .*?-C (.+?) -o .+?\.result\.md -(?:\s|$)", line)
+        match = next(filter(None, (pattern.search(line) for pattern in WORKER_COMMANDS)), None)
         if not match:
             continue
         wt = Path(match[1])
