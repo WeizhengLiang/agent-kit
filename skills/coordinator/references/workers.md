@@ -43,14 +43,21 @@ The two worker homes must be separate from each other and from the owner's `~/.c
 
 The Claude home holds only the pinned pstack, the pstack model rule and the worker settings.
 The model rule comes from `templates/claude-workers/pstack-models.md`.
+Setup writes the whole `settings.json`. The readiness check refuses any other key, such as `env` or `hooks`.
+Setup also refuses a home whose plugin folders link out of it.
 The home must use its own claude.ai login. The kit removes API keys and other login overrides from every Claude run.
+Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks to worker runs.
 The settings run Bash in the sandbox with network access and without permission prompts.
-Sandboxed commands can write only to the worktree and the uv cache. The run grants both with `--add-dir`.
+Sandboxed commands can write only to the worktree and the uv cache.
+The run adds the worktree with `--add-dir` and grants the uv cache as a sandbox write path.
+The cache is not an added directory, so a `CLAUDE.md` that one build leaves there never reaches the next build.
 The home settings grant no other directory.
 The settings deny the commands that `hooks/codex-guard.rules` forbids.
 They also deny reads of credential stores to Bash and to Claude's file tools:
-`~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, the login keychain (`~/Library/Keychains`),
-the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
+`~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, the login keychain
+(`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
+When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
+Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
 The keychain rule matters because `gh` keeps its token there.
 Each Claude run loads only the home's settings (`--setting-sources user`).
 A checkout's `.claude/settings.json` therefore cannot turn the sandbox off or add hooks.
@@ -58,3 +65,6 @@ The run loads the repository's own `CLAUDE.md`. It excludes the hub's `CLAUDE.md
 The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as active work.
 
 The Codex home must not set `service_tier`, so Codex workers never use fast mode. Setup removes the key.
+Each Codex run also passes `-c service_tier="default"`, which outranks a trusted checkout's `.codex/config.toml`.
+`stack_check.py` requires `worker_claude_home` and `claude_max_workers` when a build row uses Claude Code.
+It also requires the `build` and `build-option` rows to name different engines.

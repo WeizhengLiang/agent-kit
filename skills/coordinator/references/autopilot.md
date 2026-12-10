@@ -5,7 +5,10 @@
    Add `--engine codex` to both commands below to build with Codex.
    Autopilot stops when the worker home of the engine or the reviewer is not ready.
    The Claude reviewer runs in the worker Claude home and counts toward `claude_max_workers`.
+   A launch checks the issue again after it gets its run slot, before it creates the worktree.
+   A paused, closed or edited issue therefore gets no worker from an old brief.
    A fix round waits for its run slot before it reserves its fix label. A failed Claude result publishes nothing.
+   A fix round frees its slot when the engine exits, before it stages, commits and pushes.
    Restrict kit runs to the kit-owner hub because autopilot can launch workers and merge PRs.
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
    Preview the queue and read the reasons for skipped issues before dispatch.

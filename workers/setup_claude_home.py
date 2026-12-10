@@ -31,7 +31,9 @@ MODEL_KEYS = ("model", "effort")
 RULE = Path("rules/pstack-models.md")
 TEMPLATE = KIT / "templates/claude-workers/pstack-models.md"
 GUARD = KIT / "hooks/codex-guard.rules"
-ENTRIES = (".claude.json", "settings.json", "rules", "plugins", "skills", "slots")
+# `claude plugin` writes below these paths, so none of them may link out of the home.
+ENTRIES = (".claude.json", "settings.json", "rules", "skills", "slots", f"plugins/cache/{MARKETPLACE}/pstack",
+           f"plugins/marketplaces/{MARKETPLACE}", "plugins/known_marketplaces.json", "plugins/installed_plugins.json")
 SLOT_POLL_S = 5.0
 # What `claude auth status` reports for the worker home's own subscription login.
 LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
@@ -39,7 +41,7 @@ LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty
 AUTH_OVERRIDES = re.compile(r"ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE\w*(TOKEN|KEY|OAUTH|AUTH|CREDS)")
 # Credential stores under ~ that a worker must not read. The login keychain holds the gh token.
 SECRET_DIRS = (".ssh", ".config/gh", "Library/Keychains", *stack_home.PERSONAL_HOMES)
-SECRET_FILES = (".git-credentials", ".netrc", ".claude.json")
+SECRET_FILES = (".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
 SANDBOX = {
     "enabled": True,
     "failIfUnavailable": True,
@@ -61,9 +63,12 @@ def max_workers(stack: dict) -> int:
 
 
 def environ(home: Path) -> dict[str, str]:
-    """The environment of a claude command in the worker home. Only the home's own login applies."""
+    """The environment of a claude command in the worker home. Only the home's own login applies.
+
+    The cmux terminal's claude wrapper would otherwise merge its notification hooks into the run's settings.
+    """
     env = {key: value for key, value in os.environ.items() if not AUTH_OVERRIDES.match(key)}
-    env["CLAUDE_CONFIG_DIR"] = str(home)
+    env |= {"CLAUDE_CONFIG_DIR": str(home), "CMUX_CLAUDE_HOOKS_DISABLED": "1"}
     return env
 
 
@@ -76,22 +81,41 @@ def guard_denies() -> list[str]:
 
 
 def read_denies(stack: dict) -> list[str]:
-    """Read rules cover Claude's file tools and the Bash sandbox alike."""
-    other = [f"/{stack_home.worker_home(stack)}"] if "worker_codex_home" in stack else []
-    return ([f"Read({folder}/**)" for folder in [*(f"~/{name}" for name in SECRET_DIRS), *other]]
-            + [f"Read(~/{name})" for name in SECRET_FILES])
+    """Read rules cover Claude's file tools and the Bash sandbox alike. A `//` rule is an absolute path.
+
+    git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them,
+    so a home set up under other values fails the readiness check.
+    """
+    folders = [f"~/{name}" for name in SECRET_DIRS]
+    files = [f"~/{name}" for name in SECRET_FILES]
+    def rooted(value: str) -> str:
+        return f"/{Path(value).expanduser().absolute()}"
+    if config := os.environ.get("XDG_CONFIG_HOME"):
+        folders.append(f"{rooted(config)}/gh")
+        files.append(f"{rooted(config)}/git/credentials")
+    if gh := os.environ.get("GH_CONFIG_DIR"):
+        folders.append(rooted(gh))
+    if "worker_codex_home" in stack:
+        folders.append(f"/{stack_home.worker_home(stack)}")
+    return [f"Read({folder}/**)" for folder in folders] + [f"Read({name})" for name in files]
 
 
 def policy(stack: dict) -> dict:
-    """Settings the kit owns in the worker home. Workers run Bash in the sandbox without prompts.
+    """The worker home's whole settings.json. Workers run Bash in the sandbox without prompts.
 
-    The run adds the uv cache and the worktree with --add-dir, so the home grants no other directory.
+    The run adds the worktree and the uv cache at launch, so the home grants no other directory.
+    `claude plugin` writes the two plugin keys for the pinned pstack. Any other key, such as env or hooks,
+    could restore a credential or run a command, so the readiness check refuses it.
     """
+    row = stack_home.pinned_row(stack, tool="pstack", kind="plugin")
     return {
         "sandbox": SANDBOX,
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"],
                         "deny": guard_denies() + read_denies(stack)},
         "autoMemoryEnabled": False,
+        "enabledPlugins": {PSTACK: True},
+        "extraKnownMarketplaces": {
+            MARKETPLACE: {"source": {"source": "git", "url": row["source"], "ref": row["marketplace_ref"]}}},
     }
 
 
@@ -121,10 +145,11 @@ def check_files(home: Path, stack: dict) -> list[str]:
     problems, expected = [], policy(stack)
     try:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
-        current = {key: settings.get(key) for key in expected}
-        if current != expected:
-            problems.append(f"{home / 'settings.json'}: sandbox and permission settings differ from the kit")
-    except (OSError, ValueError, AttributeError) as exc:
+        if settings != expected:
+            extra = sorted(set(settings) - set(expected)) if isinstance(settings, dict) else []
+            problems.append(f"{home / 'settings.json'}: differs from the kit's settings"
+                            + (f", unexpected keys {extra}" if extra else ""))
+    except (OSError, ValueError) as exc:
         problems.append(f"cannot read {home / 'settings.json'}: {exc}")
     try:
         if (home / RULE).read_bytes() != TEMPLATE.read_bytes():
@@ -235,10 +260,7 @@ def prepare(stack: dict) -> Path:
         raise ValueError("\n".join(problems))
 
     write_atomic(home / RULE, TEMPLATE.read_bytes())
-    path = home / "settings.json"
-    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    settings |= policy(stack)
-    write_atomic(path, (json.dumps(settings, indent=2) + "\n").encode())
+    write_atomic(home / "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
     return home
 
 

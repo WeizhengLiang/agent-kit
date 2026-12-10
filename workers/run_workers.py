@@ -71,6 +71,9 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
         "codex", "exec",
         "-s", "workspace-write",
         "-c", "sandbox_workspace_write.network_access=true",
+        # Workers run on the normal tier, so fast mode never spends the Plus limit. A -c value outranks
+        # a trusted checkout's .codex/config.toml.
+        "-c", 'service_tier="default"',
         "--add-dir", uv_cache,
         "-C", str(worktree),
         "-o", str(result),
@@ -83,6 +86,9 @@ def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     row = codex_home.engine_row(codex_home.load_stack(), "claude-code")
     hub_guides = [f"{folder}/{name}" for folder in worktree.parents if folder != folder.parent
                   for name in INHERITED_GUIDES]
+    # The uv cache is only a write grant. An added directory would also load the CLAUDE.md files in it,
+    # so one build could leave instructions for the next.
+    settings = {"claudeMdExcludes": hub_guides, "sandbox": {"filesystem": {"allowWrite": [uv_cache]}}}
     return [
         "claude", "-p",
         "--strict-mcp-config",
@@ -92,8 +98,7 @@ def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
         "--effort", row["effort"],
         # Project and local settings could turn the sandbox off or add hooks, so load only the home's.
         "--setting-sources", "user",
-        "--settings", json.dumps({"claudeMdExcludes": hub_guides}),
-        "--add-dir", uv_cache,
+        "--settings", json.dumps(settings),
         # With CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, this loads the repository's own CLAUDE.md,
         # which user-only setting sources would skip.
         "--add-dir", str(worktree),

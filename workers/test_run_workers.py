@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import tomllib
 from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Barrier, Lock
@@ -98,11 +99,15 @@ def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
     assert run_workers.brief(4, "T", "B", True, engine).startswith(start)
 
 
-def test_codex_cmd_uses_sandbox_and_stdin_without_fast_mode():
+def test_codex_cmd_uses_sandbox_and_stdin_on_the_normal_tier():
     cmd = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
-    assert cmd[:2] == ["codex", "exec"]
-    assert not any("service_tier" in arg for arg in cmd) and "workspace-write" in cmd
-    assert "sandbox_workspace_write.network_access=true" in cmd
+    assert cmd[:2] == ["codex", "exec"] and "workspace-write" in cmd
+    # -c values outrank a trusted checkout's .codex/config.toml, so the checkout cannot select fast mode.
+    config = {}
+    for i, arg in enumerate(cmd):
+        if arg == "-c":
+            config |= tomllib.loads(cmd[i + 1])
+    assert config == {"service_tier": "default", "sandbox_workspace_write": {"network_access": True}}
     assert cmd[cmd.index("-C") + 1] == "/w" and cmd[cmd.index("-o") + 1] == "/r.md"
     assert cmd[-1] == "-"
 
@@ -466,7 +471,7 @@ def test_build_row_picks_claude_and_the_flag_picks_codex(tmp_path, capsys, ready
     assert ": claude -p " in line and "--model opus --effort xhigh" in line
     assert run_workers.main([*args, "--engine", "codex"], run=run) == 0
     line = capsys.readouterr().out
-    assert ": codex exec " in line and "service_tier" not in line
+    assert ": codex exec " in line and 'service_tier="default"' in line
 
 
 def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tmp_path, monkeypatch, ready_claude_home):
@@ -474,6 +479,9 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
              "GH_TOKEN": "test-gh", "GITHUB_TOKEN": "test-github", **AUTH_OVERRIDES}
     for key, value in owner.items():
         monkeypatch.setenv(key, value)
+    # Setup ran in this environment, so the home also denies reads of the launcher's gh folder.
+    stack = setup_codex_home.load_stack()
+    (ready_claude_home / "settings.json").write_text(json.dumps(setup_claude_home.policy(stack)))
     run, calls = fake()
     runs = []
 
@@ -485,6 +493,7 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
             assert list(Path(env["GH_CONFIG_DIR"]).iterdir()) == []
             assert not {"GH_TOKEN", "GITHUB_TOKEN", *AUTH_OVERRIDES} & env.keys()
             assert env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] == "1"
+            assert env["CMUX_CLAUDE_HOOKS_DISABLED"] == "1"
             assert held_slots(ready_claude_home) == 1
             runs.append(kw)
         return run(cmd, **kw)
@@ -500,11 +509,15 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
     assert runs[0]["input"].startswith("/pstack:poteto-mode\n\nRead any documents") and "Issue #1:" in runs[0]["input"]
     assert {"--strict-mcp-config", "--no-session-persistence"} <= set(cmd)
     assert cmd[cmd.index("--setting-sources") + 1] == "user"  # no project or local settings from the checkout
-    assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"] == ["/tmp/uv-cache", str(wt)]
+    # Only the worktree is an added directory, so instruction files load from it alone.
+    # The shared uv cache is a sandbox write grant, so one build cannot plant a guide for the next.
+    assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"] == [str(wt)]
+    flags = json.loads(cmd[cmd.index("--settings") + 1])
+    assert flags["sandbox"] == {"filesystem": {"allowWrite": ["/tmp/uv-cache"]}}
     assert cmd[cmd.index("--name") + 1] == str(wt)
     assert cmd[cmd.index("--output-format") + 1] == "json"
     assert (cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]) == ("opus", "xhigh")
-    excluded = json.loads(cmd[cmd.index("--settings") + 1])["claudeMdExcludes"]
+    excluded = flags["claudeMdExcludes"]
     for guide in ("CLAUDE.md", "AGENTS.md", ".claude/rules/coordinator.md", "repo-wt/CLAUDE.md"):
         assert any(fnmatchcase(str(tmp_path / guide), pattern) for pattern in excluded), guide
     assert not any(fnmatchcase(str(wt / "CLAUDE.md"), pattern) for pattern in excluded)

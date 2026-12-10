@@ -60,10 +60,18 @@ def kit(tmp_path: Path, rows: list[dict], skills: tuple[str, ...] = ()) -> Path:
     return tmp_path / "stack.toml"
 
 
-def problems(rows: list[dict], schema: int = 1) -> list[str]:
+def problems(rows: list[dict], schema: int = 1, **top: object) -> list[str]:
     import tomllib
 
-    return stack_check.check_rows(tomllib.loads(dump(rows, schema)))
+    return stack_check.check_rows(tomllib.loads(dump(rows, schema)) | top)
+
+
+CLAUDE_KEYS = {"worker_claude_home": "~/.claude-workers", "claude_max_workers": 2}
+
+
+def claude_row(**over: object) -> dict:
+    return cli_row(job="build", tool="claude-code", version_cmd="claude --version", model="opus",
+                   effort="xhigh") | over
 
 
 # --- the real file -------------------------------------------------------------
@@ -322,17 +330,36 @@ def test_build_row_requires_nonempty_model_pins(field):
     ("codex", ("model", "model_reasoning_effort"), "effort"),
     ("claude-code", ("model", "effort"), "model_reasoning_effort"),
 ])
-def test_engine_rows_require_their_own_model_settings(job, tool, fields, foreign):
+def test_engine_rows_require_their_own_model_settings(tmp_path, monkeypatch, job, tool, fields, foreign):
+    monkeypatch.setenv("HOME", str(tmp_path))
     row = cli_row(job=job, tool=tool, **dict.fromkeys(fields, "high"))
-    assert problems([row]) == []
+    top = CLAUDE_KEYS if tool == "claude-code" else {}
+    assert problems([row], **top) == []
     for field in fields:
-        assert any(field in p for p in problems([{k: v for k, v in row.items() if k != field}]))
-        assert any(field in p for p in problems([row | {field: " "}]))
-    assert any(f"unknown field '{foreign}'" in p for p in problems([row | {foreign: "high"}]))
+        assert any(field in p for p in problems([{k: v for k, v in row.items() if k != field}], **top))
+        assert any(field in p for p in problems([row | {field: " "}], **top))
+    assert any(f"unknown field '{foreign}'" in p for p in problems([row | {foreign: "high"}], **top))
 
 
 def test_build_tool_must_be_a_worker_engine():
     assert any("build tool must be one of" in p for p in problems([cli_row(job="build", tool="gh")]))
+
+
+@pytest.mark.parametrize("job", ["build", "build-option"])
+@pytest.mark.parametrize("missing", sorted(CLAUDE_KEYS))
+def test_claude_engine_needs_its_worker_home_and_cap(tmp_path, monkeypatch, job, missing):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert problems([claude_row(job=job)], **CLAUDE_KEYS) == []
+    found = problems([claude_row(job=job)], **{k: v for k, v in CLAUDE_KEYS.items() if k != missing})
+    assert found and all(missing in p for p in found)
+
+
+def test_build_jobs_name_different_engines(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex = cli_row(job="build-option", model="test-model", model_reasoning_effort="high")
+    assert problems([claude_row(), codex], **CLAUDE_KEYS) == []
+    found = problems([claude_row(), claude_row(job="build-option")], **CLAUDE_KEYS)
+    assert found and all("different engines" in p for p in found)
 
 
 @pytest.mark.parametrize(("key", "value", "valid"), [

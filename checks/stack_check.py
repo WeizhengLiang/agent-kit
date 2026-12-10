@@ -31,6 +31,8 @@ HOME_KEYS = {
     "worker_claude_home": setup_claude_home.worker_home,
     "claude_max_workers": setup_claude_home.max_workers,
 }
+# Top-level settings that an engine's runs need. Without them, a launch fails only at dispatch.
+ENGINE_SETTINGS = {"claude-code": ("worker_claude_home", "claude_max_workers")}
 KINDS = {"cli", "skill", "hook", "action", "plugin"}
 REQUIRED: dict[str, type] = {
     "job": str,
@@ -135,6 +137,14 @@ def check_rows(data: dict) -> list[str]:
             if key in triggers:
                 problems.append(f"{where}: trigger '{trig}' already used by skill '{triggers[key]}'")
             triggers.setdefault(key, str(row.get("tool")))
+
+    # The launcher finds each engine's row by its tool, so the two build rows must name different engines.
+    engines = [row.get("tool") for row in rows if row.get("job") in BUILD_JOBS and row.get("kind") == "cli"]
+    if len(engines) != len(set(engines)):
+        problems.append(f"the {' and '.join(BUILD_JOBS)} rows must name different engines")
+    for tool in dict.fromkeys(engines):
+        problems += [f"{key} is required: a build row uses {tool}"
+                     for key in ENGINE_SETTINGS.get(tool, ()) if key not in data]
 
     tools = {row.get("tool"): row.get("job") for row in rows}
     for i, row in enumerate(rows, start=1):

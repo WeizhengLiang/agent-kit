@@ -924,3 +924,38 @@ def test_home_checks_share_one_deadline(ready_claude_home, monkeypatch, deadline
     finally:
         ap.DEADLINE.reset(token)
     assert len(ends) == commands and max(ends) <= deadline
+
+
+@pytest.mark.parametrize("change", ["paused", "edited"])
+def test_queued_launch_rechecks_the_issue_before_it_creates_a_worktree(claude_world, monkeypatch, change):
+    claude_world.prs = []
+    held = hold_every_slot(claude_world.claude_home)
+    issue = claude_world.issues[0]
+
+    def owner_acts_while_the_launch_waits(seconds):
+        if change == "paused":
+            issue["labels"].extend(labels("needs-owner"))
+        else:
+            issue["body"] = issue["body"].replace("src/**", "docs/**")
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
+    claude_world.execute()
+    assert any(r[2] == "skip" and "paused or edited" in r[3] for r in claude_world.rows())
+    if change == "paused":
+        assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts
+    else:  # a later tick launches from the edited issue
+        assert claude_world.prompts and all("docs/**" in p and "src/**" not in p for p in claude_world.prompts)
+
+
+def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    publishing = []
+
+    def run(cmd, **kw):
+        if cmd[:2] in (["git", "add"], ["git", "commit"], ["git", "push"]):
+            publishing.append(held_slots(claude_world.claude_home))
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 0
+    assert claude_world.slots == [1] and claude_world.has("git", "push") and publishing == [0, 0, 0]

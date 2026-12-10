@@ -43,6 +43,8 @@ effort = "xhigh"
 tool = "pstack"
 kind = "plugin"
 version = "1.2.3"
+source = "https://example.org/cursor-plugins.git"
+marketplace_ref = "{'a' * 40}"
 ''')
     policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))

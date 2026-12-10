@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,12 @@ def break_claude_home(home, fault, monkeypatch):
         settings["permissions"]["additionalDirectories"] = ["/tmp/uv-cache"]
     elif fault == "credential read":
         settings["permissions"]["deny"].remove("Read(~/.ssh/**)")
+    elif fault == "env":
+        settings["env"] = {"GH_TOKEN": "restored"}
+    elif fault == "hooks":
+        settings["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}
+    elif fault == "moved credential store":
+        monkeypatch.setenv("GH_CONFIG_DIR", str(home.parent / "launcher gh"))
     elif fault == "pstack-models.md":
         (home / setup.RULE).write_text("feature, refactoring: haiku low\n")
     elif fault == "skills":
@@ -94,14 +101,16 @@ def test_ready_home_passes(ready_claude_home):
 
 
 @pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "skills", "settings.json",
-                                   "additionalDirectories", "credential read", "pstack-models.md"])
+                                   "additionalDirectories", "credential read", "env", "hooks",
+                                   "moved credential store", "pstack-models.md"])
 def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeypatch, fault):
     break_claude_home(ready_claude_home, fault, monkeypatch)
     with pytest.raises(setup.HomeNotReady) as error:
         setup.require_ready_home()
     message = str(error.value)
     assert {"login": "not logged in", "api_key": "its own claude.ai login", "pstack": "1.2.30",
-            "additionalDirectories": "settings.json", "credential read": "settings.json"}.get(fault, fault) in message
+            "additionalDirectories": "settings.json", "credential read": "settings.json",
+            "moved credential store": "settings.json"}.get(fault, fault) in message
     assert "workers/setup_claude_home.py" in message
     assert f"CLAUDE_CONFIG_DIR='{ready_claude_home}' claude auth login" in message
 
@@ -119,9 +128,49 @@ def test_claude_commands_use_only_the_worker_home_login(tmp_path, monkeypatch):
         seen.append(kw["env"])
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setenv("CMUX_CLAUDE_HOOKS_DISABLED", "0")  # a terminal that would add its hooks
     setup.claude_cli(tmp_path, "auth", "status", "--json")
     assert seen[0]["CLAUDE_CONFIG_DIR"] == str(tmp_path) and seen[0]["PATH"] == os.environ["PATH"]
     assert not AUTH_OVERRIDES.keys() & seen[0].keys()
+    assert seen[0]["CMUX_CLAUDE_HOOKS_DISABLED"] == "1"
+
+
+PSTACK_STACK = {"row": [{"tool": "pstack", "kind": "plugin", "version": "1.2.3",
+                         "source": "https://example.org/cursor-plugins.git", "marketplace_ref": "a" * 40}]}
+
+
+def read_denied(path, rules):
+    """Whether a Read deny rule covers path, as Claude Code reads it: ~/ is HOME, // is the root."""
+    for rule in rules:
+        if not rule.startswith("Read("):
+            continue
+        pattern = rule[len("Read("):-1]
+        if pattern.startswith("~/"):
+            pattern = f"{Path.home()}/{pattern[2:]}"
+        elif pattern.startswith("//"):
+            pattern = pattern[1:]
+        else:
+            continue
+        if str(path) == pattern or (pattern.endswith("/**") and path.is_relative_to(pattern[:-3])):
+            return True
+    return False
+
+
+def test_worker_settings_deny_the_git_and_gh_stores_the_launcher_uses(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for key in ("XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    defaults = [Path.home() / ".config/git/credentials", Path.home() / ".config/gh/hosts.yml"]
+    moved = [tmp_path / "xdg/git/credentials", tmp_path / "xdg/gh/hosts.yml", tmp_path / "gh config/hosts.yml"]
+    for path in defaults + moved:  # synthetic credential stores
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic\n")
+    assert all(read_denied(path, setup.policy(PSTACK_STACK)["permissions"]["deny"]) for path in defaults)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh config"))
+    deny = setup.policy(PSTACK_STACK)["permissions"]["deny"]
+    assert [path for path in defaults + moved if not read_denied(path, deny)] == []
+    assert not read_denied(tmp_path / "xdg/other/config", deny)
 
 
 def test_readiness_check_never_creates_a_missing_home(ready_claude_home, monkeypatch):
@@ -209,14 +258,18 @@ version = "1.2.3"
         assert "additionalDirectories" not in permissions
         assert {"Bash(git push *)", "Bash(rm -rf *)", "Bash(gh pr merge *)"} <= set(permissions["deny"])
         assert {"Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.git-credentials)", "Read(~/.netrc)",
-                "Read(~/.claude/**)", "Read(~/.codex/**)", "Read(~/Library/Keychains/**)",
-                f"Read(/{codex_home}/**)"} <= set(permissions["deny"])
-        if first_run:
-            settings["enabledPlugins"] = {setup.PSTACK: True}
+                "Read(~/.config/git/credentials)", "Read(~/.claude/**)", "Read(~/.codex/**)",
+                "Read(~/Library/Keychains/**)", f"Read(/{codex_home}/**)"} <= set(permissions["deny"])
+        # The kit writes the whole file, including what `claude plugin` writes for the pinned plugin.
+        assert settings == setup.policy(tomllib.loads(text))
+        assert settings["enabledPlugins"] == {setup.PSTACK: True}
+        assert settings["extraKnownMarketplaces"] == {
+            "cursor-plugins": {"source": {"source": "git", "url": source, "ref": "a" * 40}}}
+        if first_run:  # keys from an older setup or by hand, which could restore a token or run a command
+            settings |= {"env": {"GH_TOKEN": "restored"}, "hooks": {"Stop": [{"hooks": []}]},
+                         "enabledPlugins": {setup.PSTACK: True, "other@market": True}}
             settings["permissions"]["additionalDirectories"] = ["/old/grant"]
             (home / "settings.json").write_text(json.dumps(settings))
-        else:
-            assert settings["enabledPlugins"] == {setup.PSTACK: True}
     installs = [c for c in calls if c[:2] == ["plugin", "install"]]
     assert installs and all(c[2] == setup.PSTACK for c in installs)
     assert ["plugin", "marketplace", "add", f"{source}#{'a' * 40}", "--json"] in calls
@@ -248,6 +301,24 @@ def test_setup_refuses_a_home_inside_the_owner_codex_home_before_any_command(tmp
     assert setup.main(["--stack", str(stack)]) == 1
     assert "worker_claude_home must be separate from" in capsys.readouterr().err
     assert list(owner.iterdir()) == []
+
+
+@pytest.mark.parametrize("link", ["plugins/cache", "plugins/cache/cursor-plugins", "plugins/marketplaces",
+                                  "plugins/known_marketplaces.json", "plugins/installed_plugins.json"])
+def test_setup_refuses_a_home_whose_plugin_destinations_leave_it(tmp_path, monkeypatch, capsys, link):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    personal = tmp_path / ".claude" / link  # the owner's own plugin installation
+    personal.parent.mkdir(parents=True)
+    personal.write_text("owner") if personal.suffix else personal.mkdir()
+    home = tmp_path / "worker home"
+    (home / link).parent.mkdir(parents=True)
+    (home / link).symlink_to(personal)
+    stack = tmp_path / "stack.toml"
+    stack.write_text(f'worker_claude_home = "{home}"\n')
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kw: pytest.fail(f"ran {args}"))
+    assert setup.main(["--stack", str(stack)]) == 1
+    assert "must stay inside worker_claude_home" in capsys.readouterr().err
+    assert (personal.read_text() == "owner") if personal.suffix else list(personal.iterdir()) == []
 
 
 def test_slot_cap_spans_processes_and_waits_instead_of_failing(ready_claude_home):

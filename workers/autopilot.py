@@ -203,7 +203,10 @@ class Job:
 
     def launch(self):
         def guarded(cmd, **kw):
-            if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] == ["gh", "pr", "create"]:
+            # The launcher adds the worktree after it gets a run slot, and the owner can pause or edit
+            # the issue during that wait.
+            if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] in (
+                    ["gh", "pr", "create"], ["git", "worktree", "add"]):
                 self.live()
             if cmd[0] == "gh":
                 cmd = [*cmd, "--repo", self.remote]
@@ -365,10 +368,15 @@ class Job:
         prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
         cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
         # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
-        with engine.slot() as fds:
+        # Free it when the engine exits: publication needs no engine, and other hubs share the slots.
+        with ExitStack() as slot:
+            fds = slot.enter_context(engine.slot())
             env = launcher.worker_env(scratch / "gh", self.engine)  # the home can change during the wait
             with self.fix_round() as label:
-                done = run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
+                try:
+                    done = run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
+                finally:
+                    slot.close()
                 if engine.json:
                     launcher.claude_report(done.stdout)
                 self.live()
