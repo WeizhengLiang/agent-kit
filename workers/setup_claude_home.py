@@ -5,6 +5,7 @@ plugins, skills and rules stay out of worker runs.
 """
 
 import argparse
+import errno
 import fcntl
 import json
 import math
@@ -12,10 +13,11 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
@@ -141,7 +143,8 @@ def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[
     problems += [f"plugin {name} is enabled in {home}; the worker home holds only pstack"
                  for name in sorted(enabled) if name != PSTACK and not name.endswith("@builtin")]
     skills = home / "skills"
-    loaded = sorted(entry.name for entry in skills.iterdir() if entry.name != TRASH) if skills.is_dir() else []
+    loaded = sorted(entry.name for entry in skills.iterdir()
+                    if not (entry.name == TRASH and entry.is_dir() and not entry.is_symlink())) if skills.is_dir() else []
     if loaded:
         problems.append(f"{skills} holds user skills {loaded}; the worker home holds only pstack")
     return problems
@@ -151,7 +154,8 @@ def check_files(home: Path, stack: dict) -> list[str]:
     problems, expected = [], policy(stack)
     try:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
-        if settings != expected:
+        # Compare as JSON text. In Python 0 == False and 1 == True, but Claude Code reads the JSON types.
+        if json.dumps(settings, sort_keys=True) != json.dumps(expected, sort_keys=True):
             extra = sorted(set(settings) - set(expected)) if isinstance(settings, dict) else []
             problems.append(f"{home / 'settings.json'}: differs from the kit's settings"
                             + (f", unexpected keys {extra}" if extra else ""))
@@ -241,6 +245,33 @@ def write_atomic(path: Path, content: bytes) -> None:
         staged.replace(path)
 
 
+def remove_synced_skills(home: Path) -> None:
+    """Remove the skills/synced and skills/.trash folders that runs left before the settings turned sync off.
+
+    A claude command can replace a folder after worker_home() checked it. So the removal opens each folder
+    without following a link and works relative to it. A file or a link stays, and check_plugins reports it.
+    """
+    folder = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    home_fd = os.open(home, folder)
+    try:
+        skills = os.open("skills", folder, dir_fd=home_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTDIR, errno.ELOOP):  # what a file or a link gives
+            raise
+        raise ValueError(f"{home / 'skills'} must be a real folder, not a link or a file") from exc
+    finally:
+        os.close(home_fd)
+    try:
+        for name in (SYNCED_SKILLS, TRASH):
+            with suppress(FileNotFoundError):
+                if stat.S_ISDIR(os.lstat(name, dir_fd=skills).st_mode):
+                    shutil.rmtree(name, dir_fd=skills)
+    finally:
+        os.close(skills)
+
+
 def prepare(stack: dict) -> Path:
     home = worker_home(stack)
     row = stack_home.pinned_row(stack, tool="pstack", kind="plugin")
@@ -261,9 +292,7 @@ def prepare(stack: dict) -> Path:
     if available != version:
         raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
     claude_cli(home, "plugin", "install", PSTACK, "--json")
-    for name in (SYNCED_SKILLS, TRASH):  # from runs before the settings turned sync off
-        if (home / "skills" / name).exists():
-            shutil.rmtree(home / "skills" / name)
+    remove_synced_skills(home)
     problems = check_plugins(home, version)
     if problems:
         raise ValueError("\n".join(problems))
