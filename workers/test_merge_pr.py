@@ -32,7 +32,8 @@ class Poll:
 def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
-    def invoke(*polls, timeout=120, push_before_merge=False, rules=None):
+    def invoke(*polls, timeout=120, push_before_merge=False, rules=None, expect_head=None,
+               main=None, origin=None):
         elapsed = 0
         poll = 0
         merges = []
@@ -46,12 +47,17 @@ def exercise(monkeypatch, runner_hubs):
 
         def gh(cmd, **kwargs):
             if cmd[0] != "gh":
+                if origin is not None and "fetch" in cmd:
+                    cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
                 return real_run(cmd, **kwargs)
             current = polls[min(poll, len(polls) - 1)]
             if cmd[1:3] == ["pr", "view"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
                 response = {"headRefOid": current.head, "mergeStateStatus": current.state,
-                            "headRefName": "topic", "isCrossRepository": False}
+                            "headRefName": "topic", "baseRefName": "main", "isCrossRepository": False}
+            elif cmd[1:3] == ["api", f"repos/{REPO}/git/ref/heads/main"]:
+                assert main is not None, "unexpected base branch lookup"
+                response = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": main}}
             elif cmd[1] == "api":
                 assert f"repos/{REPO}/commits/{head}/check-runs" in cmd
                 response = {"check_runs": current.runs}
@@ -76,6 +82,8 @@ def exercise(monkeypatch, runner_hubs):
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
             args.extend(["--rules", str(rules)])
+        if expect_head is not None:
+            args.extend(["--expect-head", expect_head])
         return merge_pr.main(args), merges, elapsed
 
     return invoke
@@ -121,6 +129,86 @@ def test_timeout_in_either_wait_refuses_merge(exercise, capsys, stuck):
 def test_push_at_merge_propagates_github_refusal(exercise):
     result, merges, _ = exercise(Poll([run_info()]), push_before_merge=True)
     assert result != 0 and merges == [0]
+
+
+def make_history(repo):
+    """Commit a reviewed PR head, main after the review, and heads that moved since."""
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org", *args],
+                              cwd=repo, input=stdin, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(name, files, *parents):
+        entries = "".join(f"100644 blob {git('hash-object', '-w', '--stdin', stdin=text)}\t{path}\n"
+                          for path, text in files.items())
+        commits[name] = git("commit-tree", git("mktree", stdin=entries), "-m", name,
+                            *(arg for parent in parents for arg in ("-p", commits[parent])))
+        git("update-ref", f"refs/fixture/{name}", commits[name])
+
+    commits = {}
+    base = {"app.py": "1\n", "lib.py": "1\n", "notes.md": "1\n"}
+    merged = base | {"app.py": "2\n", "lib.py": "2\n"}
+    commit("base", base)
+    commit("reviewed", base | {"app.py": "2\n"}, "base")
+    commit("main", base | {"lib.py": "2\n"}, "base")
+    commit("main-later", merged | {"app.py": "1\n", "notes.md": "2\n"}, "main")
+    commit("main-overlap", base | {"app.py": "0\n1\n"}, "base")
+    commit("update", merged, "reviewed", "main")
+    commit("rebase", merged, "main")
+    commit("worker", base | {"app.py": "2\n", "notes.md": "2\n"}, "reviewed")
+    commit("worker-edits-review", base | {"app.py": "3\n"}, "reviewed")
+    commit("evil-merge", merged | {"notes.md": "2\n"}, "reviewed", "main")
+    commit("drops-main", base | {"app.py": "2\n"}, "reviewed", "main")
+    commit("drops-review", base | {"lib.py": "2\n"}, "reviewed", "main")
+    commit("overlap-update", base | {"app.py": "0\n2\n"}, "reviewed", "main-overlap")
+    return commits
+
+
+def test_expect_head_same_head_merges(exercise):
+    # No base lookup and no git: the fake has no base branch and no commit "a" * 40 exists.
+    result, merges, _ = exercise(Poll([run_info()]), expect_head=HEAD)
+    assert result == 0 and merges == [0]
+
+
+@pytest.mark.parametrize(("moved", "main", "extra"), [
+    pytest.param("update", "main", [], id="merge-of-main"),
+    pytest.param("update", "main-later", [], id="main-moved-on-after-update"),
+    pytest.param("rebase", "main", [], id="rebase-onto-main"),
+    pytest.param("worker", "main", ["notes.md"], id="extra-worker-commit"),
+    pytest.param("worker-edits-review", "main", ["app.py"], id="worker-edits-reviewed-file"),
+    pytest.param("evil-merge", "main", ["notes.md"], id="merge-adds-a-change"),
+    pytest.param("drops-main", "main", ["lib.py"], id="merge-drops-main-change"),
+    pytest.param("drops-review", "main", ["app.py"], id="merge-drops-reviewed-change"),
+    pytest.param("overlap-update", "main-overlap", ["app.py"], id="main-changed-a-reviewed-file"),
+])
+def test_expect_head_merges_only_a_head_moved_by_main(exercise, runner_hubs, capsys, moved, main, extra):
+    commits = make_history(runner_hubs[1] / "project")
+    reviewed, head = commits["reviewed"], commits[moved]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed,
+                                 main=commits[main])
+    error = capsys.readouterr().err
+    if extra:
+        assert result == 1 and merges == []
+        assert reviewed in error and head in error
+        assert error.rstrip().endswith(": " + ", ".join(extra))
+    else:
+        assert result == 0 and merges == [0], error
+
+
+def test_expect_head_fetches_commits_missing_from_the_checkout(tmp_path, exercise):
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    commits = make_history(origin)
+    head = commits["update"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], origin=origin)
+    assert result == 0 and merges == [0]
+
+
+@pytest.mark.parametrize("sha", ["abc1234", "main", "A" * 40])
+def test_expect_head_must_be_a_full_sha(runner_hubs, capsys, sha):
+    with pytest.raises(SystemExit):
+        merge_pr.main(["--repo", REPO, "--pr", "9", "--check", CHECK, "--expect-head", sha])
+    assert "--expect-head" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("case", "error"), [

@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +57,36 @@ def check_rules(rules: Path, head: str, remaining) -> None:
         raise RulesRefused(f"{rules.name} at {head}: {exc}") from exc
 
 
+def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaining) -> list[str]:
+    """List the files at head that neither the reviewed change nor the base branch accounts for.
+
+    The head may differ from the base branch only in files the reviewed change touched and the
+    branch left alone, and each file the reviewed change touched must keep its reviewed content.
+    """
+    def git(*args, check=True):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=checkout, check=check,
+                              capture_output=True, text=True, timeout=remaining())
+
+    def changed(old, new):
+        names = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", old, new).stdout
+        return set(names.split("\0")) - {""}
+
+    try:
+        missing = [sha for sha in (reviewed, head, tip)
+                   if git("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode]
+        if missing:
+            git("fetch", "--no-tags", "--no-write-fetch-head", "origin", *missing)
+        reviewed_base = git("merge-base", reviewed, tip).stdout.strip()
+        base = git("merge-base", head, tip).stdout.strip()
+        review = changed(reviewed_base, reviewed)
+        reviewed_only = review - changed(reviewed_base, base)
+        return sorted((review & changed(reviewed, head)) | (changed(base, head) - reviewed_only))
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {detail(exc)}") from exc
+
+
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
-             *, checkout: Path, run_gh=None) -> None:
+             *, checkout: Path, run_gh=None, expect_head: str | None = None) -> None:
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -77,6 +106,13 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
     head = read(*view, "headRefOid")["headRefOid"]
     if not head:
         raise RuntimeError("GitHub returned an empty PR head")
+    if expect_head is not None and head != expect_head:
+        branch = read(*view, "baseRefName")["baseRefName"]
+        tip = read("api", f"repos/{repo}/git/ref/heads/{branch}")["object"]["sha"]
+        extra = unreviewed_files(checkout, expect_head, head, tip, remaining)
+        if extra:
+            raise RuntimeError(f"head moved from reviewed {expect_head} to {head} with changes beyond "
+                               f"the review and {branch}: {', '.join(extra)}")
 
     while True:
         pages = read("api", f"repos/{repo}/commits/{head}/check-runs", "--method", "GET",
@@ -103,6 +139,12 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         print(f"merged {repo}#{pr}; local cleanup failed: {detail(exc)}", file=sys.stderr)
 
 
+def commit_sha(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError(f"expected a full lowercase commit SHA, got {value!r}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
@@ -110,6 +152,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", required=True, metavar="NAME")
     parser.add_argument("--rules", type=Path, metavar="PATH",
                         help="path to the product's rules table, read from the PR head")
+    parser.add_argument("--expect-head", type=commit_sha, metavar="SHA",
+                        help="the reviewed head; a different head merges only if the move added just the "
+                             "base branch's content")
     parser.add_argument("--timeout", type=int, default=900, metavar="SECONDS",
                         help="maximum wait for the check and CLEAN merge state (default: 900 seconds)")
     args = parser.parse_args(argv)
@@ -119,7 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         slug, checkout = owned_repo(args.repo)
         if args.rules and not args.rules.resolve().is_relative_to(checkout):
             raise ValueError(f"--rules must be in {checkout}")
-        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout)
+        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout,
+                 expect_head=args.expect_head)
     except (TimeoutError, subprocess.TimeoutExpired):
         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
               file=sys.stderr)
