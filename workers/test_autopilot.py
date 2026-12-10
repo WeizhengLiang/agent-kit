@@ -18,6 +18,7 @@ from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
 REAL_CLAUDE_CLI, REAL_CODEX_PLUGIN = setup_claude_home.claude_cli, setup_codex_home.codex_plugin
+REAL_RUN = subprocess.run
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -334,6 +335,50 @@ def test_review_to_merge_on_reviewed_head(world, reviewer):
         assert set(schema["required"]) == {"verdict", "findings"}
         assert set(schema["properties"]["verdict"]["enum"]) == {"approve", "changes"}
         assert schema["properties"]["findings"]["type"] == "array"
+
+
+def test_claude_review_names_binary_and_oversized_files_without_their_bodies(world, monkeypatch, tmp_path):
+    repo = tmp_path / "pr"
+    repo.mkdir()
+
+    def git(*args):
+        REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
+                 capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (repo / "src").mkdir()
+    (repo / "src/app.py").write_text("print('old')\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("switch", "-qc", "topic")
+    skipped = {  # path: (content, line count or None for a binary file)
+        "public/assets/tracks/case1.json": (json.dumps([[f / 24] * 16 for f in range(17_000)]).encode(), 1),
+        "wide.txt": (b"w" * 12_000 + b"\n", 1),
+        "tall.txt": ((b"t" * 99 + b"\n") * 3_000, 3_000),
+        "piece.glb": (b"glTF\x02\x00\x00\x00" + bytes(1_000), None),
+    }
+    for path, (content, _) in skipped.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(content)
+    (repo / "src/app.py").write_text("print('reviewed')\n")
+    git("add", "-A")
+    git("commit", "-qm", "topic")
+
+    def run(cmd, **kw):
+        if cmd[:2] in (["git", "diff"], ["git", "cat-file"]):
+            return REAL_RUN(cmd, **{**kw, "cwd": repo})
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "claude") == 0 and world.has("gh", "pr", "merge")
+
+    prompt = world.prompts[0]
+    assert "+print('reviewed')" in prompt
+    sections = prompt.split("diff --git ")
+    for path, (content, lines) in skipped.items():
+        section = next(s for s in sections if s.startswith(f"a/{path} b/{path}"))
+        assert f"{len(content):,} bytes" in section
+        assert lines is None or f"line count {lines:,}" in section
+        assert len(section) < 1_000
 
 
 @pytest.mark.parametrize("revision", [HEAD, BASE], ids=["added-at-head", "deleted-at-head"])

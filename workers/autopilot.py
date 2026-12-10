@@ -36,6 +36,8 @@ VERDICT_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
+REVIEW_DIFF_MAX_BYTES = 200_000
+REVIEW_DIFF_MAX_LINE = 10_000
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
 
 
@@ -109,6 +111,29 @@ def parse_review(raw, reviewer):
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
     return review
+
+
+def review_diff(wt):
+    """Return the PR diff for a prompt, naming binary and oversized files without their bodies."""
+    diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
+    sections = re.split(r"(?m)^(?=diff --git )", diff)
+    for i, section in enumerate(sections):
+        binary = re.search(r"(?m)^Binary files .* differ$", section)
+        oversized = (len(section.encode()) > REVIEW_DIFF_MAX_BYTES
+                     or max(map(len, section.split("\n"))) > REVIEW_DIFF_MAX_LINE)
+        if not binary and not oversized:
+            continue
+        old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", section).groups()
+        blob = new if new.strip("0") else old
+        if binary:
+            size = int(run(["git", "cat-file", "-s", blob], cwd=wt).stdout)
+            sections[i] += f"(Binary file, size {size:,} bytes.)\n"
+        else:
+            data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
+            sections[i] = (section.partition("\n@@")[0] + "\n(Diff body left out of this prompt. "
+                           f"File size {len(data):,} bytes, line count {len(data.splitlines()):,}. "
+                           "Read the file if you need it.)\n")
+    return "".join(sections)
 
 
 def refs(pr, repo_url):
@@ -283,7 +308,7 @@ class Job:
                   "Request changes for unmet requirements.\n\n"
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
-            diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
+            diff = review_diff(wt)
             # The PR's checkout must not supply settings or hooks, so load only the worker home's.
             cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                    "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
