@@ -36,6 +36,8 @@ VERDICT_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
+REVIEW_DIFF_MAX_BYTES = 200_000
+REVIEW_DIFF_MAX_LINE = 10_000
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
 
 
@@ -109,6 +111,39 @@ def parse_review(raw, reviewer):
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
     return review
+
+
+def review_diff(wt):
+    diff = run(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                "--ignore-submodules=none", "main...HEAD", "--"], cwd=wt, text=False).stdout
+    sections = []
+    for raw in re.split(rb"(?m)^(?=diff --git )", diff):
+        binary = re.search(rb"(?m)^Binary files .* differ$", raw)
+        if not binary and len(raw) <= REVIEW_DIFF_MAX_BYTES:
+            text = raw.decode(errors="replace")
+            if max(map(len, text.split("\n"))) <= REVIEW_DIFF_MAX_LINE:
+                sections.append(text)
+                continue
+        header = raw.partition(b"\n@@")[0].decode(errors="replace").rstrip("\n")
+        old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", header).groups()
+        deleted = not new.strip("0")
+        blob = old if deleted else new
+        lines, where = "N/A (binary)", "the file"
+        if binary and not deleted:
+            size = int(run(["git", "cat-file", "-s", blob], cwd=wt).stdout)
+        else:
+            data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
+            size = len(data)
+            if not binary:
+                lines = f"{len(data.splitlines()):,}"
+            if deleted:
+                copy = wt / ".git" / "autopilot-review-deleted" / blob
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(data)
+                where = f"the deleted file at {copy}"
+        sections.append(f"{header}\n(Diff body left out of this prompt. File size {size:,} bytes, "
+                        f"line count {lines}. Read {where} if you need it.)\n")
+    return "".join(sections)
 
 
 def refs(pr, repo_url):
@@ -283,7 +318,7 @@ class Job:
                   "Request changes for unmet requirements.\n\n"
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
-            diff = run(["git", "diff", "--no-ext-diff", "main...HEAD", "--"], cwd=wt).stdout
+            diff = review_diff(wt)
             # The PR's checkout must not supply settings or hooks, so load only the worker home's.
             cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                    "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
