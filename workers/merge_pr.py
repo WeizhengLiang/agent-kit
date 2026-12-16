@@ -74,9 +74,10 @@ def has_rules(rules: Path, head: str, remaining) -> bool:
 def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaining) -> list[bytes]:
     """List the files at head that neither the reviewed change nor the base branch accounts for.
 
-    The head may differ from the base branch only in files the reviewed change touched, where the
-    branch left the file alone or a clean merge of the branch into the review gives the head's copy.
-    Each file the reviewed change touched must keep its reviewed content.
+    The head's base must be the review's base or a later one. The head may differ from the base
+    branch only in files the reviewed change touched, where the branch left the file alone or a clean
+    merge of the branch into the review gives the head's copy. Each file the reviewed change touched
+    must keep its reviewed content.
     """
     def git(*args, codes=(0,)):
         # Raw bytes: Git paths need not be UTF-8, and text mode rewrites carriage returns.
@@ -87,8 +88,8 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
                                                 result.stderr.decode(errors="replace"))
         return result
 
-    def changed(old, new):
-        names = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", old, new).stdout
+    def changed(old, new, *options):
+        names = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", *options, old, new).stdout
         return set(names.split(b"\0")) - {b""}
 
     try:
@@ -98,13 +99,19 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
             git("fetch", "--no-tags", "--no-write-fetch-head", "origin", *missing)
         reviewed_base = git("merge-base", reviewed, tip).stdout.strip().decode()
         base = git("merge-base", head, tip).stdout.strip().decode()
-        # Merge path by path. Rename detection would carry the branch's edit into a file the review
-        # renamed, and so hide a head that dropped that edit.
         tree, *conflicts = git("-c", "merge.renames=false", "merge-tree", "--write-tree", "--no-messages",
                                "--name-only", "-z", reviewed, base, codes=(0, 1)).stdout.split(b"\0")
         review = changed(reviewed_base, reviewed)
-        own = (review - changed(reviewed_base, base)) | (review - changed(tree.decode(), head) - set(conflicts))
-        return sorted((review & changed(reviewed, head)) | (changed(base, head) - own))
+        # A file the review deleted never merges cleanly with the branch's edit to it. Git 2.43's
+        # merge-tree ignores merge.renames, and so carries that edit into the file the review renamed it to.
+        deleted = changed(reviewed_base, reviewed, "--diff-filter=D")
+        merged = review - deleted - changed(tree.decode(), head) - set(conflicts)
+        own = (review - changed(reviewed_base, base)) | merged
+        extra = (review & changed(reviewed, head)) | (changed(base, head) - own)
+        if git("merge-base", "--is-ancestor", reviewed_base, base, codes=(0, 1)).returncode:
+            # A head on an older base can revert the branch's content that the review had.
+            extra |= changed(base, reviewed_base)
+        return sorted(extra)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {detail(exc)}") from exc
 

@@ -35,7 +35,7 @@ def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
-               expect_head=None, main=None, base="main", origin=None):
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False):
         elapsed = 0
         poll = 0
         merges = []
@@ -51,6 +51,10 @@ def exercise(monkeypatch, runner_hubs):
             if cmd[0] != "gh":
                 if origin is not None and "fetch" in cmd:
                     cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
+                if merge_renames and "merge-tree" in cmd:
+                    # Like Git 2.43, whose merge-tree detects renames whatever the caller configures.
+                    at = cmd.index("merge-tree")
+                    cmd = [*cmd[:at], "-c", "merge.renames=true", *cmd[at:]]
                 return real_run(cmd, **kwargs)
             current = polls[min(poll, len(polls) - 1)]
             if cmd[1:3] == ["pr", "view"]:
@@ -185,6 +189,8 @@ def make_history(repo):
     # A second review renames lib.py, which main edits.
     commit("renamed", {"app.py": app(1, 1, 1), "lib2.py": "1\n", "notes.md": "1\n"}, "base")
     commit("renamed-drops-main", {"app.py": app(1, 1, 1), "lib2.py": "1\n", "notes.md": "1\n"}, "renamed", "main")
+    # The edit reviewed as "rebase", on main, rebased back onto main's older base.
+    commit("rebased-back", reviewed, "base")
     return commits
 
 
@@ -224,14 +230,28 @@ def test_expect_head_merges_only_a_head_moved_by_main(exercise, runner_hubs, cap
         assert result == 0 and merges == [0], error
 
 
-def test_expect_head_refuses_a_head_that_drops_main_edit_to_a_renamed_file(exercise, runner_hubs, capsys):
+@pytest.mark.parametrize("merge_renames", [False, True], ids=["git-default", "merge-tree-detects-renames"])
+def test_expect_head_refuses_a_head_that_drops_main_edit_to_a_renamed_file(exercise, runner_hubs, capsys,
+                                                                          merge_renames):
     # Rename detection would carry main's lib.py edit into lib2.py and hide that the head dropped it.
     commits = make_history(runner_hubs[1] / "project")
     head = commits["renamed-drops-main"]
     result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["renamed"],
-                                 main=commits["main"])
+                                 main=commits["main"], merge_renames=merge_renames)
     assert result == 1 and merges == []
     assert capsys.readouterr().err.rstrip().endswith(": lib.py")
+
+
+@pytest.mark.parametrize("main", ["main", "main-later"])
+def test_expect_head_refuses_a_head_rebased_onto_older_main(exercise, runner_hubs, capsys, main):
+    # The head keeps the reviewed edit, but its base predates main's lib.py edit that the review had.
+    commits = make_history(runner_hubs[1] / "project")
+    reviewed, head = commits["rebase"], commits["rebased-back"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed,
+                                 main=commits[main])
+    error = capsys.readouterr().err
+    assert result == 1 and merges == []
+    assert reviewed in error and head in error and error.rstrip().endswith(": lib.py")
 
 
 def test_expect_head_reads_the_base_sha_from_the_pr(exercise, runner_hubs, capsys):
