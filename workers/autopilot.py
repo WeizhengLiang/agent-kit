@@ -114,7 +114,8 @@ def parse_review(raw, reviewer):
 
 
 def review_diff(wt):
-    diff = run(["git", "diff", "--no-color", "--no-ext-diff", "main...HEAD", "--"], cwd=wt, text=False).stdout
+    diff = run(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                "--ignore-submodules=none", "main...HEAD", "--"], cwd=wt, text=False).stdout
     sections = []
     for raw in re.split(rb"(?m)^(?=diff --git )", diff):
         binary = re.search(rb"(?m)^Binary files .* differ$", raw)
@@ -127,15 +128,20 @@ def review_diff(wt):
         old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", header).groups()
         deleted = not new.strip("0")
         blob = old if deleted else new
-        data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
-        lines = "N/A (binary)" if binary else f"{len(data.splitlines()):,}"
-        where = "the file"
-        if deleted:
-            copy = wt / ".git" / "autopilot-review-deleted" / blob
-            copy.parent.mkdir(exist_ok=True)
-            copy.write_bytes(data)
-            where = f"the deleted file at {copy}"
-        sections.append(f"{header}\n(Diff body left out of this prompt. File size {len(data):,} bytes, "
+        lines, where = "N/A (binary)", "the file"
+        if binary and not deleted:
+            size = int(run(["git", "cat-file", "-s", blob], cwd=wt).stdout)
+        else:
+            data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
+            size = len(data)
+            if not binary:
+                lines = f"{len(data.splitlines()):,}"
+            if deleted:
+                copy = wt / ".git" / "autopilot-review-deleted" / blob
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(data)
+                where = f"the deleted file at {copy}"
+        sections.append(f"{header}\n(Diff body left out of this prompt. File size {size:,} bytes, "
                         f"line count {lines}. Read {where} if you need it.)\n")
     return "".join(sections)
 

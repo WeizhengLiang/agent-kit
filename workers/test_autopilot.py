@@ -357,16 +357,22 @@ def test_claude_review_names_binary_and_oversized_files_without_their_bodies(wor
         "tall.txt": ((b"t" * 99 + b"\n") * 3_000, "3,000", False),
         "latin1.txt": ("café\n".encode("latin-1") * 50_000, "50,000", False),
         "piece.glb": (b"glTF\x02\x00\x00\x00" + bytes(1_000), "N/A (binary)", False),
+        "manual.pdf": (b"%PDF-1.7\n" + bytes(500), "N/A (binary)", False),
         "retired.json": (b"[" + b"0," * 150_000 + b"0]", "1", True),
         "retired.glb": (b"glTF\x02\x00\x00\x00" + bytes(range(256)) * 8, "N/A (binary)", True),
     }
     git("init", "-q", "-b", "main")
     git("config", "color.diff", "always")
+    git("config", "diff.astext.textconv", "head -c 8")
+    git("config", "diff.submodule", "log")
+    git("config", "diff.ignoreSubmodules", "all")
+    write(".gitattributes", b"*.pdf diff=astext\n")
     write("src/app.py", b"print('old')\n")
     for path, (content, _, deleted) in skipped.items():
         if deleted:
             write(path, content)
     git("add", "-A")
+    git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
     git("commit", "-qm", "base")
     git("switch", "-qc", "topic")
     for path, (content, _, deleted) in skipped.items():
@@ -377,13 +383,16 @@ def test_claude_review_names_binary_and_oversized_files_without_their_bodies(wor
     write("src/app.py", b"print('reviewed')\n")
     write("notes.txt", "café\n".encode("latin-1"))
     git("add", "-A")
+    git("update-index", "--add", "--cacheinfo", f"160000,{'2' * 40},vendor/lib")
     git("commit", "-qm", "topic")
 
-    copies = {}
+    copies, git_output = {}, []
 
     def run(cmd, **kw):
         if cmd[:2] in (["git", "diff"], ["git", "cat-file"]):
-            return REAL_RUN(cmd, **{**kw, "cwd": repo})
+            result = REAL_RUN(cmd, **{**kw, "cwd": repo})
+            git_output.append(result.stdout)
+            return result
         if cmd[0] == "claude":
             copies.update((p, Path(p).read_bytes()) for p in re.findall(r" at (/.+?) if you need it", kw["input"]))
         return world.run(cmd, **kw)
@@ -398,6 +407,10 @@ def test_claude_review_names_binary_and_oversized_files_without_their_bodies(wor
         assert f"File size {len(content):,} bytes, line count {lines}." in section
         assert len(section) < 1_000
         assert not deleted or copies[re.search(r" at (/.+?) if you need it", section)[1]] == content
+    assert "vendor/lib" in prompt and "2222222" in prompt
+    kept_binaries = [content for content, lines, deleted in skipped.values()
+                     if lines == "N/A (binary)" and not deleted]
+    assert not any(content in out for content in kept_binaries for out in git_output if isinstance(out, bytes))
 
 
 @pytest.mark.parametrize("revision", [HEAD, BASE], ids=["added-at-head", "deleted-at-head"])
