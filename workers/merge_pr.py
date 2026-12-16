@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +57,74 @@ def check_rules(rules: Path, head: str, remaining) -> None:
         raise RulesRefused(f"{rules.name} at {head}: {exc}") from exc
 
 
+def has_rules(rules: Path, head: str, remaining) -> bool:
+    """Report whether head, fetched when the checkout lacks it, has the rules table."""
+    def git(*args, check=True):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=rules.parent, check=check,
+                              capture_output=True, text=True, timeout=remaining())
+
+    try:
+        if git("cat-file", "-e", f"{head}^{{commit}}", check=False).returncode:
+            git("fetch", "--no-tags", "--no-write-fetch-head", "origin", head)
+        return bool(git("ls-tree", "--name-only", head, "--", rules.name).stdout)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RulesRefused(f"{rules.name} at {head}: {detail(exc)}") from exc
+
+
+def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaining) -> list[bytes]:
+    """List the files at head that neither the reviewed change nor the base branch accounts for.
+
+    The head's base must be the review's base or a later one. The head may differ from the base
+    branch only in files the reviewed change touched, where the branch left the file alone or a clean
+    merge of the branch into the review gives the head's copy. Each file the reviewed change touched
+    must keep its reviewed content.
+    """
+    def git(*args, codes=(0,)):
+        # Raw bytes: Git paths need not be UTF-8, and text mode rewrites carriage returns.
+        result = subprocess.run(["git", "--no-replace-objects", *args], cwd=checkout,
+                                capture_output=True, timeout=remaining())
+        if codes and result.returncode not in codes:
+            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout,
+                                                result.stderr.decode(errors="replace"))
+        return result
+
+    def changed(old, new, *options):
+        names = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", *options, old, new).stdout
+        return set(names.split(b"\0")) - {b""}
+
+    try:
+        missing = [sha for sha in (reviewed, head, tip)
+                   if git("cat-file", "-e", f"{sha}^{{commit}}", codes=()).returncode]
+        if missing:
+            git("fetch", "--no-tags", "--no-write-fetch-head", "origin", *missing)
+        reviewed_base = git("merge-base", reviewed, tip).stdout.strip().decode()
+        base = git("merge-base", head, tip).stdout.strip().decode()
+        tree, *conflicts = git("-c", "merge.renames=false", "merge-tree", "--write-tree", "--no-messages",
+                               "--name-only", "-z", reviewed, base, codes=(0, 1)).stdout.split(b"\0")
+        review = changed(reviewed_base, reviewed)
+        # A file the review deleted never merges cleanly with the branch's edit to it. Git 2.43's
+        # merge-tree ignores merge.renames, and so carries that edit into the file the review renamed it to.
+        deleted = changed(reviewed_base, reviewed, "--diff-filter=D")
+        merged = review - deleted - changed(tree.decode(), head) - set(conflicts)
+        own = (review - changed(reviewed_base, base)) | merged
+        extra = (review & changed(reviewed, head)) | (changed(base, head) - own)
+        if git("merge-base", "--is-ancestor", reviewed_base, base, codes=(0, 1)).returncode:
+            # A head on an older base can revert the branch's content that the review had.
+            extra |= changed(base, reviewed_base)
+        return sorted(extra)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {detail(exc)}") from exc
+
+
+def shown(path: bytes) -> str:
+    """Escape a Git path for a message. Printable UTF-8 names stay as they are."""
+    name = path.decode(errors="backslashreplace")
+    return name if name.isprintable() else repr(name)
+
+
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
-             *, checkout: Path, run_gh=None) -> None:
+             *, checkout: Path, run_gh=None, expect_head: str | None = None,
+             rules_if_present: Path | None = None) -> None:
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -74,9 +141,16 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         return json.loads(result.stdout)
 
     view = ["pr", "view", str(pr), "--repo", repo, "--json"]
-    head = read(*view, "headRefOid")["headRefOid"]
+    # A reviewed head needs the base too, read in the same response as the head.
+    pull = read(*view, "headRefOid" if expect_head is None else "headRefOid,baseRefName,baseRefOid")
+    head = pull["headRefOid"]
     if not head:
         raise RuntimeError("GitHub returned an empty PR head")
+    if expect_head is not None and head != expect_head:
+        extra = unreviewed_files(checkout, expect_head, head, pull["baseRefOid"], remaining)
+        if extra:
+            raise RuntimeError(f"head moved from reviewed {expect_head} to {head} with changes beyond "
+                               f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")
 
     while True:
         pages = read("api", f"repos/{repo}/commits/{head}/check-runs", "--method", "GET",
@@ -90,6 +164,8 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
             break
         sleep(min(5, seconds))
 
+    if rules_if_present is not None and has_rules(rules_if_present, head, remaining):
+        rules = rules_if_present
     if rules is not None:
         check_rules(rules, head, remaining)
     run_gh(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
@@ -103,13 +179,25 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         print(f"merged {repo}#{pr}; local cleanup failed: {detail(exc)}", file=sys.stderr)
 
 
+def commit_sha(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError(f"expected a full lowercase commit SHA, got {value!r}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--check", required=True, metavar="NAME")
-    parser.add_argument("--rules", type=Path, metavar="PATH",
+    tables = parser.add_mutually_exclusive_group()
+    tables.add_argument("--rules", type=Path, metavar="PATH",
                         help="path to the product's rules table, read from the PR head")
+    tables.add_argument("--rules-if-present", type=Path, metavar="PATH",
+                        help="like --rules, but skipped when the PR head has no table at PATH")
+    parser.add_argument("--expect-head", type=commit_sha, metavar="SHA",
+                        help="the reviewed head; a different head merges only if the move added just the "
+                             "base branch's content")
     parser.add_argument("--timeout", type=int, default=900, metavar="SECONDS",
                         help="maximum wait for the check and CLEAN merge state (default: 900 seconds)")
     args = parser.parse_args(argv)
@@ -117,9 +205,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be positive")
     try:
         slug, checkout = owned_repo(args.repo)
-        if args.rules and not args.rules.resolve().is_relative_to(checkout):
-            raise ValueError(f"--rules must be in {checkout}")
-        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout)
+        for flag, path in (("--rules", args.rules), ("--rules-if-present", args.rules_if_present)):
+            if path and not path.resolve().is_relative_to(checkout):
+                raise ValueError(f"{flag} must be in {checkout}")
+        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout,
+                 expect_head=args.expect_head, rules_if_present=args.rules_if_present)
     except (TimeoutError, subprocess.TimeoutExpired):
         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
               file=sys.stderr)

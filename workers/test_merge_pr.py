@@ -1,8 +1,10 @@
 """Exercise the merge CLI with a fake gh and clock."""
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -32,7 +34,8 @@ class Poll:
 def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
-    def invoke(*polls, timeout=120, push_before_merge=False, rules=None):
+    def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False):
         elapsed = 0
         poll = 0
         merges = []
@@ -46,12 +49,20 @@ def exercise(monkeypatch, runner_hubs):
 
         def gh(cmd, **kwargs):
             if cmd[0] != "gh":
+                if origin is not None and "fetch" in cmd:
+                    cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
+                if merge_renames and "merge-tree" in cmd:
+                    # Like Git 2.43, whose merge-tree detects renames whatever the caller configures.
+                    at = cmd.index("merge-tree")
+                    cmd = [*cmd[:at], "-c", "merge.renames=true", *cmd[at:]]
                 return real_run(cmd, **kwargs)
             current = polls[min(poll, len(polls) - 1)]
             if cmd[1:3] == ["pr", "view"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
-                response = {"headRefOid": current.head, "mergeStateStatus": current.state,
-                            "headRefName": "topic", "isCrossRepository": False}
+                pull = {"headRefOid": current.head, "mergeStateStatus": current.state, "headRefName": "topic",
+                        "baseRefName": base, "baseRefOid": main, "isCrossRepository": False}
+                # Like gh, answer only the requested fields.
+                response = {field: pull[field] for field in cmd[cmd.index("--json") + 1].split(",")}
             elif cmd[1] == "api":
                 assert f"repos/{REPO}/commits/{head}/check-runs" in cmd
                 response = {"check_runs": current.runs}
@@ -75,7 +86,9 @@ def exercise(monkeypatch, runner_hubs):
         monkeypatch.setattr(merge_pr.subprocess, "run", gh)
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
-            args.extend(["--rules", str(rules)])
+            args.extend([rules_flag, str(rules)])
+        if expect_head is not None:
+            args.extend(["--expect-head", expect_head])
         return merge_pr.main(args), merges, elapsed
 
     return invoke
@@ -123,6 +136,170 @@ def test_push_at_merge_propagates_github_refusal(exercise):
     assert result != 0 and merges == [0]
 
 
+RULES = 'schema = 2\n[[rule]]\nid = "guard"\nsource = "2026-12-05 missing check"\nenforced_by = ["guard.py"]\n'
+
+
+def make_history(repo):
+    """Commit a reviewed PR head, main after the review, and heads that moved since."""
+    def git(*args, stdin=b""):
+        return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org", *args],
+                              cwd=repo, input=stdin, check=True, capture_output=True).stdout.decode().strip()
+
+    def commit(name, files, *parents):
+        # Paths may be bytes, since Git allows names that are not UTF-8.
+        blobs = {os.fsencode(path): git("hash-object", "-w", "--stdin", stdin=text.encode()).encode()
+                 for path, text in files.items()}
+        entries = b"".join(b"100644 blob %s\t%s\0" % (blob, path) for path, blob in blobs.items())
+        commits[name] = git("commit-tree", git("mktree", "-z", stdin=entries), "-m", name,
+                            *(arg for parent in parents for arg in ("-p", commits[parent])))
+        git("update-ref", f"refs/fixture/{name}", commits[name])
+
+    def app(top, middle, bottom):
+        # Unchanged lines keep edits to the three places in separate merge hunks.
+        return f"{top}\n.\n.\n{middle}\n.\n.\n{bottom}\n"
+
+    commits = {}
+    base = {"app.py": app(1, 1, 1), "lib.py": "1\n", "notes.md": "1\n"}
+    reviewed = base | {"app.py": app(2, 1, 2)}
+    merged = reviewed | {"lib.py": "2\n"}
+    commit("base", base)
+    commit("reviewed", reviewed, "base")
+    commit("main", base | {"lib.py": "2\n"}, "base")
+    commit("main-later", base | {"lib.py": "2\n", "notes.md": "2\n"}, "main")
+    commit("main-overlap", base | {"app.py": "0\n" + app(1, 1, 1)}, "base")
+    commit("main-part", base | {"app.py": app(2, 1, 1)}, "base")
+    commit("main-middle", base | {"app.py": app(1, 3, 1)}, "base")
+    commit("main-deletes", {"lib.py": "1\n", "notes.md": "1\n"}, "base")
+    commit("main-odd", base | {b"caf\xe9.md": "1\n"}, "base")
+    commit("main-rules", base | {"rules.toml": RULES}, "base")
+    commit("update", merged, "reviewed", "main")
+    commit("rebase", merged, "main")
+    commit("worker", reviewed | {"notes.md": "2\n"}, "reviewed")
+    commit("worker-edits-review", reviewed | {"app.py": app(3, 1, 2)}, "reviewed")
+    commit("worker-odd", reviewed | {b"caf\xe9.md": "1\n", "a\rb.md": "1\n"}, "reviewed")
+    commit("evil-merge", merged | {"notes.md": "2\n"}, "reviewed", "main")
+    commit("drops-main", reviewed, "reviewed", "main")
+    commit("drops-review", base | {"lib.py": "2\n"}, "reviewed", "main")
+    commit("overlap-update", base | {"app.py": "0\n" + app(2, 1, 2)}, "reviewed", "main-overlap")
+    commit("part-update", reviewed, "reviewed", "main-part")
+    commit("drops-middle", reviewed, "reviewed", "main-middle")
+    commit("keeps-deleted", reviewed, "reviewed", "main-deletes")
+    commit("odd-update", reviewed | {b"caf\xe9.md": "1\n"}, "reviewed", "main-odd")
+    commit("rules-update", reviewed | {"rules.toml": RULES}, "reviewed", "main-rules")
+    # A second review renames lib.py, which main edits.
+    commit("renamed", {"app.py": app(1, 1, 1), "lib2.py": "1\n", "notes.md": "1\n"}, "base")
+    commit("renamed-drops-main", {"app.py": app(1, 1, 1), "lib2.py": "1\n", "notes.md": "1\n"}, "renamed", "main")
+    # The edit reviewed as "rebase", on main, rebased back onto main's older base.
+    commit("rebased-back", reviewed, "base")
+    return commits
+
+
+def test_expect_head_same_head_merges(exercise):
+    # No git: no commit "a" * 40 exists, and the fake has no base SHA.
+    result, merges, _ = exercise(Poll([run_info()]), expect_head=HEAD)
+    assert result == 0 and merges == [0]
+
+
+@pytest.mark.parametrize(("moved", "main", "extra"), [
+    pytest.param("update", "main", [], id="merge-of-main"),
+    pytest.param("update", "main-later", [], id="main-moved-on-after-update"),
+    pytest.param("rebase", "main", [], id="rebase-onto-main"),
+    pytest.param("worker", "main", ["notes.md"], id="extra-worker-commit"),
+    pytest.param("worker-edits-review", "main", ["app.py"], id="worker-edits-reviewed-file"),
+    pytest.param("evil-merge", "main", ["notes.md"], id="merge-adds-a-change"),
+    pytest.param("drops-main", "main", ["lib.py"], id="merge-drops-main-change"),
+    pytest.param("drops-review", "main", ["app.py"], id="merge-drops-reviewed-change"),
+    pytest.param("overlap-update", "main-overlap", ["app.py"], id="main-changed-a-reviewed-file"),
+    pytest.param("part-update", "main-part", [], id="main-landed-part-of-a-reviewed-file"),
+    pytest.param("drops-middle", "main-middle", ["app.py"], id="merge-drops-main-change-to-a-reviewed-file"),
+    pytest.param("keeps-deleted", "main-deletes", ["app.py"], id="merge-keeps-a-reviewed-file-main-deleted"),
+    pytest.param("odd-update", "main-odd", [], id="main-added-a-name-that-is-not-utf8"),
+    pytest.param("worker-odd", "main", ["'a\\rb.md'", "caf\\xe9.md"], id="worker-added-unusual-names"),
+])
+def test_expect_head_merges_only_a_head_moved_by_main(exercise, runner_hubs, capsys, moved, main, extra):
+    commits = make_history(runner_hubs[1] / "project")
+    reviewed, head = commits["reviewed"], commits[moved]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed,
+                                 main=commits[main])
+    error = capsys.readouterr().err
+    if extra:
+        assert result == 1 and merges == []
+        assert reviewed in error and head in error
+        assert error.rstrip().endswith(": " + ", ".join(extra))
+    else:
+        assert result == 0 and merges == [0], error
+
+
+@pytest.mark.parametrize("merge_renames", [False, True], ids=["git-default", "merge-tree-detects-renames"])
+def test_expect_head_refuses_a_head_that_drops_main_edit_to_a_renamed_file(exercise, runner_hubs, capsys,
+                                                                          merge_renames):
+    # Rename detection would carry main's lib.py edit into lib2.py and hide that the head dropped it.
+    commits = make_history(runner_hubs[1] / "project")
+    head = commits["renamed-drops-main"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["renamed"],
+                                 main=commits["main"], merge_renames=merge_renames)
+    assert result == 1 and merges == []
+    assert capsys.readouterr().err.rstrip().endswith(": lib.py")
+
+
+@pytest.mark.parametrize("main", ["main", "main-later"])
+def test_expect_head_refuses_a_head_rebased_onto_older_main(exercise, runner_hubs, capsys, main):
+    # The head keeps the reviewed edit, but its base predates main's lib.py edit that the review had.
+    commits = make_history(runner_hubs[1] / "project")
+    reviewed, head = commits["rebase"], commits["rebased-back"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed,
+                                 main=commits[main])
+    error = capsys.readouterr().err
+    assert result == 1 and merges == []
+    assert reviewed in error and head in error and error.rstrip().endswith(": lib.py")
+
+
+def test_expect_head_reads_the_base_sha_from_the_pr(exercise, runner_hubs, capsys):
+    # A ref lookup URL would end the branch name at '#'.
+    commits = make_history(runner_hubs[1] / "project")
+    head = commits["update"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], base="release/#42")
+    assert result == 0 and merges == [0], capsys.readouterr().err
+
+
+def test_rules_if_present_checks_a_table_the_update_brought(exercise, runner_hubs, capsys):
+    project = runner_hubs[1] / "project"
+    commits = make_history(project)
+    head = commits["rules-update"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main-rules"], rules=project / "rules.toml",
+                                 rules_flag="--rules-if-present")
+    assert result == 1 and merges == []
+    assert "guard.py" in capsys.readouterr().err
+
+
+def test_merge_reference_leaves_head_selection_to_the_tool():
+    # A head the shell reads can move before the tool reads its own.
+    reference = Path(__file__).resolve().parents[1] / "skills/coordinator/references/merge.md"
+    command = reference.read_text().split("```sh")[-1].split("```")[0]
+    assert "merge_pr.py" in command and "gh " not in command
+    assert '--expect-head "$head"' in command and '--rules-if-present "$checkout/rules.toml"' in command
+
+
+def test_expect_head_fetches_commits_missing_from_the_checkout(tmp_path, exercise):
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    commits = make_history(origin)
+    head = commits["update"]
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], origin=origin)
+    assert result == 0 and merges == [0]
+
+
+@pytest.mark.parametrize("sha", ["abc1234", "main", "A" * 40])
+def test_expect_head_must_be_a_full_sha(runner_hubs, capsys, sha):
+    with pytest.raises(SystemExit):
+        merge_pr.main(["--repo", REPO, "--pr", "9", "--check", CHECK, "--expect-head", sha])
+    assert "--expect-head" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--rules", "--rules-if-present"])
 @pytest.mark.parametrize(("case", "error"), [
     ("missing-enforcer", "guard.py"),
     ("overdue", "review_by 2000-01-01 has passed"),
@@ -130,7 +307,9 @@ def test_push_at_merge_propagates_github_refusal(exercise):
     ("clean", ""),
     ("remote-only-head", ""),
 ])
-def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, runner_hubs, capsys, case, error):
+def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, runner_hubs, capsys, flag, case, error):
+    if flag == "--rules-if-present" and case == "deleted-table":
+        error = ""  # a head without the table has nothing to check
     product = runner_hubs[1] / "project" / "rules-checkout"
     product.mkdir()
 
@@ -168,7 +347,7 @@ def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, runner_hubs, capsy
         guard.touch()
     git("add", ".")
     dirty_tree = git("write-tree")
-    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), rules=table)
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), rules=table, rules_flag=flag)
     if error:
         assert result != 0 and not merges
         assert error in capsys.readouterr().err
