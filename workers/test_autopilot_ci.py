@@ -81,6 +81,17 @@ def test_job_github_never_started_stops_the_queue_at_once(world, monkeypatch, us
     assert not world.prompts
 
 
+@pytest.mark.parametrize("bare", ["failure", "cancelled"])
+@pytest.mark.parametrize("annotated_first", [False, True], ids=["bare-first", "annotated-first"])
+def test_annotated_refusal_wins_over_a_bare_job_github_never_started(world, monkeypatch, bare, annotated_first):
+    silent = dict(failed_actions_job(world, monkeypatch, [], None, job=789), name="lint", conclusion=bare)
+    annotated = failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])
+    world.checks = [annotated, silent] if annotated_first else [silent, annotated]
+    with pytest.raises(CiDidNotRun):
+        world.execute()
+    assert_one_stop(world, stop_message(f'GitHub says: "{NOT_STARTED}".'))
+
+
 def test_job_github_never_started_after_review_refuses_the_merge_then_stops_the_queue(world, monkeypatch):
     refused = dict(failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED], job=789), name="lint")
     world.after_review = lambda: world.checks.append(refused)

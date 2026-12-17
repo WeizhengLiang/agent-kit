@@ -46,33 +46,38 @@ class CiSteps:
             # A running job rereads checks only to guard its merge, which any failed check refuses.
             # The queue's next read then reports a job GitHub never started, once.
             return checks
-        for check in failed(checks):
-            if why := self.never_started(check):
-                message = (f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
-                           f"({check['details_url']}). {why} "
-                           "Rerun the job once GitHub can start it, then restart autopilot.")
-                self.record("stop", message)
-                raise CiDidNotRun(message)
-        return checks
+        refused = [(check, notes) for check in failed(checks)
+                   if (notes := self.never_started(check)) is not None]
+        if not refused:
+            return checks
+        # A job that shows only no steps and no runner must not hide another job's note saying why.
+        check, notes = next((r for r in refused if r[1]), refused[0])
+        why = ("GitHub says: " + " ".join(f'"{note}".' for note in notes) if notes
+               else "It completed with no steps and no runner.")
+        message = (f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
+                   f"({check['details_url']}). {why} "
+                   "Rerun the job once GitHub can start it, then restart autopilot.")
+        self.record("stop", message)
+        raise CiDidNotRun(message)
 
     def never_started(self, check):
-        """Say why GitHub never started a failed Actions job, or return "" if the job ran."""
+        """Return GitHub's notes on a failed Actions job it never started, or None if the job ran.
+
+        The notes are empty when the job shows only that it completed with no steps and no runner.
+        """
         if (check.get("app") or {}).get("slug") != "github-actions":
-            return ""
+            return None
         # An Actions job's check run ID is also its job ID.
         pages = gh(self.repo, "api", f"repos/{self.remote}/check-runs/{check['id']}/annotations",
                    "--paginate", "--slurp")
         notes = [a["message"] for page in pages for a in page if a.get("message")]
         # A failed test can quote GitHub's refusal, but only GitHub's own annotation starts with it.
-        quoted = [note for note in notes if note.startswith(NOT_STARTED)]
-        if not quoted:
-            job = gh(self.repo, "api", f"repos/{self.remote}/actions/jobs/{check['id']}")
-            if job["steps"] or job["runner_name"]:
-                return ""
-            quoted = notes
-        if not quoted:
-            return "It completed with no steps and no runner."
-        return "GitHub says: " + " ".join(f'"{note}".' for note in quoted)
+        if quoted := [note for note in notes if note.startswith(NOT_STARTED)]:
+            return quoted
+        job = gh(self.repo, "api", f"repos/{self.remote}/actions/jobs/{check['id']}")
+        if job["steps"] or job["runner_name"]:
+            return None
+        return notes
 
     def failure_logs(self):
         details = ""
