@@ -7,7 +7,15 @@ Claude launches refuse `--fast`, because Claude fast mode is billed as extra usa
 Codex workers and reviews use the newest model listed in the worker Codex home's `models_cache.json` (`model = "latest"`). Each launch passes it at once, and reviews, which read the home's `config.toml`, move to it when setup runs again.
 A `--dry-run` line shows the model as `-c model="…"`, and each run's log and its PR's `Worker usage` line name it, followed by `fast mode` for a fast run.
 
-1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
+1. Read the issues in the target repo. The launcher now checks active work and blockers before it starts any worker, and a `--dry-run` checks the same.
+   Active work means issues with a running worker (as `workers/issue_check.py` finds it), an open PR that closes them, or another launch of the repo that is starting them.
+   A PR that a launch opened also keeps its issue active until GitHub lists the PR as closing the issue or the PR closes, because GitHub can list a new PR late.
+   The launcher refuses an issue whose `Blocked by` names an issue that is still open, and an issue that is active itself.
+   It also refuses an issue whose Allowed paths overlap those of an active issue, even one already closed. An active issue reserves the Allowed paths of its current body and of the body its launch started from.
+   An active issue that cannot be read or has no readable Allowed paths blocks every launch.
+   `--allow-overlap` skips only the Allowed paths checks. The launcher names each refused issue, and then it starts none of the launch's issues.
+   Launches of one repo read and check their issues one at a time and each claims its issues until it ends, so separate launches started together cannot both take overlapping paths.
+   A `--dry-run` only reads these claims: it creates and removes no files, so it also works where the worker directories cannot be written.
    Only the kit-owner hub dispatches kit workers.
 2. Set `checkout` to the local product checkout. Pass all parallel issue numbers to one launcher invocation.
    The launcher compares their globs. Sequence overlapping issues because concurrent workers could change the same files.
@@ -15,8 +23,8 @@ A `--dry-run` line shows the model as `-c model="…"`, and each run's log and i
    The launcher gives each worker a worktree, an empty `GH_CONFIG_DIR`, and the worker home of its engine.
    It refuses to start a worker when that home is not ready. It then prints the setup and login commands.
    At most `claude_max_workers` kit-started Claude runs go at once across all hubs. Other Claude runs wait for a slot.
-   A Claude launch takes its slot before it creates the worktree. After the wait it checks the home and reads the issue again.
-   When the issue's state or body changed during the wait, the launch stops with a message and creates no worktree.
+   A Claude launch takes its slot before it creates the worktree. After the wait it checks the home, reads the issue, and checks active work and blockers again.
+   When the issue's state or body changed during the wait, or active work or a blocker now refuses it, the launch stops with a message and creates no worktree.
    Launch it again to work from the current issue.
    Never copy credentials. The launcher publishes the PR using the coordinator's access.
 4. Record the PID and log path. Read each worker report and the `Worker usage` line in its PR before deciding the outcome.

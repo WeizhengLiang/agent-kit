@@ -1,13 +1,20 @@
 """Check a draft task form and warn about overlapping work before filing it."""
 
 import argparse
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-import run_workers as launcher
-from autopilot import LIST_LIMIT, gh, refs
-from new_hub import ERRORS, KIT, checkout_repo, command, detail, repo_name
+if __package__:
+    from . import run_workers as launcher  # before autopilot_github, which imports it by its script name
+    from .autopilot_github import refs, run
+    from .new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
+else:
+    import run_workers as launcher
+    from autopilot_github import refs, run
+    from new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
 
 FORM = KIT / "templates/github/ISSUE_TEMPLATE/task.yml"
 
@@ -48,10 +55,10 @@ WORKER_COMMANDS = (
 )
 
 
-def running_issues(repo):
+def running_issues(repo, run=run):
     # Worktrees and logs survive a finished worker, so neither is evidence of a live process.
     numbers = set()
-    for line in command("ps", "-axww", "-o", "command=").splitlines():
+    for line in run(["ps", "-axww", "-o", "command="], check=True).stdout.splitlines():
         match = next(filter(None, (pattern.search(line) for pattern in WORKER_COMMANDS)), None)
         if not match:
             continue
@@ -63,28 +70,57 @@ def running_issues(repo):
     return numbers
 
 
-def warn_overlaps(repo, body):
-    def listed(kind, fields):
-        return gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields)
+def active_work(repo, run=run, launches=()):
+    """Find the repo's active issues, which the worker launcher refuses to collide with.
 
-    active = running_issues(repo)
-    for pr in listed("pr", "closingIssuesReferences"):
-        active.update(refs(pr, f"https://github.com/{repo}"))
-    for issue in listed("issue", "number,body"):
-        number = issue["number"]
-        if number not in active:
-            continue
+    An issue is active while a worker runs for it, an open PR closes it, or a launch holds it. launches lists what
+    launches hold as (issue, why, the body its worker starts from, PR). A launch in progress holds its issues with no
+    PR. A launch's new PR holds its issue until GitHub lists the PR as closing the issue or the PR is no longer open,
+    because GitHub can list a new PR, or link it to its issue, some time after it opens.
+
+    Return the numbers of the open issues; for each active issue why it is active and the bodies whose Allowed paths
+    it reserves, its current body and those its launches started from; and the new PRs that hold their issues no
+    longer. An active issue can be closed already, so the open issues can omit it. Its current body then comes from
+    its own view, and is None if GitHub cannot show it.
+    """
+    def listed(kind, fields):
+        cmd = ["gh", kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields]
+        return json.loads(run(cmd, check=True).stdout)
+
+    def view(kind, number, field):
+        cmd = ["gh", kind, "view", str(number), "--repo", repo, "--json", field]
+        return json.loads(run(cmd, check=True).stdout)[field]
+
+    def current(number):
         try:
-            paths = launcher._allowed_paths(issue["body"])
-            if not paths:
-                raise ValueError("missing Allowed paths")
-        except ValueError as exc:
-            print(f"warning: cannot compare Allowed paths with active issue #{number}: {exc}")
+            return view("issue", number, "body")
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+            return None
+
+    reasons = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
+    prs = listed("pr", "number,closingIssuesReferences")
+    linked = set()
+    for pr in prs:
+        for number in refs(pr, f"https://github.com/{repo}"):
+            reasons.setdefault(number, f"open PR #{pr['number']}")
+            linked.add(number)
+    shown = {pr["number"] for pr in prs}
+    started, ended = {}, set()
+    for number, why, body, pr in launches:
+        if pr is not None and (number in linked or pr not in shown and view("pr", pr, "state") != "OPEN"):
+            ended.add(pr)
             continue
-        try:
-            launcher._check_paths(0, body, [(number, path) for path in paths])
-        except ValueError as exc:
-            print(f"warning: {exc}")
+        reasons.setdefault(number, why)
+        started.setdefault(number, []).append(body)
+    bodies = {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}
+    active = {n: (why, list(dict.fromkeys([bodies[n] if n in bodies else current(n), *started.get(n, [])])))
+              for n, why in reasons.items()}
+    return set(bodies), active, ended
+
+
+def warn_overlaps(repo, body):
+    for message in launcher.active_overlaps(0, body, active_work(repo)[1]):
+        print(f"warning: {message}")
 
 
 def main(argv=None):
