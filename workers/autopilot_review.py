@@ -74,7 +74,9 @@ def review_diff(wt):
             data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
             size = len(data)
             if not binary:
-                lines = f"{len(data.splitlines()):,}"
+                # Count "\n" boundaries in place: splitting a large generated file allocates every line.
+                count = data.count(b"\n") + (data[-1:] not in (b"", b"\n"))
+                lines = f"{count:,}"
             if deleted:
                 copy = wt / ".git" / "autopilot-review-deleted" / blob
                 copy.parent.mkdir(exist_ok=True)
