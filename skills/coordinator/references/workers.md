@@ -70,7 +70,11 @@ Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks
 The settings run Bash in the sandbox with network access and without permission prompts.
 Sandboxed commands can write only to the worktree, the uv cache and the run's own temp folder.
 Each Claude run (a launch, an autopilot fix round or a Claude review) sets `TMPDIR` and `CLAUDE_CODE_TMPDIR` to a new folder
-`/tmp/agent-kit-run-*` that only the user can open. The run's commands use the `claude-<uid>` folder inside it, and the folder goes when the run ends.
+`/tmp/agent-kit-run-*` that only the user can open. The run's commands use the `claude-<uid>` folder inside it.
+A helper process in a session of its own holds the folder. It removes the folder when the run ends,
+or when the launcher or the autopilot job that started the run ends in any other way.
+At its `--hours` deadline autopilot kills each job's process group with `SIGKILL`, and the helper still removes the folder.
+The run frees its slot before its folder goes, so other hubs do not wait while a large folder is removed.
 Without it every Claude session of the user shares `/tmp/claude-<uid>`, where one run could change another run's files.
 The folder sits directly in `/tmp`, because Claude Code gives sandboxed commands another temp folder when the path is too long for a Unix socket.
 The sandbox also lets every run write `/tmp/claude`. No kit run keeps its temp files there.
@@ -86,16 +90,22 @@ They also deny reads of credential stores to Bash and to Claude's file tools:
 (`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
 When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
 They also cover each file that a git `store` credential helper names with `--file`, for any host.
+The kit knows three credential helpers: git's `store`, `osxkeychain` and `!gh auth git-credential`.
+The keychain helper and gh keep logins in stores that the rules above deny.
+Setup and the readiness check refuse any other helper, such as `netrc -f <file>`, `cache` or `manager`, because it can keep logins in a file of its own.
+A refusal names the setting and the file or `command line` (git's name for the environment) that sets it.
+It never shows the helper's value, which can hold a token.
 Setup and the readiness check read git's settings outside any repository: the system and global files, the files they include and the environment.
 They read them with the launcher's environment and with a worker run's, which lacks variables such as `GIT_CONFIG_GLOBAL`.
+They leave out the legacy `GIT_CONFIG`, which changes what `git config` reads but not what `git fetch` uses.
 The readiness check refuses a home set up before git named another store, and lists the missing deny rules.
 git runs a helper through the shell, so the check removes quotes and backslashes and expands a `~` that starts a word.
 It refuses a helper when the shell would do more, for example expand `$HOME` or run a function, and a helper that runs a git alias.
 It also refuses a store whose file is a relative path or `--file=~/…`. Write a store as `store --file <absolute path>`.
-Before each Claude run, the launcher and autopilot read git's settings in the run's folder as well.
+Before each Claude run, the launcher and autopilot also read git's settings in the run's folder and in the checkout where the coordinator fetches.
 There git adds the repository's `.git/config` and the files that conditional includes such as `includeIf "gitdir:…"` or `"onbranch:…"` name.
-A linked worktree can match other includes than its checkout.
-When the folder names a store that the home does not deny, the run stops with a message. A launch removes the worktree that it made.
+A linked worktree can match other includes than its checkout. The checkout's branch, such as `main`, can match an `onbranch:` include that the run's branch does not.
+When either folder names a store that the home does not deny, the run stops with a message. A launch removes the worktree that it made.
 Name such a store in git's global settings and run setup again, or remove it.
 Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
 The keychain rule matters because `gh` keeps its token there.

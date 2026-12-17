@@ -30,7 +30,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -69,6 +69,14 @@ INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE
 # By default that is /tmp/claude-<uid>, which every Claude run of the user shares. When the path is too long for a
 # Unix socket, sandboxed commands get another temp folder, so each run's own folder sits directly in /tmp.
 RUN_TMP_ROOT = "/tmp"
+# A process in a session of its own makes a run's temp folder in argv[1] and prints its path. It removes the folder
+# when its stdin ends: when the process that started it closes the pipe or ends, even by SIGKILL. At its deadline,
+# autopilot kills each job's whole process group that way, and the helper is not in it.
+TMP_KEEPER = """import sys, tempfile
+with tempfile.TemporaryDirectory(prefix="agent-kit-run-", dir=sys.argv[1], ignore_cleanup_errors=True) as folder:
+    print(folder, flush=True)
+    sys.stdin.buffer.read()
+"""
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -130,12 +138,22 @@ def claude_environ(home: Path) -> dict[str, str]:
 def claude_tmp() -> Iterator[dict[str, str]]:
     """Yield the variables that give one Claude run a temp folder of its own, and remove it after the run.
 
-    Only the user can open the folder. Another run's sandbox lets it write only its own folder.
-    A folder that cannot be removed in full stays, and does not fail a finished run.
+    Only the user can open the folder. Another run's sandbox lets it write only its own folder. TMP_KEEPER holds
+    the folder, so it also goes when this process ends without cleanup. A folder that cannot be removed in full
+    stays, and does not fail a finished run.
     """
-    with TemporaryDirectory(prefix="agent-kit-run-", dir=RUN_TMP_ROOT, ignore_cleanup_errors=True) as folder:
+    keeper = subprocess.Popen([sys.executable, "-I", "-c", TMP_KEEPER, RUN_TMP_ROOT], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, cwd="/", start_new_session=True)
+    try:
+        with keeper.stdout:
+            folder = keeper.stdout.readline().strip()
+        if not folder:
+            raise OSError(f"cannot make a temp folder in {RUN_TMP_ROOT}")
         folder = os.path.realpath(folder)
         yield {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder}
+    finally:
+        keeper.stdin.close()
+        keeper.wait()
 
 
 @dataclass(frozen=True)
@@ -148,8 +166,9 @@ class Engine:
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
     queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
     scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # variables of a run's own temp folder
-    # Raises HomeNotReady when git in the run's folder names a credential store that the home lets the run read.
-    folder_ready: Callable[[Path], None]
+    # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
+    # the run read. The coordinator fetches in the checkout.
+    folder_ready: Callable[..., None]
     command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
     json: bool  # prints stream-json events on stdout
 
@@ -160,7 +179,7 @@ ENGINES = {
                      claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
                     codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
-                    lambda folder: None, codex_cmd, json=False),
+                    lambda *folders: None, codex_cmd, json=False),
 }
 
 
@@ -274,11 +293,17 @@ def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
 
 
 @contextmanager
-def run_env(gh_config: str | Path, engine: str) -> Iterator[dict[str, str]]:
-    """Yield worker_env with the engine's own temp folder for the run, which goes when the context ends."""
-    env = worker_env(gh_config, engine)
-    with ENGINES[engine].scratch() as tmp:
-        yield env | tmp
+def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
+    """Wait for a run slot. Yield its descriptors and the run's environment, with a temp folder of the run's own.
+
+    The home can change during the wait, so worker_env() checks it after the wait. At the end the slot is freed
+    before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
+    """
+    spec = ENGINES[engine]
+    with ExitStack() as tmp:
+        with spec.slot() as fds:
+            env = worker_env(gh_config, engine)
+            yield fds, env | tmp.enter_context(spec.scratch())
 
 
 class IssueChanged(ValueError):
@@ -423,14 +448,15 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
 
     # Wait for a run slot before creating the branch and worktree, so a launch that ends in the queue
     # leaves nothing behind. Check the home and the issue again after the wait: they can change while this launch waits.
-    with TemporaryDirectory(prefix="worker-gh-") as gh_config, spec.slot() as fds, run_env(gh_config, engine) as env:
+    with TemporaryDirectory(prefix="worker-gh-") as gh_config, run_slot(gh_config, engine) as (fds, env):
         if spec.queued:
             _check_unchanged(n, issue, repo, run)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
         try:
-            # git in the worktree reads the repository's settings and the conditional includes that match the worktree.
-            spec.folder_ready(wt)
+            # git reads the repository's settings and the conditional includes that match the worktree, where this
+            # launcher pushes, or the checkout, where it fetched.
+            spec.folder_ready(wt, repo)
         except HomeNotReady:  # a failed removal must not hide the refusal, which stops autopilot
             run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, check=False)
             run(["git", "branch", "-D", branch], cwd=repo, check=False)

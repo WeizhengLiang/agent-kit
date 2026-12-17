@@ -13,14 +13,16 @@ import run_workers
 import setup_claude_home
 from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
-from test_setup_claude_home import held_slots, local_claude_runs, undenied_store_outside_the_root
+from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
+                                    watch_temp_folders)
 
 REAL_RUN = subprocess.run
 
 
 @pytest.fixture(autouse=True)
 def local_claude_reviews(monkeypatch, tmp_path_factory):
-    """Claude reviews also run in the world whose stack builds with Codex."""
+    """Claude reviews also run in the world whose stack builds with Codex. Every test home, including
+    ready_worker_home's, which autouse fixtures precede, gets fixed git settings."""
     local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
 
 
@@ -325,16 +327,23 @@ def test_claude_review_frees_its_slot_before_it_reads_or_records_the_verdict(cla
     assert parsed == ([0, 0] if failure == "invalid-verdict" else [])
 
 
-def test_claude_review_never_runs_where_git_names_a_store_that_the_home_does_not_deny(world, monkeypatch, tmp_path):
-    """The review's checkout can match a conditional include in git's global settings, such as includeIf "gitdir:…"."""
+@pytest.mark.parametrize("where", ["review checkout", "source checkout"])
+def test_claude_review_never_runs_where_git_names_a_store_that_the_home_does_not_deny(world, monkeypatch, tmp_path,
+                                                                                     where):
+    """The review's checkout can match a conditional include in git's global settings, such as includeIf "gitdir:…".
+    The source checkout, in which the coordinator fetches, can match another, such as includeIf "onbranch:main"."""
     store = tmp_path / "product credentials"
-    folders = undenied_store_outside_the_root(setup_claude_home.worker_home(), monkeypatch, store)
+    repo = world.repo.resolve()
+    folders = undenied_store_outside_the_root(setup_claude_home.worker_home(), monkeypatch, store,
+                                              where={repo} if where == "source checkout" else None)
     assert world.execute("--reviewer", "claude") == 1
-    [wt] = set(folders)
+    wt = folders[0]
     assert wt.name == "worktree" and wt.parent.name.startswith("item-")
+    assert folders == ([wt, repo] if where == "source checkout" else [wt])
+    named = repo if where == "source checkout" else wt
     stops = [r[3] for r in world.rows() if r[2] == "stop"]
-    assert stops and all(f"names credential stores that the worker Claude home does not deny: ['{store}']" in stop
-                         for stop in stops)
+    assert stops and all(f"git in {named} names credential stores that the worker Claude home does not deny: "
+                         f"['{store}']" in stop for stop in stops)
     assert not any(c[0] == "claude" for c in world.calls) and not world.has("gh", "pr", "merge")
     assert not any(label.startswith("autopilot-invalid-review") for label in ap.tags(world.prs[0]))
 
@@ -353,3 +362,12 @@ def test_claude_review_runs_in_a_temp_folder_of_its_own(world, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute("--reviewer", "claude") == 0 and world.has("gh", "pr", "merge")
     assert len(folders) == 1 and not folders[0].exists()
+
+
+@pytest.mark.parametrize("verdict", ["approve", "maybe"])
+def test_claude_review_frees_its_slot_before_it_removes_its_temp_folder(claude_world, monkeypatch, verdict):
+    """Other hubs share the run slots, so they need not wait while a large temp folder goes."""
+    claude_world.verdict = {"verdict": verdict, "findings": []}
+    seen = watch_temp_folders(claude_world.claude_home, monkeypatch)
+    assert claude_world.execute("--reviewer", "claude") == 0
+    assert seen == ([0] if verdict == "approve" else [0, 0])

@@ -71,12 +71,12 @@ class FixSteps:
         prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
         cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
         # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
-        # Free it and the run's temp folder when the engine exits: publication needs no engine, and other hubs
+        # Free it and then the run's temp folder when the engine exits: publication needs no engine, and other hubs
         # share the slots.
         with ExitStack() as slot:
-            fds = slot.enter_context(engine.slot())
-            env = slot.enter_context(launcher.run_env(scratch / "gh", self.engine))  # the home can change meanwhile
-            engine.folder_ready(wt)  # before the round, so a refusal costs no fix attempt
+            fds, env = slot.enter_context(launcher.run_slot(scratch / "gh", self.engine))
+            # Before the round, so a refusal costs no fix attempt. The coordinator pushes from wt and fetches in repo.
+            engine.folder_ready(wt, Path(self.repo))
             with self.fix_round() as label:
                 output = scratch / "fix.jsonl"
                 try:

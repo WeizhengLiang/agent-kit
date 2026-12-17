@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 from contextlib import ExitStack
+from pathlib import Path
 
 from autopilot_github import Stale, run, tags
 from new_hub import INVALID_REVIEW_LABELS
@@ -114,10 +115,10 @@ class ReviewStep:
                    "-o", str(result)]
             input_args = {"stdin": subprocess.DEVNULL}
         with ExitStack() as slot:
-            fds = slot.enter_context(launcher.ENGINES[self.reviewer].slot())
             # The home and the PR can change while the review waits for a slot.
-            env = slot.enter_context(launcher.run_env(scratch / "gh", self.reviewer))
-            launcher.ENGINES[self.reviewer].folder_ready(wt)
+            fds, env = slot.enter_context(launcher.run_slot(scratch / "gh", self.reviewer))
+            # The coordinator fetches in the review's checkout and in the source checkout.
+            launcher.ENGINES[self.reviewer].folder_ready(wt, Path(self.repo))
             _, current = self.live()
             if INVALID_REVIEW_LABELS[-1] in tags(current):
                 raise Stale("two invalid reviews already recorded")
@@ -125,8 +126,8 @@ class ReviewStep:
                 try:
                     completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
                 finally:
-                    # Free the slot when the reviewer exits. Recording an invalid verdict makes GitHub requests,
-                    # and other hubs share the slots.
+                    # Free the slot and then the run's temp folder when the reviewer exits. Recording an invalid
+                    # verdict makes GitHub requests, and other hubs share the slots.
                     slot.close()
                 raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
                 print(raw, flush=True)
