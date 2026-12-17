@@ -117,6 +117,7 @@ def test_claude_fix_round_uses_the_same_engine(claude_world):
     assert claude_world.execute() == 0
     assert claude_world.has("claude", "-p") and not claude_world.has("codex", "exec", "-s", "workspace-write")
     assert "Fix PR #20" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert "one Codex usage-limit reset per task" in claude_world.prompts[0]
     assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
 
 
