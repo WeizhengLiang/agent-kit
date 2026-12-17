@@ -2,13 +2,14 @@
 while an approved PR waits for its checks."""
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import autopilot as ap
 import merge_pr
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
-                            labels, ready_worker_home, runner_hubs, world)
+                            issue, labels, pr, ready_worker_home, runner_hubs, world)
 
 
 def behind_after_review(world, base=MAIN):
@@ -572,4 +573,42 @@ def test_timeout_reading_mains_tip_for_a_comparison_keeps_the_approval(world, mo
     assert timed_out and timed_out[0] >= world.ci_seconds  # in the queue, once the update's checks passed
     assert not any(r[2] in {"failure", "unreviewed"} for r in rows)
     assert any(r[2] == "skip" and "ran out of time" in r[3] for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+def test_timeout_reading_mains_tip_in_the_queue_defers_only_its_pr(world, monkeypatch):
+    """Review of PR #103: GitHub skipped the approved head's required check, so the merge stopped. Then main moved,
+    and on three polls the queue ran out of time reading main's tip to learn whether the head has it. Another PR was
+    ready for review."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.mains.append(MAIN)
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        world.issues.append(issue(2, "docs/**"))
+        world.prs.append(pr(21, 2))
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    timed_out, started = [], []
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "ls-remote"] and len(world.prs) > 1 and len(timed_out) < 3:
+            timed_out.append(world.clock)
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    def start(job, scratch):
+        started.append((world.clock, job.item, job.action))
+        if job.item != "pr#21":
+            return inline_job(job, scratch)
+        world.prs[1]["state"] = world.issues[1]["state"] = "CLOSED"  # the other PR's item ends it
+        return SimpleNamespace(poll=lambda: 0)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    rows = world.rows()
+    assert len(timed_out) == 3 and (timed_out[0], "pr#21", "review") in started
+    assert sum(r[1] == "pr#20" and r[2] == "wait" and "ran out of time" in r[3] for r in rows) == 3
+    assert not any(r[2] == "failure" for r in rows)
+    assert any(r[2] == "merge" and r[3] == f"kept approval of {HEAD}; behind main" for r in rows)
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT

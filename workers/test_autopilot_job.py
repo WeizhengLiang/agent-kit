@@ -2,6 +2,7 @@
 import dataclasses
 import subprocess
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -200,6 +201,52 @@ def test_deferred_review_of_an_uncovered_head_keeps_waiting_for_its_required_che
     assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
     assert not any(r[2] == "failure" for r in rows)
     assert pull["state"] == "MERGED" and pull["headRefOid"] == head
+
+
+def test_update_process_that_ends_before_its_item_keeps_a_deferred_review_waiting(world, monkeypatch):
+    """Review of PR #103: the author pushed beyond the review and main moved, so the merge step left the review of the
+    push to a later poll. The process of the push's first update ended before it ran the item, as when its check of
+    the checkout fails. GitHub skipped the required check on the update of the push. Only the owner's rerun lets the
+    review start."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.advance_head(SECOND_COMMIT)
+        world.unreviewed = [b"src/extra"]
+        world.checks = [check(head=SECOND_COMMIT, name="lint"), check(head=SECOND_COMMIT, name=REQUIRED)]
+        world.mains.append(MAIN)
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    ended, updated, reviews = [], [], []
+    def start(job, scratch):
+        if job.action == "update" and not ended:
+            ended.append(world.clock)
+            return SimpleNamespace(poll=lambda: 1)  # the process exits before it runs the item
+        return inline_job(job, scratch)
+    def required(conclusion):
+        head = pull["headRefOid"]
+        world.checks = [check(head=head, name="lint"), check(head=head, name=REQUIRED, conclusion=conclusion)]
+    def run(cmd, **kw):
+        if updated and world.clock >= updated[0] + 30:
+            required("success")  # the owner reruns the required check
+        if cmd[0] == "codex":
+            reviews.append([(c["head_sha"], c["name"], c["conclusion"]) for c in world.checks])
+        result = world.run(cmd, **kw)
+        if not updated and cmd[:3] == ["gh", "pr", "update-branch"] and pull["headRefOid"] == COMMIT:
+            updated.append(world.clock)
+            required("skipped")
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    rows = world.rows()
+    assert ended and updated and ended[0] < updated[0]
+    assert len(reviews) == 2 and (COMMIT, REQUIRED, "success") in reviews[1]
+    assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
 def test_fallback_review_reads_the_checks_again_once_it_has_a_reviewer_slot(world, monkeypatch):

@@ -22,7 +22,7 @@ from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approve
                               remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
-from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
+from autopilot_merge import MERGE_WAIT_S, TIMEOUTS, succeeded, unsuccessful
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
@@ -111,10 +111,12 @@ class Queue:
                                                         job.issue["number"], job.issue["body"])
                 elif job.pr:
                     self.approvals.pop(job.pr["number"], None)
-                if (Path(scratch.name) / "rereview").is_file():
-                    self.rereviews.add(job.pr["number"])
-                elif job.pr:
-                    self.rereviews.discard(job.pr["number"])
+                rereview = Path(scratch.name) / "rereview"
+                if job.pr and rereview.is_file():  # an item that ended before it reported keeps the guard
+                    if rereview.read_text(encoding="utf-8") == "1":
+                        self.rereviews.add(job.pr["number"])
+                    else:
+                        self.rereviews.discard(job.pr["number"])
                 scratch.cleanup()
                 del self.running[n]
                 self.failures = self.failures + 1 if result else 0
@@ -250,8 +252,14 @@ class Queue:
                 # merge_pr refuses a required check that ended without success, such as a skipped one, until the
                 # owner reruns it. An update of a branch that is behind runs it again. GitHub can show BEHIND for a
                 # while after the head got main's tip, so ask Git, as a refused merge does.
-                if resume and behind and not passed and job.contains(self.repo, pr["headRefOid"], job.main_tip()):
-                    behind = False
+                if resume and behind and not passed:
+                    try:
+                        behind = not job.contains(self.repo, pr["headRefOid"], job.main_tip())
+                    except TIMEOUTS as exc:  # a later poll asks again, and the other items go on
+                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip ran out of time: "
+                                           f"{detail(exc)}")
+                        active = True
+                        continue
                 # A head that an approval does not cover is reviewed only once that check passed, even after the
                 # merge step dropped the approval.
                 if (resume or job.rereview) and not behind and job.action == "review" and not passed:

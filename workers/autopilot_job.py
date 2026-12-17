@@ -191,6 +191,6 @@ def worker(job, scratch):
     finally:
         if job.approved:  # the queue keeps it for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
-        if job.rereview:  # the PR's next review waits for its required check
-            (scratch / "rereview").touch()
+        if job.pr:  # "1" if the PR's next review waits for its required check
+            (scratch / "rereview").write_text(str(int(job.rereview)), encoding="utf-8")
     return 0
