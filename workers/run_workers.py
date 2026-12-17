@@ -1,7 +1,7 @@
 """Run several workers in parallel, one per GitHub issue.
 
 Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--engine claude|codex] [--pstack ISSUE]
-       [--dry-run] [--allow-overlap]
+       [--dry-run] [--allow-overlap] [--fast]
 
 Use the issue form's Allowed paths field or an "Allowed paths:" line in older issues.
 Separate globs with commas or spaces. Backticks can quote a path containing either.
@@ -10,9 +10,11 @@ Use *, ?, and bracket classes within a name, and ** for recursive directory matc
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
 engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
-only), with at most claude_max_workers runs at once across all hubs. A launch takes its run slot before it
-creates the worktree. Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
+only, a temp folder of its own), with at most claude_max_workers runs at once across all hubs. A launch takes its
+run slot before it creates the worktree, and stops if the issue's state or body changed during that wait.
+Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
 launch resolves: the newest listed model in the worker home's model cache when the build row says "latest".
+Codex runs on the normal tier, or in fast mode with --fast, which Claude launches refuse.
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
 """
@@ -28,8 +30,8 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -64,6 +66,20 @@ PR_BODY_MAX = 65_536  # GitHub refuses a PR body of more characters
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 # Instruction files Claude Code loads from every folder above its working directory.
 INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/rules/**")
+NO_CLAUDE_FAST = ("--fast needs --engine codex. Claude fast mode is billed as extra usage credits, "
+                  "so Claude workers never use it.")
+# Claude Code keeps its temp folder at $CLAUDE_CODE_TMPDIR/claude-<uid>, and its sandboxed commands may write there.
+# By default that is /tmp/claude-<uid>, which every Claude run of the user shares. When the path is too long for a
+# Unix socket, sandboxed commands get another temp folder, so each run's own folder sits directly in /tmp.
+RUN_TMP_ROOT = "/tmp"
+# A process in a session of its own makes a run's temp folder in argv[1] and prints its path. It removes the folder
+# when its stdin ends: when the process that started it closes the pipe or ends, even by SIGKILL. At its deadline,
+# autopilot kills each job's whole process group that way, and the helper is not in it.
+TMP_KEEPER = """import sys, tempfile
+with tempfile.TemporaryDirectory(prefix="agent-kit-run-", dir=sys.argv[1], ignore_cleanup_errors=True) as folder:
+    print(folder, flush=True)
+    sys.stdin.buffer.read()
+"""
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -72,14 +88,14 @@ def slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].rstrip("-")
 
 
-def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
+def codex_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -> list[str]:
     return [
         "codex", "exec",
         "-s", "workspace-write",
         "-c", "sandbox_workspace_write.network_access=true",
-        # Workers run on the normal tier, so fast mode never spends the Plus limit. A -c value outranks
-        # a trusted checkout's .codex/config.toml.
-        "-c", 'service_tier="default"',
+        # Workers run on the normal tier unless the launch passes --fast, because fast mode spends the plan's
+        # allowance faster. A -c value outranks a trusted checkout's .codex/config.toml.
+        "-c", f'service_tier="{"fast" if fast else "default"}"',
         # Each launch resolves the model, so a "latest" build model follows the home's model cache.
         "-c", f"model={json.dumps(codex_home.run_model())}",
         "--add-dir", uv_cache,
@@ -89,8 +105,10 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     ]
 
 
-def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
+def claude_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -> list[str]:
     """The worker home's settings hold the sandbox and permissions. The checkout supplies no settings."""
+    if fast:
+        raise ValueError(NO_CLAUDE_FAST)
     row = codex_home.engine_row(codex_home.load_stack(), "claude-code")
     hub_guides = [f"{folder}/{name}" for folder in worktree.parents if folder != folder.parent
                   for name in INHERITED_GUIDES]
@@ -118,7 +136,29 @@ def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
 
 
 def claude_environ(home: Path) -> dict[str, str]:
-    return dict(claude_home.environ(home), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="1")
+    return dict(claude_home.run_environ(home), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="1")
+
+
+@contextmanager
+def claude_tmp() -> Iterator[dict[str, str]]:
+    """Yield the variables that give one Claude run a temp folder of its own, and remove it after the run.
+
+    Only the user can open the folder. Another run's sandbox lets it write only its own folder. TMP_KEEPER holds
+    the folder, so it also goes when this process ends without cleanup. A folder that cannot be removed in full
+    stays, and does not fail a finished run.
+    """
+    keeper = subprocess.Popen([sys.executable, "-I", "-c", TMP_KEEPER, RUN_TMP_ROOT], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, cwd="/", start_new_session=True)
+    try:
+        with keeper.stdout:
+            folder = keeper.stdout.readline().strip()
+        if not folder:
+            raise OSError(f"cannot make a temp folder in {RUN_TMP_ROOT}")
+        folder = os.path.realpath(folder)
+        yield {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder}
+    finally:
+        keeper.stdin.close()
+        keeper.wait()
 
 
 @dataclass(frozen=True)
@@ -129,15 +169,22 @@ class Engine:
     pstack: str  # starts a brief in poteto-mode
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
-    command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
+    queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
+    scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # variables of a run's own temp folder
+    # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
+    # the run read. The coordinator fetches in the checkout.
+    folder_ready: Callable[..., None]
+    command: Callable[..., list[str]]  # (worktree, result, uv cache, fast=False) -> argv
     json: bool  # prints stream-json events on stdout
 
 
 ENGINES = {
     "claude": Engine("claude-code", "claude -p", claude_environ, "/pstack:poteto-mode\n\n",
-                     claude_home.require_ready_home, claude_home.slot, claude_cmd, json=True),
+                     claude_home.require_ready_home, claude_home.slot, True, claude_tmp,
+                     claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
-                    codex_home.require_ready_home, lambda: nullcontext(()), codex_cmd, json=False),
+                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
+                    lambda *folders: None, codex_cmd, json=False),
 }
 
 
@@ -250,9 +297,35 @@ def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
     return env
 
 
+@contextmanager
+def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
+    """Wait for a run slot. Yield its descriptors and the run's environment, with a temp folder of the run's own.
+
+    The home can change during the wait, so worker_env() checks it after the wait. At the end the slot is freed
+    before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
+    """
+    spec = ENGINES[engine]
+    with ExitStack() as tmp:
+        with spec.slot() as fds:
+            env = worker_env(gh_config, engine)
+            yield fds, env | tmp.enter_context(spec.scratch())
+
+
+class IssueChanged(ValueError):
+    """The issue changed while its launch waited for a run slot."""
+
+
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
     cmd = ["gh", "issue", "view", str(n), "--json", "title,body,state"]
     return json.loads(run(cmd, cwd=repo, check=True).stdout)
+
+
+def _check_unchanged(n: int, issue: dict[str, str], repo: Path, run: Run) -> None:
+    current = _read_issue(n, repo, run)
+    changed = [key for key in ("state", "body") if current[key] != issue[key]]
+    if changed:
+        raise IssueChanged(f"issue #{n}'s {' and '.join(changed)} changed while this launch waited for a run slot. "
+                           "It created no worktree. Launch it again to work from the current issue")
 
 
 def _allowed_paths(body: str) -> list[str]:
@@ -360,7 +433,7 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
-         *, start_point: str, engine: str, issue: dict[str, str] | None = None) -> str:
+         *, start_point: str, engine: str, issue: dict[str, str] | None = None, fast: bool = False) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
     spec = ENGINES[engine]
     if issue is None:
@@ -373,22 +446,32 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     wt, logs = root / branch, root / "logs"
     result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.jsonl"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
-    cmd = spec.command(wt, result, uv_cache)
+    cmd = spec.command(wt, result, uv_cache, fast=fast)
     model = passed_model(cmd)
+    tier = ", fast mode" if fast else ""  # the log and the usage line mark a fast run, to compare its usage
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
     # Wait for a run slot before creating the branch and worktree, so a launch that ends in the queue
-    # leaves nothing behind. Check the home again after the wait: it can change while this launch waits.
-    with TemporaryDirectory(prefix="worker-gh-") as gh_config, spec.slot() as fds:
-        env = worker_env(gh_config, engine)
+    # leaves nothing behind. Check the home and the issue again after the wait: they can change while this launch waits.
+    with TemporaryDirectory(prefix="worker-gh-") as gh_config, run_slot(gh_config, engine) as (fds, env):
+        if spec.queued:
+            _check_unchanged(n, issue, repo, run)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
+        try:
+            # git reads the repository's settings and the conditional includes that match the worktree, where this
+            # launcher pushes, or the checkout, where it fetched.
+            spec.folder_ready(wt, repo)
+        except HomeNotReady:  # a failed removal must not hide the refusal, which stops autopilot
+            run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, check=False)
+            run(["git", "branch", "-D", branch], cwd=repo, check=False)
+            raise
         text = brief(n, issue["title"], issue["body"], pstack, engine)
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
-            out.write(f"Worker model: {model}\n")
+            out.write(f"Worker model: {model}{tier}\n")
             out.flush()  # before the engine writes to the same file
             started = monotonic()
             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
@@ -400,7 +483,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if spec.json:
         texts, usage = claude_result(raw, result, seconds)
     else:
-        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}."
+        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}."
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
     head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
@@ -440,6 +523,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
+    parser.add_argument("--fast", action="store_true", help="run Codex workers in fast mode (Codex engine only)")
     args = parser.parse_args(argv)
     try:
         remote, repo = owned_repo(args.repo)
@@ -447,6 +531,9 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
         engine = args.engine or default_engine()
     except ERRORS as exc:
         print(detail(exc), file=sys.stderr)
+        return 1
+    if args.fast and engine != "codex":
+        print(NO_CLAUDE_FAST, file=sys.stderr)
         return 1
 
     run_command = run
@@ -493,7 +580,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     def one(n: int) -> str:
         try:
             return work(n, repo, n in args.pstack, args.dry_run, run, args.base,
-                        start_point=start_point, engine=engine, issue=issues.get(n))
+                        start_point=start_point, engine=engine, issue=issues.get(n), fast=args.fast)
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
             return _failure(n, exc)
 

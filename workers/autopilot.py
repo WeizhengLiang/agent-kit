@@ -20,11 +20,34 @@ from time import monotonic, sleep
 from autopilot_ci import ci_state
 from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
                               remaining, require_homes, run, tags)
-from autopilot_job import Job, worker
+import autopilot_job
+from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
+
+
+def worker(job, scratch):
+    """Run one item. A launch that opens a PR names it in an "opened" file, which keeps the issue reserved."""
+    record = job.record
+
+    def noted(action, *details, **options):
+        if action == "opened" and (created := re.search(r"/pull/(\d+)$", details[0])):
+            (scratch / "opened").write_text(created[1], encoding="utf-8")
+        record(action, *details, **options)
+
+    job.record = noted
+    return autopilot_job.worker(job, scratch)
+
+
+def reserved(n, body):
+    """The paths that issue n's work can change: its Allowed paths, or every path if it names none."""
+    try:
+        paths = launcher._allowed_paths(body)
+    except ValueError:
+        paths = []
+    return [(n, p) for p in paths or ["**"]]
 
 
 def start_job(job, scratch):
@@ -59,6 +82,7 @@ class Queue:
         self.running = {}
         self.approvals = {}  # PR number: approved head, issue number and issue body at the review
         self.rereviews = set()  # PR numbers whose next review waits for the required check
+        self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
         self.identity = None
@@ -78,6 +102,9 @@ class Queue:
                     raise launcher.HomeNotReady(refusal.read_text(encoding="utf-8"))
                 if result and job.action == "launch":
                     self.failed_launches.add(n)
+                opened = Path(scratch.name) / "opened"
+                if opened.is_file():
+                    self.opened[n] = int(opened.read_text(encoding="utf-8"))
                 approval = Path(scratch.name) / "approval"
                 if approval.is_file():
                     self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
@@ -124,18 +151,22 @@ class Queue:
         issues = {i["number"]: i for i in listed("issue", ISSUE_FIELDS)}
         prs = listed("pr", PR_FIELDS)
         linked = {n for p in prs for n in refs(p, url)}
+        # GitHub can list a new PR, or link it to its issue, some time after the launch that opened it ends.
+        # Until then the issue keeps its reservation, unless the issue or the PR closes.
+        shown = {p["number"] for p in prs}
+        self.opened = {n: number for n, number in self.opened.items() if n in issues and n not in linked and (
+            number in shown or gh(self.repo, "pr", "view", str(number), "--repo", remote,
+                                  "--json", "state")["state"] == "OPEN")}
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
         existing = {int(n) for n in re.findall(r"(?m)^branch refs/heads/(\d+)-", worktrees)}
         retained = existing & self.failed_launches
-        occupied = set(self.running) | ((existing & issues.keys()) - linked - retained)
-        paths = []
-        for n in occupied:
-            body = self.running[n][0].issue["body"] if n in self.running else issues[n]["body"]
-            try:
-                reserved = launcher._allowed_paths(body)
-            except ValueError:
-                reserved = []
-            paths.extend((n, p) for p in reserved or ["**"])
+        bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
+        # Workers take capacity: running jobs, and worktrees of launches that have opened no PR.
+        occupied = set(bodies) | ((existing & issues.keys()) - linked - retained - self.opened.keys())
+        # An open PR keeps its issue's paths whatever it does this tick, also before GitHub lists it.
+        held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])}
+        paths = [p for n in sorted(occupied | held)
+                 for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
         active = bool(self.running)
         start_point = ""
 
@@ -148,7 +179,9 @@ class Queue:
                 return
             try:
                 if job.action != "needs-owner":
-                    launcher._check_paths(n, job.issue["body"], paths)
+                    others = [p for p in paths if p[0] != n]  # an item's own issue never blocks it
+                    launcher._check_paths(n, job.issue["body"], others)
+                    paths[:] = others
             except ValueError as exc:
                 job.record("skip", str(exc))
                 return
@@ -250,6 +283,10 @@ class Queue:
                 continue
             if n in retained:
                 job.record("skip", "failed launch left a worktree for inspection")
+                continue
+            if n in self.opened:
+                active = True
+                job.record("wait", f"PR #{self.opened[n]} is open; GitHub does not list it as closing this issue yet")
                 continue
             if n in occupied:
                 active = True
