@@ -35,7 +35,8 @@ def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
-               expect_head=None, main=None, base="main", origin=None, merge_renames=False):
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False):
+        """Run the CLI, or with refusal=True call merge_pr directly and return the error it raises."""
         elapsed = 0
         poll = 0
         merges = []
@@ -84,6 +85,11 @@ def exercise(monkeypatch, runner_hubs):
         monkeypatch.setattr(merge_pr, "monotonic", lambda: elapsed)
         monkeypatch.setattr(merge_pr, "sleep", sleep)
         monkeypatch.setattr(merge_pr.subprocess, "run", gh)
+        if refusal:
+            with pytest.raises(RuntimeError) as caught:
+                merge_pr.merge_pr(REPO, 9, CHECK, timeout, checkout=merge_pr.owned_repo(REPO)[1],
+                                  expect_head=expect_head)
+            return caught.value, merges, elapsed
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
             args.extend([rules_flag, str(rules)])
@@ -129,6 +135,34 @@ def test_timeout_in_either_wait_refuses_merge(exercise, capsys, stuck):
     result, merges, elapsed = exercise(stuck, timeout=12)
     assert result != 0 and merges == [] and elapsed == 12
     assert "timed out" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize(("state", "message"), [("BEHIND", "behind"), ("DIRTY", "conflicts")])
+def test_branch_behind_or_conflicting_refuses_without_waiting(exercise, capsys, state, message):
+    # Strict branch protection keeps such a branch from a clean merge state until someone updates it.
+    result, merges, elapsed = exercise(Poll([run_info("in_progress", None)], state))
+    assert result == 1 and merges == [] and elapsed == 0
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("polls", "error"), [
+    ([Poll([run_info()], "BEHIND")], merge_pr.Moved),
+    ([Poll([run_info()], "DIRTY")], merge_pr.Moved),
+    ([Poll([]), Poll([run_info()], head=OTHER)], merge_pr.Moved),
+    ([Poll([run_info(conclusion="failure")])], merge_pr.CheckFailed),
+], ids=["behind", "conflicting", "pushed", "check-failed"])
+def test_refusals_name_their_cause(exercise, polls, error):
+    caught, merges, _ = exercise(*polls, refusal=True)
+    assert type(caught) is error and merges == []
+
+
+def test_head_with_unreviewed_changes_names_its_cause(exercise, runner_hubs):
+    commits = make_history(runner_hubs[1] / "project")
+    head = commits["worker"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], refusal=True)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    assert str(caught).endswith(": notes.md")
 
 
 def test_push_at_merge_propagates_github_refusal(exercise):
@@ -356,6 +390,31 @@ def test_rules_gate_uses_only_the_pr_head(tmp_path, exercise, runner_hubs, capsy
     assert git("write-tree") == dirty_tree
     assert not git("diff", "--name-only")
     assert not git("ls-files", "--others", "--exclude-standard")
+
+
+@pytest.mark.parametrize("gate", [merge_pr.check_rules, merge_pr.has_rules])
+@pytest.mark.parametrize("expiry", ["deadline", "command"])
+def test_rules_gate_reports_a_timeout_rather_than_a_refusal(tmp_path, monkeypatch, gate, expiry):
+    """A slow checkout or checker can outlast the merge wait. That says nothing about the rules."""
+    def remaining():
+        if expiry == "deadline":
+            raise TimeoutError("time limit reached")
+        return 1
+
+    def slow(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(merge_pr.subprocess, "run", slow)
+    with pytest.raises((TimeoutError, subprocess.TimeoutExpired)):
+        gate(tmp_path / "rules.toml", HEAD, remaining)
+
+
+@pytest.mark.parametrize("gate", [merge_pr.check_rules, merge_pr.has_rules])
+def test_rules_refusal_names_the_head_it_checked(tmp_path, gate):
+    # Outside a Git checkout the head can be neither read nor fetched.
+    with pytest.raises(merge_pr.RulesRefused) as caught:
+        gate(tmp_path / "rules.toml", HEAD, lambda: 30)
+    assert caught.value.head == HEAD and HEAD in str(caught.value)
 
 
 def test_merge_refuses_foreign_slug_before_gh(runner_hubs, monkeypatch, capsys):

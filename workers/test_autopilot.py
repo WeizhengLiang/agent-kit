@@ -14,15 +14,20 @@ from test_new_hub import runner_hubs, write_inventory
 
 import autopilot as ap
 import autopilot_github
+import autopilot_merge
+import merge_pr
 from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
 HEAD = "a" * 40
 BASE = "b" * 40
-COMMIT = "c" * 40
+COMMIT = "c" * 40  # the first head GitHub's branch update makes
 SECOND_COMMIT = "d" * 40
+MAIN = "e" * 40  # main after another PR merged
+UPDATED_AGAIN = "f" * 40  # the head a second branch update makes
 REPO = "octo/project"
 URL = "https://github.com/" + REPO
+REQUIRED = "ci"  # the required check that the test hub's hub.toml names
 
 
 def labels(*names):
@@ -43,9 +48,14 @@ def pr(n=20, closes=1, **fields):
                          {"number": closes, "url": f"{URL}/issues/{closes}"}]), **fields)
 
 
-def check(status="completed", conclusion="success", head=HEAD):
-    return dict(head_sha=head, name="unit", id=456, status=status, conclusion=conclusion,
-                details_url=f"{URL}/actions/runs/123/job/456")
+def check(status="completed", conclusion="success", head=HEAD, seconds=None, name="unit"):
+    """A check run. Pass name=REQUIRED for the check that the merge waits for."""
+    run = dict(head_sha=head, name=name, id=456, status=status, conclusion=conclusion,
+               details_url=f"{URL}/actions/runs/123/job/456")
+    if seconds is not None:
+        run.update(started_at="2026-12-07T10:00:00Z",
+                   completed_at=f"2026-12-07T10:{seconds // 60:02d}:{seconds % 60:02d}Z")
+    return run
 
 
 def inline_job(job, scratch):
@@ -59,7 +69,7 @@ class World:
         self.repo.mkdir(exist_ok=True)
         self.issues = [issue()]
         self.prs = [pr()]
-        self.checks = [check()]
+        self.checks = [check(name=REQUIRED)]
         self.worktrees = ""
         self.rules_revisions = set()
         self.calls = []
@@ -79,11 +89,26 @@ class World:
         self.label_slots = []
         self.worker_exit = 0
         self.worker_reply = {"type": "result", "is_error": False, "result": "fixed", "num_turns": 1}
+        self.update_heads = [COMMIT, UPDATED_AGAIN]
+        self.ci_seconds = 0  # how long checks run on a head that GitHub's branch update makes
+        self.ci_done = 0.
+        self.unreviewed = []  # merge_pr's answer for files beyond the review and main
+        self.compared = []
         monkeypatch.setattr(subprocess, "run", self.run)
 
     def advance_head(self, head):
         self.prs[0]["headRefOid"] = head
-        self.checks = [check(head=head)]
+        self.checks = [check(head=head, name=REQUIRED)]
+
+    def shown(self, pull):
+        # Required checks still running keep a PR from a clean merge state.
+        if pull["mergeStateStatus"] == "CLEAN" and self.clock < self.ci_done:
+            return dict(pull, mergeStateStatus="BLOCKED")
+        return pull
+
+    def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
+        self.compared.append((reviewed, head, tip))
+        return self.unreviewed
 
     def run(self, cmd, **kw):
         cmd = list(map(str, cmd))
@@ -96,10 +121,11 @@ class World:
             elif cmd[1:3] == ["issue", "list"]:
                 out = [i for i in self.issues if i["state"] == "OPEN"]
             elif cmd[1:3] == ["pr", "list"]:
-                out = [p for p in self.prs if p["state"] == "OPEN"]
-            elif cmd[1:3] in (["issue", "view"], ["pr", "view"]):
-                items = self.issues if cmd[1] == "issue" else self.prs
-                out = next(i for i in items if str(i["number"]) == cmd[3])
+                out = [self.shown(p) for p in self.prs if p["state"] == "OPEN"]
+            elif cmd[1:3] == ["issue", "view"]:
+                out = next(i for i in self.issues if str(i["number"]) == cmd[3])
+            elif cmd[1:3] == ["pr", "view"]:
+                out = self.shown(next(p for p in self.prs if str(p["number"]) == cmd[3]))
             elif cmd[1:3] == ["label", "list"]:
                 out = labels(*self.declared)
             elif cmd[1:3] == ["label", "create"]:
@@ -114,25 +140,34 @@ class World:
                 item["labels"].extend(labels(name))
             elif cmd[1:3] == ["pr", "update-branch"]:
                 rc = int(self.prs[0]["mergeable"] == "CONFLICTING")
-                if not rc:
+                if not rc and self.prs[0]["mergeStateStatus"] == "BEHIND":
                     self.prs[0]["mergeStateStatus"] = "CLEAN"
-                    self.advance_head(COMMIT)
+                    self.advance_head(self.update_heads.pop(0))
+                    self.ci_done = self.clock + self.ci_seconds
+                elif not rc:
+                    out = "✓ PR branch already up-to-date"  # like gh, which compares the branches itself
             elif cmd[1:3] == ["pr", "merge"]:
                 assert cmd[cmd.index("--match-head-commit") + 1] == self.prs[0]["headRefOid"]
-                self.prs[0]["state"] = "MERGED"
-                self.issues[0]["state"] = "CLOSED"
+                rc = int(self.prs[0]["mergeStateStatus"] == "BEHIND")  # strict branch protection
+                if not rc:
+                    self.prs[0]["state"] = "MERGED"
+                    self.issues[0]["state"] = "CLOSED"
             elif cmd[1:3] == ["run", "view"]:
                 assert "456" in cmd and "--log-failed" in cmd
                 out = "unit: assertion failed in parser"
             elif cmd[1] == "api" and "check-runs" in " ".join(cmd):
                 assert any(cmd[2].endswith(f"/commits/{p['headRefOid']}/check-runs") for p in self.prs)
-                out = [{"check_runs": self.checks}]
+                pending = self.clock < self.ci_done
+                out = [{"check_runs": [dict(c, status="in_progress", conclusion=None) if pending else c
+                                       for c in self.checks]}]
             elif cmd[1:3] == ["pr", "create"]:
                 self.prs.append(pr())
                 out = self.prs[-1]["url"]
             else:
                 pytest.fail(f"unexpected gh command {cmd}")
         elif cmd[0] == "git":
+            if cmd[1] == "--no-replace-objects":  # merge_pr's reads of the PR head
+                cmd = [cmd[0], *cmd[2:]]
             if cmd[1:3] == ["worktree", "list"]:
                 out = self.worktrees
             elif cmd[1:3] == ["worktree", "add"]:
@@ -168,7 +203,7 @@ class World:
             elif cmd[1] == "merge":
                 self.resolved = False
                 rc = 1
-            elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch"}:
+            elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch", "cat-file"}:
                 pytest.fail(f"unexpected git command {cmd}")
         elif cmd[0] in {"codex", "claude"}:
             env = kw["env"]
@@ -235,9 +270,12 @@ def make_world(hub, monkeypatch):
     w = World(hub, monkeypatch)
     monkeypatch.setenv("GH_TOKEN", "owner")
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
-    monkeypatch.setattr(ap, "monotonic", lambda: w.clock)
-    monkeypatch.setattr(autopilot_github, "monotonic", lambda: w.clock)
-    monkeypatch.setattr(ap, "sleep", lambda s: setattr(w, "clock", w.clock + s))
+    for module in (ap, autopilot_github, autopilot_merge, merge_pr):
+        monkeypatch.setattr(module, "monotonic", lambda: w.clock)
+    for module in (ap, autopilot_merge, merge_pr):
+        monkeypatch.setattr(module, "sleep", lambda s: setattr(w, "clock", w.clock + s))
+    # test_merge_pr.py compares real histories. Here the world decides what a moved head adds.
+    monkeypatch.setattr(merge_pr, "unreviewed_files", w.unreviewed_files)
     return w
 
 
@@ -366,7 +404,7 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check()]}]}.items():
+    for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check(name=REQUIRED)]}]}.items():
         (tmp_path / name).write_text(json.dumps(value))
     fake = bin_dir / "command"
     fake.write_text(f"#!{sys.executable}\n" + '''
@@ -380,6 +418,8 @@ with (root / "commands").open("a") as log:
 def data(name):
     return json.loads((root / name).read_text())
 if tool == "git":
+    if args[0] == "--no-replace-objects":
+        args = args[1:]
     if "get-url" in args:
         print("https://github.com/octo/project.git")
     elif args[0] == "clone":
@@ -387,10 +427,12 @@ if tool == "git":
     elif args[0] == "rev-parse":
         print("a" * 40 + "\\n" + "b" * 40)
     else:
-        assert args[0] in {"worktree", "fetch", "checkout", "ls-tree"}
+        assert args[0] in {"worktree", "fetch", "checkout", "ls-tree", "cat-file"}
 elif tool == "gh":
     if args[0] == "api":
         print(json.dumps(data("checks")))
+    elif args[:2] == ["pr", "update-branch"]:
+        print("PR branch already up-to-date")
     elif args[:2] == ["pr", "merge"]:
         assert args[args.index("--match-head-commit") + 1] == "a" * 40
         (root / "merged").touch()
