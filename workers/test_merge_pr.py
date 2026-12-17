@@ -225,6 +225,9 @@ def make_history(repo):
     commit("renamed-drops-main", {"app.py": app(1, 1, 1), "lib2.py": "1\n", "notes.md": "1\n"}, "renamed", "main")
     # The edit reviewed as "rebase", on main, rebased back onto main's older base.
     commit("rebased-back", reviewed, "base")
+    # Main reverts its lib.py edit, so its tree is base's again. A review on the revert.
+    commit("main-reverts", base, "main")
+    commit("on-revert", reviewed, "main-reverts")
     return commits
 
 
@@ -286,6 +289,17 @@ def test_expect_head_refuses_a_head_rebased_onto_older_main(exercise, runner_hub
     error = capsys.readouterr().err
     assert result == 1 and merges == []
     assert reviewed in error and head in error and error.rstrip().endswith(": lib.py")
+
+
+def test_expect_head_refuses_a_head_rebased_back_onto_an_older_base_with_the_same_tree(exercise, runner_hubs):
+    # No file differs: main's revert restored the older base's tree. The head's base still precedes the review's.
+    commits = make_history(runner_hubs[1] / "project")
+    reviewed, head = commits["on-revert"], commits["rebased-back"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed,
+                                 main=commits["main-reverts"], refusal=True)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    for sha in (reviewed, head, commits["main-reverts"], commits["base"]):
+        assert sha in str(caught)
 
 
 def test_expect_head_reads_the_base_sha_from_the_pr(exercise, runner_hubs, capsys):
