@@ -54,8 +54,8 @@ class FixSteps:
             return
         allowed = launcher._allowed_paths(self.issue["body"])
         baseline = head = self.pr["headRefOid"]
-        if conflict:
-            merged = run(["git", "merge", "--no-ff", "--no-commit", "origin/main"], cwd=wt, check=False)
+        if conflict:  # merge the main that the checkout verified. live() stops the round if main moves before the push.
+            merged = run(["git", "merge", "--no-ff", "--no-commit", self.main], cwd=wt, check=False)
             if merged.returncode:
                 conflicts = launcher._changed_paths(wt, run, "--diff-filter=U")
                 if not conflicts:
@@ -101,7 +101,7 @@ class FixSteps:
                         run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
                     raise ValueError("worker changed branch or committed")
                 if conflict:
-                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.pr["baseRefOid"]:
+                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.main:
                         raise ValueError("merge parent changed")
                     if launcher._changed_paths(wt, run, "--diff-filter=U"):
                         raise ValueError("worker left unresolved conflicts in the index")
