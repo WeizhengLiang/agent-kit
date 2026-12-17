@@ -20,7 +20,9 @@ A `--dry-run` line shows the model as `-c model="…"`, and each run's log and i
    A Claude run prints stream-json events to `logs/<n>.jsonl`. A background subagent or a scheduled reminder that wakes
    the run after a reply starts another result, so a run can end with several.
    The launcher saves every result text in order to `logs/<n>.result.md`, under `Result 1 of 3` headings and so on.
-   The PR's worker report shows them all. The `Worker usage` line adds up the turns of all results.
+   The PR's worker report shows them all when they fit GitHub's 65,536-character PR body limit.
+   Otherwise it shows the longest result and the last one, cut at the limit if needed, with a note.
+   Then read the whole report in `logs/<n>.result.md`. The `Worker usage` line adds up the turns of all results.
    It takes tokens, cost and subagents from the last result, which covers the whole run.
    When any result failed, the launcher and autopilot fix rounds publish nothing.
 

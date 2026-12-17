@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import tracemalloc
 from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Barrier, Lock
@@ -532,11 +533,50 @@ CLAUDE_RESULT = {
 }
 ONE_RESULT = [CLAUDE_INIT, said("Changed workers/file.py."), CLAUDE_RESULT]
 
-# The #54 pilot (PR #65) ended three times. The worker replied with its report while its background subagent
-# still ran, replied again when that subagent finished, and last answered its own fallback reminder.
-# Each result's num_turns counts its own part. modelUsage, total_cost_usd and subagent_stats cover the session:
-# the last result counts the subagent that the first part started. The last result is the recorded one.
-# The two earlier results are reconstructed, because `--output-format json` printed only the last.
+# The last result of the #54 pilot (PR #65), as agent-kit-wt/logs/54.json recorded it. Only its session, uuid and
+# credential fields are left out, and the name of the other hub that it mentions is replaced.
+PILOT_RECORDED = json.loads(r"""{"duration_api_ms": 700765, "stop_reason": "end_turn", "total_cost_usd": 3.352826000000001,
+"usage": {"input_tokens": 4, "cache_creation_input_tokens": 2599, "cache_read_input_tokens": 132864,
+"output_tokens": 618, "output_tokens_details": {"thinking_tokens": 163},
+"server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0}, "service_tier": "standard",
+"cache_creation": {"ephemeral_1h_input_tokens": 2599, "ephemeral_5m_input_tokens": 0}, "inference_geo": "global",
+"iterations": [{"input_tokens": 4, "output_tokens": 618, "cache_read_input_tokens": 132864,
+"cache_creation_input_tokens": 2599, "cache_creation": {"ephemeral_5m_input_tokens": 0,
+"ephemeral_1h_input_tokens": 2599}, "type": "message"}], "speed": "standard", "fallback_credit": null},
+"modelUsage": {"claude-opus-5-5": {"inputTokens": 88, "outputTokens": 75585, "cacheReadInputTokens": 3247900,
+"cacheCreationInputTokens": 165070, "webSearchRequests": 0, "costUSD": 3.352826000000001, "contextWindow": 1000000,
+"maxOutputTokens": 128000, "thinkingTokens": 53353, "cacheCreationEphemeral5mInputTokens": 43122,
+"cacheCreationEphemeral1hInputTokens": 121948, "canonicalModel": "claude-opus-5-5", "provider": "firstParty",
+"costBasis": "list"}}, "permission_denials": [], "terminal_reason": "completed", "fast_mode_state": "off",
+"fast_mode_disabled_reason": "sdk_opt_in_required", "subagent_stats": {"spawned": 1,
+"requested": {"background": 0, "foreground": 0, "unset": 1}, "started_in_background": 1, "max_depth": 1,
+"spawned_by_subagents": 0, "completed": 1, "failed": 0, "killed": {"parent": 0, "user": 0, "system": 0},
+"refused": {"depth_limit": 0, "concurrency_limit": 0, "budget": 0}, "by_type": {"pstack:poteto-agent": 1}},
+"safety_stops": 0, "is_error": false, "num_turns": 1, "subtype": "success", "api_error_status": null,
+"ttft_ms": 2349, "type": "result", "duration_ms": 6099, "ttft_stream_ms": 909, "time_to_request_ms": 33,
+"first_content_frame_ms": 909, "queued_turn_count": 0, "result_index": 2}""") | {"result": """\
+This was the fallback reminder I'd scheduled, and everything it asks for was already done in my last reply. \
+Nothing changed after that.
+
+- **Subagent.** It finished, and I reviewed its diff to `workers/autopilot.py` (one new `review_diff` function \
+and two limits). I also fixed a stray blank line in the test file, which my own earlier edit had left.
+- **Tests.** The full suite passes (480 tests), and both CI checks (`stack_check` and `rules_check`) pass. \
+The new test failed on main's code and passes with the fix.
+- **Edge cases.** Deleted files, deleted and modified binaries, a file replaced by a symlink, and a non-ASCII \
+filename each got the right note on a real repo.
+- **Prompt size.** For the test's large-file PR, Claude's stdin went from 4,584,242 bytes before the fix to \
+1,471 bytes after (measured on the same scenario).
+
+One thing still needs you. A real Claude verdict on a 4 MB PR (done check 2) needs the worker home's own Claude \
+login, which this task didn't have. Once this lands, remove `autopilot-invalid-review-1`, \
+`autopilot-invalid-review-2` and `needs-owner` from PR #48 in `other-hub`. Then rerun autopilot with \
+`--reviewer claude`.
+
+Nothing is committed or pushed."""}
+# That pilot ended three times. The worker replied with its report while its background subagent still ran, replied
+# again when that subagent finished, and last answered its own fallback reminder: the recorded result above.
+# `--output-format json` printed only that last result, so the first two are rebuilt from what it says.
+# Each result's num_turns counts its own part. modelUsage, total_cost_usd and subagent_stats cover the session.
 PILOT_REPORT = """Added `review_diff` to `workers/autopilot.py`, so a review prompt carries a bounded diff.
 
 - **Tests.** Wrote the large-PR test first. It failed on main and passes now. The full suite passes.
@@ -544,10 +584,7 @@ PILOT_REPORT = """Added `review_diff` to `workers/autopilot.py`, so a review pro
 
 Nothing is committed or pushed."""
 PILOT_SUBAGENT_REPLY = "The subagent finished. I reviewed its diff and fixed a stray blank line in the test file."
-PILOT_REMINDER_REPLY = """This was the fallback reminder I'd scheduled, and everything it asks for was already done \
-in my last reply. Nothing changed after that.
-
-Nothing is committed or pushed."""
+PILOT_REMINDER_REPLY = PILOT_RECORDED["result"]
 PILOT_RUN = [
     CLAUDE_INIT, said(PILOT_REPORT),
     CLAUDE_RESULT | {"result": PILOT_REPORT, "num_turns": 31, "result_index": 0, "total_cost_usd": 2.9,
@@ -558,16 +595,13 @@ PILOT_RUN = [
                      "subagent_stats": {"spawned": 1, "started_in_background": 1, "completed": 1},
                      "modelUsage": {"claude-opus-5-5": model_usage(3_100_000, 74_000, 162_000, 84)}},
     said(PILOT_REMINDER_REPLY),
-    CLAUDE_RESULT | {"result": PILOT_REMINDER_REPLY, "num_turns": 1, "result_index": 2, "duration_ms": 6099,
-                     "total_cost_usd": 3.352826000000001,
-                     "subagent_stats": {"spawned": 1, "started_in_background": 1, "completed": 1},
-                     "modelUsage": {"claude-opus-5-5": model_usage(3_247_900, 75_585, 165_070, 88)}},
+    PILOT_RECORDED,
 ]
 
 
 def stream(events) -> str:
-    """stream-json output: one JSON object per line."""
-    return "".join(json.dumps(event) + "\n" for event in events)
+    """stream-json output: one JSON object per line. Claude Code writes characters such as U+2028 unescaped."""
+    return "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
 
 
 def claude_worker(run, events=ONE_RESULT, returncode=0):
@@ -741,14 +775,30 @@ def test_codex_option_keeps_the_worker_codex_home_check(tmp_path, monkeypatch, c
 
 
 FAILED_RESULT = CLAUDE_RESULT | {"is_error": True, "subtype": "error_max_turns"}
+# The result that Claude Code 2.1.349 printed in stream-json without a login, less its session and uuid.
+# Its subtype says success, so only is_error shows the failure.
+NOT_LOGGED_IN = json.loads("""{"duration_api_ms": 0, "stop_reason": "stop_sequence", "total_cost_usd": 0,
+"usage": {"output_tokens_details": {"thinking_tokens": 0}, "input_tokens": 0, "cache_creation_input_tokens": 0,
+"cache_read_input_tokens": 0, "output_tokens": 0, "server_tool_use": {"web_search_requests": 0,
+"web_fetch_requests": 0}, "service_tier": "standard", "cache_creation": {"ephemeral_1h_input_tokens": 0,
+"ephemeral_5m_input_tokens": 0}, "inference_geo": "", "iterations": [], "speed": "standard", "fallback_credit": null},
+"modelUsage": {}, "permission_denials": [], "terminal_reason": "api_error", "fast_mode_state": "off",
+"fast_mode_disabled_reason": "sdk_opt_in_required", "subagent_stats": {"spawned": 0, "requested": {"background": 0,
+"foreground": 0, "unset": 0}, "started_in_background": 0, "max_depth": 0, "spawned_by_subagents": 0, "completed": 0,
+"failed": 0, "killed": {"parent": 0, "user": 0, "system": 0}, "refused": {"depth_limit": 0, "concurrency_limit": 0,
+"budget": 0}, "by_type": {}}, "safety_stops": 0, "is_error": true, "num_turns": 1, "subtype": "success",
+"api_error_status": null, "api_error": "no_credential", "result": "Not logged in · Please run /login",
+"type": "result", "duration_ms": 20, "queued_turn_count": 0, "result_index": 0, "model_usage_since_last_result": {},
+"written_at": "2026-12-17T05:00:10.991Z"}""")
 
 
 @pytest.mark.parametrize(("returncode", "events"), [
     (1, ONE_RESULT),
     (0, [CLAUDE_INIT, FAILED_RESULT]),
+    (0, [CLAUDE_INIT, said(NOT_LOGGED_IN["result"]), NOT_LOGGED_IN]),
     (0, [*PILOT_RUN[:3], FAILED_RESULT | {"result_index": 1}, *PILOT_RUN[-2:]]),  # a later result succeeds
     (0, [CLAUDE_INIT, said("Changed workers/file.py.")]),  # the output ends before any result
-], ids=["exit-1", "error-result", "error-in-the-middle", "no-result"])
+], ids=["exit-1", "error-result", "recorded-not-logged-in", "error-in-the-middle", "no-result"])
 def test_failed_claude_run_publishes_nothing(tmp_path, monkeypatch, capsys, ready_claude_home, returncode, events):
     run, calls = fake()
     monkeypatch.setattr(subprocess, "run", claude_worker(run, events, returncode))
@@ -793,3 +843,100 @@ Worker usage: 29.5 min, 34 turns in 3 results, 3,413,058 input tokens (3,247,900
 75,585 output tokens, $3.35 estimated cost, 1 subagents.
 
 {PILOT_PR_REPORT}"""
+
+
+# U+0085, U+2028 and U+2029 are legal unescaped in a JSON string, and str.splitlines() splits at each of them.
+SEPARATORS = "\x85\u2028\u2029"
+SEPARATED_RUN = [
+    CLAUDE_INIT, said(f"Reading a file{SEPARATORS}with separators."),
+    {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": f"line one{SEPARATORS}line two"}]}},
+    CLAUDE_RESULT | {"result": f"Changed workers/file.py.{SEPARATORS}Done."},
+]
+
+
+def test_unicode_line_separators_in_the_stream_do_not_stop_a_run(tmp_path, monkeypatch, ready_claude_home):
+    assert SEPARATORS in stream(SEPARATED_RUN)  # written raw, as Claude Code writes them
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, SEPARATED_RUN))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == f"Changed workers/file.py.{SEPARATORS}Done."
+    assert body_of(calls).endswith(f"Changed workers/file.py.{SEPARATORS}Done.")
+    # Autopilot fix rounds parse the captured output with the same parser.
+    assert run_workers.claude_report(stream(SEPARATED_RUN)) == [SEPARATED_RUN[-1]]
+
+
+def long_run(lines: int, size: int) -> list[dict]:
+    """A run whose tool outputs are each `size` characters, with an emoji that widens Python strings."""
+    output = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "🙂" + "x" * (size - 1)}]}}
+    return [CLAUDE_INIT, *[output] * lines, CLAUDE_RESULT]
+
+
+def peak_bytes(parse) -> int:
+    tracemalloc.start()
+    try:
+        parse()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_parsing_a_long_stream_holds_one_line_at_a_time(tmp_path):
+    raw, result = tmp_path / "1.jsonl", tmp_path / "1.result.md"
+    text = stream(long_run(lines=128, size=64 * 1024))  # 8 MiB of tool output, 32 MiB as Python strings
+    raw.write_text(text, encoding="utf-8")
+    # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
+    assert peak_bytes(lambda: run_workers.claude_result(raw, result, 60.0)) < 4 * 2 ** 20
+    assert result.read_text() == CLAUDE_RESULT["result"]
+    # Autopilot captures the output. Parsing it adds about one line, not another copy of the output.
+    assert peak_bytes(lambda: run_workers.claude_report(text)) < 4 * 2 ** 20
+
+
+def body_of(calls) -> str:
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    return create[create.index("--body") + 1]
+
+
+def test_pr_body_shows_the_longest_result_and_the_last_when_all_are_too_long(tmp_path, monkeypatch,
+                                                                              ready_claude_home):
+    texts = ["a" * 23_000, "b" * 24_000, "c" * 22_000]  # 69,000 characters together, each one fits
+    events = [CLAUDE_INIT, *(CLAUDE_RESULT | {"result": text, "result_index": i} for i, text in enumerate(texts))]
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, events))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+
+    saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
+    assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
+    body = body_of(calls)
+    assert len(body.encode()) <= run_workers.PR_BODY_MAX
+    assert body.endswith(f"""## Worker report
+
+### Result 2 of 3
+
+{texts[1]}
+
+### Result 3 of 3
+
+{texts[2]}{SHORTENED}""")
+
+
+SHORTENED = "\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/1.result.md holds the whole report.)"
+
+
+@pytest.mark.parametrize(("texts", "start"), [
+    (["€" * 30_000], ""),  # 90,000 UTF-8 bytes in one result
+    (["short report", "€" * 30_000, "reply to a reminder"], "### Result 2 of 3\n\n"),
+], ids=["one-result", "longest-of-three"])
+def test_pr_body_cuts_a_report_that_alone_is_too_long(texts, start):
+    head = "Closes #1.\n\n## Worker report\n\n"
+    body = run_workers.pr_body(head, texts, "logs/1.result.md")
+    # The cut keeps whole characters: each € is 3 UTF-8 bytes.
+    fits = (run_workers.PR_BODY_MAX - len((head + start + SHORTENED).encode())) // 3
+    assert body == head + start + "€" * fits + SHORTENED
+    assert run_workers.PR_BODY_MAX - 3 < len(body.encode()) <= run_workers.PR_BODY_MAX
+
+
+def test_pr_body_keeps_a_report_that_fits_unchanged():
+    texts = ["x" * 65_000]
+    assert run_workers.pr_body("Closes #1.\n\n", texts, "logs/1.result.md") == "Closes #1.\n\n" + texts[0]

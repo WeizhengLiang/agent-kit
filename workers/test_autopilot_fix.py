@@ -7,7 +7,7 @@ import pytest
 import autopilot as ap
 import setup_claude_home
 from test_autopilot import SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home, runner_hubs, world
-from test_run_workers import PILOT_RUN, hold_every_slot, stream
+from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, stream
 from test_setup_claude_home import held_slots
 
 
@@ -150,9 +150,10 @@ def claude_prints(world, monkeypatch, events):
     monkeypatch.setattr(subprocess, "run", run)
 
 
-def test_claude_fix_round_with_several_results_publishes(claude_world, monkeypatch):
+@pytest.mark.parametrize("events", [PILOT_RUN, SEPARATED_RUN], ids=["three-results", "unicode-separators"])
+def test_claude_fix_round_publishes(claude_world, monkeypatch, events):
     claude_world.checks = [check(conclusion="failure")]
-    claude_prints(claude_world, monkeypatch, PILOT_RUN)
+    claude_prints(claude_world, monkeypatch, events)
     assert claude_world.execute() == 0
     assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
 
