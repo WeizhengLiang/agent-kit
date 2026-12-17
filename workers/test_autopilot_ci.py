@@ -81,15 +81,60 @@ def test_job_github_never_started_stops_the_queue_at_once(world, monkeypatch, us
     assert not world.prompts
 
 
-@pytest.mark.parametrize("bare", ["failure", "cancelled"])
-@pytest.mark.parametrize("annotated_first", [False, True], ids=["bare-first", "annotated-first"])
-def test_annotated_refusal_wins_over_a_bare_job_github_never_started(world, monkeypatch, bare, annotated_first):
-    silent = dict(failed_actions_job(world, monkeypatch, [], None, job=789), name="lint", conclusion=bare)
+def lookup_fails(world, monkeypatch, path):
+    """Make GitHub fail to answer this API path, as a server error does."""
+    serve = subprocess.run
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "api", path]:
+            world.calls.append(list(cmd))
+            raise subprocess.CalledProcessError(1, cmd, "", "gh: Server Error (HTTP 502)\n")
+        return serve(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize("other_notes", [[], ["Node.js 16 actions are deprecated."]], ids=["bare", "unrelated-note"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+@pytest.mark.parametrize("annotated_first", [False, True], ids=["other-first", "annotated-first"])
+def test_refusal_wins_over_another_job_github_never_started(world, monkeypatch, other_notes, conclusion,
+                                                            annotated_first):
+    other = dict(failed_actions_job(world, monkeypatch, [], None, other_notes, job=789), name="lint",
+                 conclusion=conclusion)
     annotated = failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])
-    world.checks = [annotated, silent] if annotated_first else [silent, annotated]
+    world.checks = [annotated, other] if annotated_first else [other, annotated]
     with pytest.raises(CiDidNotRun):
         world.execute()
     assert_one_stop(world, stop_message(f'GitHub says: "{NOT_STARTED}".'))
+
+
+@pytest.mark.parametrize("path", ["check-runs/789/annotations", "actions/jobs/789"])
+@pytest.mark.parametrize("refused_first", [False, True], ids=["lookup-first", "refused-first"])
+def test_failed_lookup_of_one_job_keeps_the_refusal_of_another(world, monkeypatch, path, refused_first):
+    unread = dict(failed_actions_job(world, monkeypatch, RAN, "GitHub Actions 2", ["Process completed."], job=789),
+                  name="lint")
+    refused = failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])
+    lookup_fails(world, monkeypatch, f"repos/{REPO}/{path}")
+    world.checks = [refused, unread] if refused_first else [unread, refused]
+    with pytest.raises(CiDidNotRun) as stop:
+        world.execute()
+    message = stop_message(f'GitHub says: "{NOT_STARTED}". Could not check job lint '
+                           f'({URL}/actions/runs/123/job/789): "gh: Server Error (HTTP 502)".')
+    assert stop.value.code == message
+    assert world.clock == 0  # no retry tick
+    assert_one_stop(world, message)
+
+
+def test_failed_lookup_without_a_refusal_is_retried_as_an_ordinary_failure(world, monkeypatch):
+    unread = dict(failed_actions_job(world, monkeypatch, RAN, "GitHub Actions 2", [], job=789), name="lint")
+    ran = failed_actions_job(world, monkeypatch, RAN, "GitHub Actions 2", ["Process completed."])
+    lookup_fails(world, monkeypatch, f"repos/{REPO}/actions/jobs/789")
+    world.checks = [unread, ran]
+    assert world.execute() == 1
+    rows = world.rows()
+    assert sum(r[2] == "failure" and "gh: Server Error (HTTP 502)" in r[3] for r in rows) == 3
+    assert rows[-1][2:4] == ["stop", "three consecutive failures"]
+    assert not any("CI did not run" in r[3] for r in rows)
+    assert not world.prompts
 
 
 def test_job_github_never_started_after_review_refuses_the_merge_then_stops_the_queue(world, monkeypatch):

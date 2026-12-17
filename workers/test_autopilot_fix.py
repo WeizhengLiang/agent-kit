@@ -1,13 +1,14 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
 import os
 import subprocess
+import sys
 
 import pytest
 
 import autopilot as ap
 import setup_claude_home
 from test_autopilot import SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home, runner_hubs, world
-from test_run_workers import hold_every_slot
+from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
 from test_setup_claude_home import held_slots
 
 
@@ -138,6 +139,68 @@ def test_failed_claude_fix_publishes_nothing(claude_world):
     assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
     assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
     assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
+
+
+def test_claude_fix_that_exits_nonzero_publishes_nothing(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    claude_world.worker_exit = 1  # with a successful result in its output
+    claude_world.execute()
+    assert claude_world.has("claude", "-p")
+    assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
+    assert any(r[2] == "failure" and "non-zero exit status 1" in r[3] for r in claude_world.rows())
+
+
+REAL_RUN = subprocess.run  # before a world replaces it
+
+
+def claude_worker(world, monkeypatch, start):
+    """Run the world's Claude workers with start(cmd, **kw), after the world's own checks of the run."""
+    def run(cmd, **kw):
+        if cmd[:2] != ["claude", "-p"] or "--json-schema" in cmd:
+            return world.run(cmd, **kw)
+        done = world.run(cmd, **(kw | {"stdout": None}))
+        return start(cmd, **kw) or done
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def claude_prints(world, monkeypatch, events):
+    """Make the world's Claude workers print these stream-json events to the file that takes their output."""
+    claude_worker(world, monkeypatch, lambda cmd, stdout, **kw: stdout.write(stream(events)) and None)
+
+
+@pytest.mark.parametrize("events", [PILOT_RUN, SEPARATED_RUN], ids=["three-results", "unicode-separators"])
+def test_claude_fix_round_publishes(claude_world, monkeypatch, events):
+    claude_world.checks = [check(conclusion="failure")]
+    claude_prints(claude_world, monkeypatch, events)
+    assert claude_world.execute() == 0
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
+
+
+@pytest.mark.parametrize("failed", [0, 1, 2])
+def test_claude_fix_round_with_any_failed_result_publishes_nothing(claude_world, monkeypatch, failed):
+    claude_world.checks = [check(conclusion="failure")]
+    results = [i for i, event in enumerate(PILOT_RUN) if event["type"] == "result"]
+    events = list(PILOT_RUN)
+    events[results[failed]] = events[results[failed]] | {"is_error": True, "subtype": "error_during_execution"}
+    claude_prints(claude_world, monkeypatch, events)
+    claude_world.execute()
+    assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
+    assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
+    assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
+
+
+def test_claude_fix_round_parses_a_long_stream_one_line_at_a_time(claude_world, monkeypatch, tmp_path):
+    """The verbose stream holds every tool output, so a fix round must not hold the whole of it in memory."""
+    printed = tmp_path / "printed.jsonl"
+    printed.write_text(stream(long_run(lines=128, size=64 * 1024)), encoding="utf-8")  # 8 MiB, 32 MiB as str
+    copy = "import shutil, sys; shutil.copyfileobj(open(sys.argv[1], 'rb'), sys.stdout.buffer)"
+    # A real process prints it, so the fix round gets it only through what it gives the process for stdout.
+    claude_worker(claude_world, monkeypatch, lambda cmd, **kw: REAL_RUN(
+        [sys.executable, "-I", "-c", copy, str(printed)], **kw))
+    claude_world.checks = [check(conclusion="failure")]
+    # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
+    assert peak_bytes(claude_world.execute) < 4 * 2 ** 20
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
 
 
 def test_fix_round_is_reserved_only_while_it_holds_a_slot(claude_world):

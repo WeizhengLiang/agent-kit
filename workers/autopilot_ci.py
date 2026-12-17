@@ -2,7 +2,8 @@
 import re
 from urllib.parse import urlsplit
 
-from autopilot_github import gh, run
+from autopilot_github import ERRORS, gh, run
+from new_hub import detail
 
 NOT_STARTED = "The job was not started because"
 
@@ -46,16 +47,28 @@ class CiSteps:
             # A running job rereads checks only to guard its merge, which any failed check refuses.
             # The queue's next read then reports a job GitHub never started, once.
             return checks
-        refused = [(check, notes) for check in failed(checks)
-                   if (notes := self.never_started(check)) is not None]
+        refused, unread = [], []
+        for check in failed(checks):
+            try:
+                notes = self.never_started(check)
+            except ERRORS as exc:
+                # One failed read must not hide a refusal that another job confirms.
+                unread.append((check, exc))
+            else:
+                if notes is not None:
+                    refused.append((check, notes))
         if not refused:
+            if unread:
+                raise unread[0][1]
             return checks
-        # A job that shows only no steps and no runner must not hide another job's note saying why.
-        check, notes = next((r for r in refused if r[1]), refused[0])
+        # GitHub's refusal says why. Another job's notes, or a job with no notes, must not hide it.
+        check, notes = max(refused, key=lambda r: (any(n.startswith(NOT_STARTED) for n in r[1]), bool(r[1])))
         why = ("GitHub says: " + " ".join(f'"{note}".' for note in notes) if notes
                else "It completed with no steps and no runner.")
+        errors = "".join(f' Could not check job {c["name"]} ({c["details_url"]}): "{detail(exc)}".'
+                         for c, exc in unread)
         message = (f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
-                   f"({check['details_url']}). {why} "
+                   f"({check['details_url']}). {why}{errors} "
                    "Rerun the job once GitHub can start it, then restart autopilot.")
         self.record("stop", message)
         raise CiDidNotRun(message)
