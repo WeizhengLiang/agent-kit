@@ -24,8 +24,9 @@ engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, 
 only, a temp folder of its own), with at most claude_max_workers runs at once across all hubs. A launch takes its
 run slot before it creates the worktree. It stops if the issue's state or body changed during that wait, or if the
 active work and blockers, checked again, now refuse it.
-Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
-launch resolves: the newest listed model in the worker home's model cache when the build row says "latest".
+Codex runs `codex exec` under the worker home's agent-kit-worker permission profile (writes to the worktree and
+the uv cache, network on, no reads of credential stores) with the model that the launch resolves: the newest
+listed model in the worker home's model cache when the build row says "latest".
 Codex runs on the normal tier, or in fast mode with --fast, which Claude launches refuse.
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
@@ -104,12 +105,14 @@ def slug(title: str) -> str:
 
 
 def codex_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -> list[str]:
+    """No -s: Codex would then ignore the worker profile and use its older sandbox, which reads every file."""
     return [
         "codex", "exec",
-        "-s", "workspace-write",
-        "-c", "sandbox_workspace_write.network_access=true",
+        # The worker home's profile writes the worktree and the uv cache, reaches the network and cannot read
+        # the credential stores. A -c value outranks a trusted checkout's .codex/config.toml.
+        "-c", f"default_permissions={json.dumps(codex_home.PROFILE)}",
         # Workers run on the normal tier unless the launch passes --fast, because fast mode spends the plan's
-        # allowance faster. A -c value outranks a trusted checkout's .codex/config.toml.
+        # allowance faster.
         "-c", f'service_tier="{"fast" if fast else "default"}"',
         # Each launch resolves the model, so a "latest" build model follows the home's model cache.
         "-c", f"model={json.dumps(codex_home.run_model())}",
