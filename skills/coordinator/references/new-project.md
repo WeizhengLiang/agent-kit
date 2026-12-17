@@ -1,6 +1,6 @@
 # Set up a new project
 
-The owner can run `/new-project OWNER/NAME [FOLDER] [--create-repo]` in any Claude Code session. For a setup request in a hub, read `kit` from its `hub.toml`. Set `CLAUDE_SKILL_DIR` to `$kit/skills/new-project` and `CLAUDE_PROJECT_DIR` to the session's start folder. Run the [command in `/new-project`](../../new-project/SKILL.md). Append the quoted folder and flag when requested.
+The owner can run `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` in any Claude Code session. For a setup request in a hub, read `kit` from its `hub.toml`. Set `CLAUDE_SKILL_DIR` to `$kit/skills/new-project` and `CLAUDE_PROJECT_DIR` to the session's start folder. Run the [command in `/new-project`](../../new-project/SKILL.md). Append the quoted folder and flag when requested.
 
 To adopt or refresh an existing hub, pass its folder and `--adopt`. Preserve its recorded ownership. Pass `--kit-owner` only for the designated owner hub. Use `--required-check NAME` when the required job differs from the default (`ci` for products, `check` for agent-kit).
 
@@ -8,8 +8,10 @@ On refresh, the script updates the repository list in a kit-generated guide. Pre
 
 Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.toml`. Installation refreshes the registered hubs' Claude deny rules and preserves their custom settings. If a project check reports a missing `from:<hub name>` label, run `python3 "$kit/workers/new_hub.py" --hub "$hub" --check --create-labels`.
 
-`--create-repo` requires an unused name. It creates a private repo, seeds the task form and CI workflow on `main`, configures squash merges and branch deletion, protects `main`, then adds labels.
+`--create-repo` requires an unused name. It creates a private repo, or a public one with `--public`. It seeds the task form and CI workflow on `main`, configures squash merges and branch deletion, protects `main`, then adds labels. A public repo runs GitHub-hosted CI for free and gets branch protection on GitHub Free.
 For an existing repo, configure merge settings, open a first PR with the form and workflow, merge on green, protect `main`, then add labels. Report the script's launch step, failures and fix steps.
+
+On a kit user's machine, `/agent-kit:setup` keeps the kit at `~/.agent-kit/agent-kit` and makes the first hub. That machine has no kit-owner hub. When you omit `FOLDER`, an occupied start folder puts the hub beside the registered hubs.
 
 ## Where CI runs
 
@@ -18,5 +20,5 @@ Each CI job reads its runner from the `CI_RUNS_ON` repository variable. Without 
 - To move a repo to the desktop runner, run `gh variable set CI_RUNS_ON --repo OWNER/NAME --body '["self-hosted","linux","x64"]'`.
 - To move it back, run `gh variable delete CI_RUNS_ON --repo OWNER/NAME`.
 - A personal account cannot share one runner across repos. So each repo needs its own runner registration on the desktop.
-- Use self-hosted runners only on private repos, because the runner executes the code of every PR branch.
+- Use self-hosted runners only on private repos, because the runner executes the code of every PR branch. Never set `CI_RUNS_ON` on a public repo.
 - Set the variable only after the repo's runner shows as online.

@@ -26,11 +26,16 @@ state = json.loads((root / "state").read_text())
 remote = root / "remote.git"
 with (root / "calls").open("a") as log:
     print(json.dumps(args), file=log)
-if args[:2] == ["repo", "create"]:
-    if state["exists"] or args[3:] != ["--private"]:
-        sys.exit("repository already exists or is not private")
+if args == ["--version"]:
+    print("gh version " + state.get("version", "2.104.0") + " (2026-11-12)")
+elif args == ["api", "user", "--jq", ".login"]:
+    print(state.get("user", "team"))
+elif args[:2] == ["repo", "create"]:
+    if state["exists"] or args[3:] not in (["--private"], ["--public"]):
+        sys.exit("repository already exists or has no visibility")
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
     state["exists"] = True
+    state["visibility"] = args[3][2:]
 elif args[:2] == ["repo", "clone"]:
     if not state["exists"]:
         sys.exit("repository not found")
@@ -90,6 +95,18 @@ if args[:2] in (["repo", "create"], ["repo", "edit"], ["label", "create"]) or "P
     (root / "state").write_text(json.dumps(state))
 '''
 
+# Git runs this as ssh, so a push to github.com reaches only the fixture's local receive-pack.
+FAKE_SSH = '''#!/usr/bin/env python3
+import json, os, shlex, sys
+from pathlib import Path
+root = Path(os.environ["FAKE_GH"])
+receive = shlex.split(sys.argv[-1])
+assert sys.argv[-2] == "git@github.com" and receive[0] == "git-receive-pack"
+with (root / "calls").open("a") as log:
+    print(json.dumps(receive), file=log)
+os.execlp("git", "git", "receive-pack", root / "remote.git")
+'''
+
 
 @pytest.fixture
 def kit(tmp_path):
@@ -114,18 +131,8 @@ def offline(tmp_path, monkeypatch, ready_worker_home, kit):
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("FAKE_GH", str(tmp_path))
-    # Allow Git to exchange objects only with the fixture's local receive-pack.
     ssh = tmp_path / "ssh"
-    ssh.write_text("""#!/usr/bin/env python3
-import json, os, shlex, sys
-from pathlib import Path
-root = Path(os.environ["FAKE_GH"])
-receive = shlex.split(sys.argv[-1])
-assert sys.argv[-2] == "git@github.com" and receive[0] == "git-receive-pack"
-with (root / "calls").open("a") as log:
-    print(json.dumps(receive), file=log)
-os.execlp("git", "git", "receive-pack", root / "remote.git")
-""")
+    ssh.write_text(FAKE_SSH)
     ssh.chmod(0o755)
     monkeypatch.setenv("GIT_SSH", str(ssh))
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
@@ -184,6 +191,11 @@ def repo_state(hub, **updates):
     return state
 
 
+def owner_hub():
+    """Install the kit-owner hub, as on the owner's machine, where product hubs label kit issues."""
+    assert run(KIT.parent, "--kit-owner", "--adopt", "--repo", "team/agent-kit") == 0
+
+
 def test_offline_rerun_makes_zero_gh_calls(offline):
     args = ("--repo", "team/product")
     assert run(offline, *args) == 0
@@ -221,16 +233,20 @@ def test_interrupted_create_hints_to_rerun_without_flag(offline):
     assert (offline / "CLAUDE.md").is_file()
 
 
-@pytest.mark.parametrize("check", ["ci", "product-build"])
-def test_create_repo_seeds_main_before_protection_and_labels(offline, check):
+@pytest.mark.parametrize(("check", "visibility"), [("ci", "private"), ("product-build", "private"), ("ci", "public")])
+def test_create_repo_seeds_main_before_protection_and_labels(offline, check, visibility):
+    owner_hub()
     repo_state(offline, exists=False, form=False, protection=None, merge={}, labels=[], kit_labels=[])
     options = [] if check == "ci" else ["--required-check", check]
+    if visibility == "public":
+        options.append("--public")
     result = project(offline, "--create-repo", *options)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "FAIL " not in result.stdout
 
     commands = calls(offline)
-    create = commands.index(["repo", "create", "team/product", "--private"])
+    create = commands.index(["repo", "create", "team/product", f"--{visibility}"])
+    assert repo_state(offline)["visibility"] == visibility
     edit = next(i for i, cmd in enumerate(commands) if cmd[:2] == ["repo", "edit"])
     protect = next(i for i, cmd in enumerate(commands) if "PUT" in cmd)
     labels = [cmd for cmd in commands if cmd[:2] == ["label", "create"]]
@@ -340,13 +356,14 @@ def test_existing_repo_read_error_reports_failure_without_first_setup(offline):
     assert "first PR" not in result.stdout
 
 
-@pytest.mark.parametrize(("occupied", "folder", "launch"), [
-    (False, None, "Restart"),
-    (False, "chosen folder", "Start"),
-    (True, "chosen folder", "Start"),
-    pytest.param(True, None, "Start", id="default-beside-kit-owner"),
+@pytest.mark.parametrize(("occupied", "folder", "launch", "machine"), [
+    (False, None, "Restart", "owner"),
+    (False, "chosen folder", "Start", "owner"),
+    (True, "chosen folder", "Start", "owner"),
+    pytest.param(True, None, "Start", "owner", id="default-beside-kit-owner"),
+    pytest.param(True, None, "Start", "user", id="default-beside-registered-hubs"),
 ])
-def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch):
+def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch, machine):
     installed = tmp_path / "installed"
     installed.symlink_to(kit / "skills/new-project", target_is_directory=True)
     worker = kit / "workers/new_hub.py"
@@ -354,6 +371,8 @@ def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch):
                       "with (Path(__file__).parent / 'calls').open('a') as f:\n"
                       "    print(json.dumps(sys.argv[1:]), file=f)\n"
                       "print('OK hub.toml' if '--check' in sys.argv else 'create hub.toml')\n")
+    if machine == "user":  # no kit-owner hub, and the first hub that setup made sits in the user's hub folder
+        (kit.parent / "hubs.toml").write_text("hubs = " + json.dumps([str(tmp_path / "dev/first")]) + "\n")
     start = tmp_path / "session/start"
     start.mkdir(parents=True)
     if occupied:
@@ -362,16 +381,18 @@ def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch):
     args = [sys.executable, str(installed / "run.py"), repo]
     if folder:
         args.append(folder)
-    result = subprocess.run(args, cwd=start, capture_output=True, text=True)
+    options = ["--create-repo", "--public"] if machine == "user" else []
+    result = subprocess.run([*args, *options], cwd=start, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     hub = start
     if folder:
         hub = start / folder
     elif occupied:
-        hub = tmp_path / "product"
+        hub = tmp_path / ("dev/product" if machine == "user" else "product")
     install, check = [json.loads(line) for line in worker.with_name("calls").read_text().splitlines()]
     assert install[install.index("--hub") + 1] == check[check.index("--hub") + 1] == str(hub)
     assert install[install.index("--repo") + 1] == repo and "--check" not in install and "--check" in check
+    assert all(option in install for option in options)
     assert launch in result.stdout and str(hub) in result.stdout
     assert "OK hub.toml" not in result.stdout and "create hub.toml" not in result.stdout
 
@@ -661,6 +682,7 @@ def test_registry_and_managed_permissions(offline, capsys):
 
 
 def test_source_label_created_only_in_kit(offline):
+    owner_hub()
     assert run(offline, "--repo", "team/product") == 0
     state_file = offline.parent / "state"
     state_file.write_text(json.dumps(json.loads(state_file.read_text()) | {"kit_labels": LABELS}))
@@ -668,6 +690,44 @@ def test_source_label_created_only_in_kit(offline):
     assert run(offline, "--check", "--create-labels") == 0
     assert [c for c in calls(offline) if c[:2] == ["label", "create"]] == [
         ["label", "create", f"from:{offline.name}", "--repo", "team/agent-kit"]]
+
+
+def test_user_hub_works_without_a_kit_owner_hub(offline, ready_worker_home, monkeypatch, capsys):
+    """A kit user's machine has no kit-owner hub and, with Claude only, no Codex worker home."""
+    import daily
+    import new_hub
+    shutil.rmtree(ready_worker_home)
+    repo_state(offline, exists=False, form=False, protection=None, merge={}, labels=[], kit_labels=[])
+    result = project(offline, "--create-repo", "--public")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert ["repo", "create", "team/product", "--public"] in calls(offline)
+    assert not any("team/agent-kit" in cmd for cmd in calls(offline))
+    assert tomllib.loads((KIT.parent / "hubs.toml").read_text())["hubs"] == [str(offline)]
+    assert not (KIT.parent / "hub.toml").exists()
+
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    out = capsys.readouterr().out
+    assert "FAIL" not in out
+    assert any(line.startswith("SKIP kit issue label") for line in out.splitlines())
+    assert any(line.startswith("SKIP worker Codex home") and "--reviewer claude" in line for line in out.splitlines())
+
+    monkeypatch.chdir(offline)
+    assert new_hub.owned_repo("team/product") == ("team/product", offline / "product")
+    for owner_step in (lambda: run(offline, "--install-daily", "06:30"), lambda: daily.main(["--hub", str(offline)])):
+        assert owner_step() == 1
+        err = capsys.readouterr().err
+        assert "only the kit owner can do this" in err and "Traceback" not in err
+    with (offline / "hub.toml").open("a") as config:
+        config.write('"team/agent-kit" = "check"\n')
+    with pytest.raises(ValueError, match="Only the kit owner changes it"):
+        new_hub.owned_repo("team/agent-kit")
+
+
+def test_public_needs_create_repo(offline):
+    with pytest.raises(SystemExit):
+        run(offline, "--repo", "team/product", "--public")
+    assert not offline.exists()
 
 
 def test_registration_refuses_duplicate_repo_before_clone(offline):

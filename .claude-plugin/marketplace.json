@@ -1,0 +1,14 @@
+{
+  "name": "agent-kit",
+  "description": "The agent-kit plugin, which sets up the shared kit and a first project hub.",
+  "owner": {
+    "name": "WeizhengLiang"
+  },
+  "plugins": [
+    {
+      "name": "agent-kit",
+      "source": "./plugin",
+      "description": "Set up agent-kit on this machine with /agent-kit:setup."
+    }
+  ]
+}
