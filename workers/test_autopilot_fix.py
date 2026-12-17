@@ -1,7 +1,12 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
 import os
+import shutil
+import signal
+import stat
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -10,9 +15,17 @@ import run_workers
 import setup_claude_home
 from test_autopilot import (COMMIT, SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home,
                             runner_hubs, world)
+from test_autopilot import issue as make_issue
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
-from test_setup_claude_home import held_slots
+from test_setup_claude_home import (WORKERS, held_slots, local_claude_runs, undenied_store_outside_the_root,
+                                    watch_temp_folders)
 from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache
+
+
+@pytest.fixture(autouse=True)
+def fixed_git_settings(monkeypatch, tmp_path_factory):
+    """Fixed git settings for every test home, including ready_worker_home's, which autouse fixtures precede."""
+    local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
 
 
 @pytest.mark.parametrize("kind", ["changes", "ci", "conflict"])
@@ -265,11 +278,91 @@ def test_queued_launch_rechecks_the_issue_before_it_creates_a_worktree(claude_wo
             os.close(held.pop())
     monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
     claude_world.execute()
-    assert any(r[2] == "skip" and "paused or edited" in r[3] for r in claude_world.rows())
+    reason = {"paused": "paused or edited", "edited": "body changed while this launch waited for a run slot"}[change]
+    assert any(r[2] == "skip" and reason in r[3] for r in claude_world.rows())
     if change == "paused":
         assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts
     else:  # a later tick launches from the edited issue
         assert claude_world.prompts and all("docs/**" in p and "src/**" not in p for p in claude_world.prompts)
+
+
+def test_queued_launch_rechecks_its_blockers_before_it_creates_a_worktree(claude_world, monkeypatch):
+    """The queue scheduled the launch while its blocker was closed. The blocker reopens while the launch waits."""
+    claude_world.prs = []
+    blocker = make_issue(90, tags=()) | {"state": "CLOSED"}
+    claude_world.issues = [make_issue(1, blocked="#90"), blocker]
+    held = hold_every_slot(claude_world.claude_home)
+
+    def blocker_reopens_while_the_launch_waits(seconds):
+        blocker["state"] = "OPEN"
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", blocker_reopens_while_the_launch_waits)
+    claude_world.execute()
+    rows = claude_world.rows()
+    assert [r[2] for r in rows if r[1] == "issue#1"][0] == "launch"
+    assert any(r[2] == "skip" and r[3] == "blocked by 90" for r in rows)
+    assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts
+
+
+@pytest.mark.parametrize("action", ["launch", "fix"])
+def test_claude_worker_runs_in_a_temp_folder_of_its_own(claude_world, monkeypatch, action):
+    if action == "launch":
+        claude_world.prs = []
+    else:
+        claude_world.checks = [check(conclusion="failure")]
+    folders = []
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["claude", "-p"] and "--json-schema" not in cmd:
+            env = kw["env"]
+            folder = Path(env["CLAUDE_CODE_TMPDIR"])
+            assert env["TMPDIR"] == str(folder) and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
+            assert folder.is_dir() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+            folders.append(folder)
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 0
+    assert len(folders) == 1 and not folders[0].exists()
+
+
+@pytest.mark.parametrize("where", ["run folder", "checkout"])
+@pytest.mark.parametrize("action", ["launch", "fix"])
+def test_claude_worker_never_runs_where_git_names_a_store_that_the_home_does_not_deny(claude_world, monkeypatch,
+                                                                                     tmp_path, action, where):
+    """The coordinator fetches in the checkout, and in a fix round also in the run's folder, from which it pushes."""
+    if action == "launch":
+        claude_world.prs = []
+    else:
+        claude_world.checks = [check(conclusion="failure")]
+    store = tmp_path / "product credentials"
+    repo = claude_world.repo.resolve()
+    folders = undenied_store_outside_the_root(claude_world.claude_home, monkeypatch, store,
+                                              where={repo} if where == "checkout" else None)
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["git", "worktree", "remove"]:  # which the world does not emulate
+            claude_world.calls.append(cmd)
+            shutil.rmtree(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 1
+    wt = folders[0]
+    named = repo if where == "checkout" else wt
+    assert folders == ([wt, repo] if where == "checkout" else [wt])
+    stops = [r[3] for r in claude_world.rows() if r[2] == "stop"]
+    assert stops and all(f"git in {named} names credential stores that the worker Claude home does not deny: "
+                         f"['{store}']" in stop for stop in stops)
+    assert not claude_world.prompts and claude_world.slots == []
+    if action == "launch":
+        assert wt.name == "1-task-1" and not wt.exists()
+        assert claude_world.has("git", "worktree", "remove", "--force", str(wt))
+        assert claude_world.has("git", "branch", "-D", "1-task-1")
+    else:
+        assert wt.name == "worktree" and wt.parent.name.startswith("item-")
+        assert not any(label.startswith("autopilot-fix") for label in ap.tags(claude_world.prs[0]))
+    assert held_slots(claude_world.claude_home) == 0
 
 
 def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):
@@ -283,3 +376,58 @@ def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     assert claude_world.execute() == 0
     assert claude_world.slots == [1] and claude_world.has("git", "push") and publishing == [0, 0, 0]
+
+
+@pytest.mark.parametrize("action", ["launch", "fix"])
+def test_claude_run_frees_its_slot_before_it_removes_its_temp_folder(claude_world, monkeypatch, action):
+    """Other hubs share the run slots, so they need not wait while a large temp folder goes."""
+    if action == "launch":
+        claude_world.prs = []
+    else:
+        claude_world.checks = [check(conclusion="failure")]
+    seen = watch_temp_folders(claude_world.claude_home, monkeypatch)
+    assert claude_world.execute() == 0 and claude_world.slots == [1]
+    assert seen == [0]
+
+
+# An autopilot job process inside a Claude run, until autopilot stops it. Its temp folder holds a read-only folder,
+# as Go's module cache does.
+JOB_IN_A_CLAUDE_RUN = '''import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import run_workers
+run_workers.RUN_TMP_ROOT = sys.argv[2]
+with run_workers.claude_tmp() as env:
+    modules = os.path.join(env["TMPDIR"], f"claude-{os.getuid()}", "modules")
+    os.makedirs(modules)
+    with open(os.path.join(modules, "synthetic.txt"), "w") as file:
+        file.write("synthetic")
+    os.chmod(modules, 0o500)
+    print(env["TMPDIR"], flush=True)
+    time.sleep(60)
+'''
+
+
+def test_deadline_removes_the_temp_folder_of_a_claude_run_that_it_stops(world):
+    """At its --hours deadline autopilot kills each active job's process group with SIGKILL, so the job's own
+    cleanup never runs."""
+    folders, children = [], []
+
+    def start(job, scratch):
+        child = subprocess.Popen([sys.executable, "-c", JOB_IN_A_CLAUDE_RUN, str(WORKERS), run_workers.RUN_TMP_ROOT],
+                                 stdout=subprocess.PIPE, text=True, start_new_session=True)
+        children.append(child)
+        folders.append(Path(child.stdout.readline().strip()))
+        return child
+    try:
+        assert ap.main(["--repo", str(world.repo), "--hours", "0.001", "--interval", "1"], start_job=start) == 0
+        [folder] = folders
+        assert children[0].returncode == -signal.SIGKILL and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
+        give_up = time.monotonic() + 10
+        while folder.exists() and time.monotonic() < give_up:
+            time.sleep(0.05)
+        assert not folder.exists()
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+            child.stdout.close()

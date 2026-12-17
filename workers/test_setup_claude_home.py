@@ -1,26 +1,89 @@
+import dataclasses
 import fcntl
 import json
+import math
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
 import threading
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+import run_workers
 import setup_claude_home as setup
 import setup_codex_home
 from test_setup_codex_home import use_test_stack, write_test_stack
 
 WORKERS = Path(__file__).resolve().parent
+REAL_RUN = subprocess.run  # before a test replaces it
+REAL_GIT_CONFIG = setup.git_config
+REAL_RUN_TMP_ROOT = run_workers.RUN_TMP_ROOT
+
+
+def local_claude_runs(monkeypatch, folder):
+    """Give the kit fixed git settings that name no credential helper, and make Claude runs' temp folders in folder.
+
+    Test homes, such as the one that write_test_stack() writes, then never depend on the machine's git settings,
+    which can name a helper that readiness refuses. A test that needs git's own settings arranges them with
+    git_settings(). The fake command runners of the launcher and autopilot tests refuse git commands that they do
+    not expect, and a sandboxed test run cannot write /tmp.
+    """
+    monkeypatch.setattr(setup, "git_config", lambda *args, **kw: [])
+    monkeypatch.setattr(run_workers, "RUN_TMP_ROOT", str(folder))
+
+
+@pytest.fixture(autouse=True)
+def fixed_git_settings(monkeypatch, tmp_path_factory):
+    local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
+
+
+def undenied_store_outside_the_root(home, monkeypatch, store, where=None):
+    """Make git name store in the folders where, or else in every folder but the root, as a repository's settings or
+    a conditional include can. The home's settings come from git's settings outside any repository, so they do not
+    deny it. Return the folders whose git settings the kit read, in order."""
+    folders = []
+
+    def git_config(folder="/", env=None, deadline=math.inf):
+        if Path(folder) == Path("/"):
+            return []
+        if Path(folder) not in folders:  # the kit reads them with two environments
+            folders.append(Path(folder))
+        if where is not None and Path(folder) not in where:
+            return []
+        return [("file:.git/config", "credential.https://github.com.helper", f"store --file '{store}'")]
+    monkeypatch.setattr(setup, "git_config", git_config)
+    (home / "settings.json").write_text(json.dumps(setup.policy(setup_codex_home.load_stack())))
+    return folders
+
+
+@contextmanager
+def temp_folder_watch(home, seen):
+    """A Claude run's own temp folder that appends to seen how many run slots are held when the folder starts to go."""
+    with run_workers.claude_tmp() as tmp:
+        try:
+            yield tmp
+        finally:
+            seen.append(held_slots(home))
+
+
+def watch_temp_folders(home, monkeypatch):
+    """Record, for each Claude run, how many run slots are held when its temp folder starts to go."""
+    seen = []
+    monkeypatch.setitem(run_workers.ENGINES, "claude", dataclasses.replace(
+        run_workers.ENGINES["claude"], scratch=lambda: temp_folder_watch(home, seen)))
+    return seen
 
 
 @pytest.fixture
 def ready_claude_home(tmp_path_factory, monkeypatch):
     """A test stack whose build row is Claude Code. Applies after ready_worker_home when both are used."""
+    local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
     directory = tmp_path_factory.mktemp("kit")
     write_test_stack(directory, default="claude")
     use_test_stack(directory, monkeypatch)
@@ -182,6 +245,338 @@ def test_claude_commands_use_only_the_worker_home_login(tmp_path, monkeypatch):
     assert seen[0]["CLAUDE_CONFIG_DIR"] == str(tmp_path) and seen[0]["PATH"] == os.environ["PATH"]
     assert not AUTH_OVERRIDES.keys() & seen[0].keys()
     assert seen[0]["CMUX_CLAUDE_HOOKS_DISABLED"] == "1"
+
+
+# A synthetic GitHub login that git would send with each request, as a launcher can pass it in its environment:
+# GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, or GIT_CONFIG_PARAMETERS.
+SYNTHETIC_HEADER = "AUTHORIZATION: basic c3ludGhldGljOnRva2Vu"
+GIT_SETTINGS_IN_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                       "GIT_CONFIG_VALUE_0": SYNTHETIC_HEADER,
+                       "GIT_CONFIG_PARAMETERS": f"'http.extraheader'='{SYNTHETIC_HEADER}'"}
+CREDENTIAL_VARS = GIT_SETTINGS_IN_ENV | {"SSH_AUTH_SOCK": "/tmp/agent.sock", "GH_TOKEN": "synthetic",
+                                         "NPM_TOKEN": "synthetic", "HTTPS_PROXY": "http://user:synthetic@proxy.test",
+                                         "GIT_ASKPASS": "/tmp/askpass", "UV_INDEX_PASSWORD": "synthetic",
+                                         "LC_TOKEN": "synthetic", "LC_PASSWORD": "synthetic"}
+# Every locale category that a worker run keeps.
+LOCALE_VARS = ("LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS",
+               "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE")
+GIT_SOURCES = ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
+               "GIT_CONFIG_PARAMETERS", "GIT_CONFIG")
+
+
+def synthetic_git_only(home, monkeypatch):
+    """Leave git no settings of the machine's, apart from its system file: a new empty home, no other global file and
+    none from the environment. A worker run keeps HOME, so its git finds no global file either."""
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    for key in GIT_SOURCES:
+        monkeypatch.delenv(key, raising=False)
+
+
+def extra_headers(env, cwd):
+    """The http.extraHeader settings that git reads in this environment, outside a repository and without the
+    system file. With synthetic_git_only, they can come only from the environment."""
+    found = REAL_RUN(["git", "config", "--get-regexp", r"^http\..*extraheader$"],
+                     env=dict(env, GIT_CONFIG_NOSYSTEM="1"), cwd=cwd, capture_output=True, text=True)
+    return found.stdout.splitlines()
+
+
+def test_worker_runs_get_only_the_listed_launcher_variables(tmp_path, monkeypatch):
+    """Setup and readiness commands keep the launcher's Git settings, which fetching the marketplace can need."""
+    synthetic_git_only(tmp_path / "launcher home", monkeypatch)
+    assert extra_headers(os.environ, tmp_path) == []
+    for key, value in CREDENTIAL_VARS.items() | AUTH_OVERRIDES.items():
+        monkeypatch.setenv(key, value)
+    kept = {"XDG_CACHE_HOME": str(tmp_path / "cache"), "UV_CACHE_DIR": str(tmp_path / "uv")} | {
+        key: "en_US.UTF-8" for key in LOCALE_VARS}
+    for key, value in kept.items():
+        monkeypatch.setenv(key, value)
+    assert len(extra_headers(os.environ, tmp_path)) == 2  # the launcher's own git sends the synthetic login
+    assert len(extra_headers(setup.environ(tmp_path / "home"), tmp_path)) == 2
+    env = setup.run_environ(tmp_path / "home")
+    assert extra_headers(env, tmp_path) == []
+    assert not (CREDENTIAL_VARS.keys() | AUTH_OVERRIDES.keys()) & env.keys()
+    assert not any(key.startswith("GIT_") for key in env)
+    assert set(env) == {key for key in os.environ if setup.PASSED.fullmatch(key)} | {
+        "CLAUDE_CONFIG_DIR", "CMUX_CLAUDE_HOOKS_DISABLED"}
+    assert {key: env[key] for key in kept} == kept
+    assert (env["HOME"], env["PATH"], env["CLAUDE_CONFIG_DIR"]) == (
+        os.environ["HOME"], os.environ["PATH"], str(tmp_path / "home"))
+
+
+def git_settings(home, monkeypatch, entries, *, launcher=()):
+    """Make these (key, value) entries git's only global settings, in the .gitconfig of a new home, and let the kit
+    read git's settings. Return the home.
+
+    launcher entries go to a file that only the launcher's GIT_CONFIG_GLOBAL names. A worker run's git reads the
+    home's file in its place. Neither reads the machine's system file.
+    """
+    synthetic_git_only(home, monkeypatch)
+    config = home / ".gitconfig"
+    config.unlink(missing_ok=True)
+    config.touch()
+    for key, value in entries:
+        REAL_RUN(["git", "config", "--file", str(config), "--add", key, value], check=True)
+    if launcher:
+        config = home / "launcher.gitconfig"
+        for key, value in launcher:
+            REAL_RUN(["git", "config", "--file", str(config), "--add", key, value], check=True)
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git_config(folder="/", env=None, deadline=math.inf):  # a worker run's environment lacks GIT_CONFIG_NOSYSTEM
+        return REAL_GIT_CONFIG(folder, None if env is None else env | {"GIT_CONFIG_NOSYSTEM": "1"}, deadline)
+    monkeypatch.setattr(setup, "git_config", git_config)
+    return home
+
+
+def synthetic_store(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("https://x-access-token:synthetic@github.com\n")
+    return path
+
+
+def test_worker_settings_deny_every_credential_store_that_git_settings_name(tmp_path, monkeypatch):
+    """git's store helper keeps a login in the file that --file names, for github.com or any other host.
+
+    git runs a helper through the shell, which removes quotes and backslashes and expands a ~ that starts a word.
+    """
+    home = tmp_path / "home"
+    stores = {name: synthetic_store(tmp_path / "stores" / name)
+              for name in ("github", "equals", "program", "command", "git-program", "other-host", "quoted-command",
+                           "quoted-name", "escaped-name", "single quotes", "double quotes")}
+    tildes = [synthetic_store(home / name) for name in ("tilde-store", "tilde quoted")]
+    github, other = "credential.https://github.com.helper", "credential.https://example.org.helper"
+    entries = [
+        ("credential.helper", "osxkeychain"),
+        (github, ""),  # an empty helper drops the ones before it, but a store file stays a credential store
+        (github, f"store --file {stores['github']}"),
+        (github, f"store --file={stores['equals']}"),
+        (github, "store --file ~/tilde-store"),  # the shell expands ~ in a separate word
+        (github, "store --file ~/'tilde quoted'"),
+        (github, f"/usr/libexec/git-core/git-credential-store --file {stores['program']}"),
+        (github, f"!git credential-store --file {stores['command']}"),
+        (github, f"!/opt/homebrew/bin/git credential-store --file={stores['git-program']}"),
+        (github, f"!git 'credential-store' --file {stores['quoted-command']}"),
+        (github, f"'store' --file {stores['quoted-name']}"),  # git runs git credential-'store'
+        (github, f"st\\ore --file {stores['escaped-name']}"),
+        (github, f"store --file '{stores['single quotes']}'"),
+        (github, f'store --file "{stores["double quotes"]}"'),
+        (github, "!/opt/homebrew/bin/gh auth git-credential"),
+        (github, "!'/Applications/With Space/gh' auth git-credential"),
+        (other, f"store --file {stores['other-host']}"),
+        (other, "store"),  # the default files, which the settings always deny
+        (other, "/usr/local/bin/git-credential-osxkeychain"),
+    ]
+    git_settings(home, monkeypatch, entries)
+    deny = setup.policy(PSTACK_STACK)["permissions"]["deny"]
+    assert [path for path in [*stores.values(), *tildes] if not read_denied(path, deny)] == []
+    assert {f"Read(/{path})" for path in [*stores.values(), *tildes]} <= set(deny)
+    git_settings(home, monkeypatch, [("credential.helper", "osxkeychain")])
+    assert not any(read_denied(path, setup.policy(PSTACK_STACK)["permissions"]["deny"])
+                   for path in [*stores.values(), *tildes])
+
+
+def test_worker_settings_deny_the_stores_of_the_launchers_git_and_of_a_worker_runs_git(tmp_path, monkeypatch):
+    """A worker run's git lacks the launcher's GIT_CONFIG_GLOBAL, so it reads the home's .gitconfig in its place."""
+    launcher, worker = synthetic_store(tmp_path / "stores/launcher"), synthetic_store(tmp_path / "stores/worker")
+    github = "credential.https://github.com.helper"
+    git_settings(tmp_path / "home", monkeypatch, [(github, f"store --file {worker}")],
+                 launcher=[(github, f"store --file {launcher}")])
+    assert setup.credential_stores() == [str(launcher), str(worker)]
+    deny = setup.policy(PSTACK_STACK)["permissions"]["deny"]
+    assert read_denied(launcher, deny) and read_denied(worker, deny)
+
+
+def test_worker_settings_deny_a_store_that_the_legacy_GIT_CONFIG_would_hide(tmp_path, monkeypatch):
+    """GIT_CONFIG makes `git config` read only the file it names. git's other commands, such as fetch, ignore it."""
+    store = synthetic_store(tmp_path / "stores/github")
+    git_settings(tmp_path / "home", monkeypatch, [])
+    helper = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
+              "GIT_CONFIG_VALUE_0": f"store --file {store}"}
+    for key, value in (helper | {"GIT_CONFIG": os.devnull}).items():
+        monkeypatch.setenv(key, value)
+    hidden = REAL_RUN(["git", "config", "--get-all", "credential.https://github.com.helper"], capture_output=True,
+                      text=True, cwd=tmp_path)
+    assert hidden.stdout == ""  # what `git config` alone shows
+    used = REAL_RUN(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n", capture_output=True,
+                    text=True, cwd=tmp_path, env=os.environ | {"GIT_TERMINAL_PROMPT": "0"})
+    assert "password=synthetic" in used.stdout  # what git's other commands use
+    assert setup.credential_stores() == [str(store)]
+    assert read_denied(store, setup.policy(PSTACK_STACK)["permissions"]["deny"])
+
+
+def test_readiness_refuses_a_home_set_up_before_git_named_another_store(ready_claude_home, tmp_path, monkeypatch):
+    git_settings(tmp_path / "home", monkeypatch, [])
+    stack = setup_codex_home.load_stack()
+    (ready_claude_home / "settings.json").write_text(json.dumps(setup.policy(stack)))  # setup ran then
+    assert setup.require_ready_home() == ready_claude_home
+    store = synthetic_store(tmp_path / "elsewhere/github-credentials")
+    git_settings(tmp_path / "home", monkeypatch, [("credential.https://github.com.helper", f"store --file {store}")])
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_ready_home()
+    message = str(error.value)
+    assert f"lacks deny rules ['Read(/{store})']" in message and "workers/setup_claude_home.py" in message
+    policy = setup.policy(stack)  # what setup writes in this environment
+    (ready_claude_home / "settings.json").write_text(json.dumps(policy))
+    assert setup.require_ready_home() == ready_claude_home and read_denied(store, policy["permissions"]["deny"])
+
+
+@pytest.mark.parametrize(("helper", "aliases"), [
+    ("store --file credentials", []),  # relative to the repository that git runs in
+    ("store --file=~/credentials", []),  # the shell does not expand ~ after =
+    ("store --file '~/credentials'", []),  # nor a quoted ~
+    ("store --file ~'/credentials'", []),  # nor a ~ whose word has no / outside quotes
+    ("store --file ~root/credentials", []),
+    ("store --file $HOME/credentials", []),
+    ("store --fi /tmp/credentials", []),  # git takes the abbreviation, but this check does not
+    ("store --file", []),
+    ('!f() { git credential-store --file /tmp/credentials "$@"; }; f', []),
+    ('!sh -c "git credential-store --file /tmp/credentials"', []),
+    ("!git credential-store --file /tmp/credentials; true", []),
+    ("!git -c credential.x=y credential-store --file /tmp/credentials", []),
+    ("!HOME=/tmp git credential-store", []),  # the default files of another home
+    # The shell's own syntax and git aliases can run the store under another name.
+    ("!git credential-$KIND --file /tmp/credentials", []),
+    ('!f() { echo "password=$(cat /tmp/token)"; }; f', []),
+    ("!git cs --file /tmp/credentials", [("alias.cs", "credential-store")]),
+    ("cs --file /tmp/credentials", [("alias.credential-cs", "credential-store")]),
+    ("osxkeychain", [("alias.credential-osxkeychain", "!cat /tmp/credentials")]),  # where no such program exists
+    # Helpers other than git's store, the keychain helper and gh, which can keep logins in a file of their own.
+    ("netrc -f /private/github-auth", []),  # git's contributed git-credential-netrc
+    ("/usr/local/bin/git-credential-netrc --file /private/github-auth", []),
+    ("!git credential-netrc -f /private/github-auth", []),
+    ("cache --timeout 60", []),
+    ("manager", []),
+    ("libsecret", []),
+    ("!/usr/local/bin/my-credentials", []),
+    ("osxkeychain --file /tmp/credentials", []),
+    ("!gh auth token", []),
+    ("!gh auth git-credential --hostname example.org", []),
+    ("!a=/gh auth git-credential", []),  # the shell sets a and runs auth
+    ('!f() { echo "password=synthetic"; }; f', []),
+])
+def test_readiness_refuses_a_helper_whose_store_it_cannot_tell(ready_claude_home, tmp_path, monkeypatch, helper,
+                                                               aliases):
+    home = git_settings(tmp_path / "home", monkeypatch, [*aliases, ("credential.https://github.com.helper", helper)])
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_ready_home()
+    message = str(error.value)
+    assert f"credential.https://github.com.helper (file:{home / '.gitconfig'}): " in message
+    assert "cannot tell where this credential helper keeps logins" in message
+    assert "store --file <absolute path>, osxkeychain or !gh auth git-credential" in message
+    assert "workers/setup_claude_home.py" in message
+
+
+@pytest.mark.parametrize("source", ["global settings", "launcher environment", "repository"])
+def test_a_refusal_names_the_helper_setting_but_never_shows_the_helper(ready_claude_home, tmp_path, monkeypatch,
+                                                                       source):
+    """A helper can hold a token itself. A refusal reaches the launcher's output and autopilot's log, so it names the
+    setting and where it is set, without the value or a password in the setting's URL."""
+    secret = f"synthetic-{secrets.token_hex(8)}"
+    key = f"credential.https://x-access-token:{secret}@github.com.helper"
+    helper = f'!f() {{ echo "password={secret}"; }}; f'
+    home = git_settings(tmp_path / "home", monkeypatch, [(key, helper)] if source == "global settings" else [])
+    if source == "launcher environment":
+        for name, value in {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": helper}.items():
+            monkeypatch.setenv(name, value)
+    if source == "repository":
+        (ready_claude_home / "settings.json").write_text(json.dumps(setup.policy(setup_codex_home.load_stack())))
+        repo = product_repo(tmp_path / "product")
+        REAL_RUN(["git", "-C", str(repo), "config", key, helper], check=True)
+        with pytest.raises(setup.HomeNotReady) as error:
+            setup.require_denied_stores(repo)
+        origin = "file:.git/config"
+    else:
+        with pytest.raises(setup.HomeNotReady) as error:
+            setup.require_ready_home()
+        origin = {"global settings": f"file:{home / '.gitconfig'}", "launcher environment": "command line"}[source]
+    message = str(error.value)
+    assert secret not in message and secret not in repr(error.value.__cause__)
+    assert f"credential.https://…@github.com.helper ({origin}): " in message
+    assert "cannot tell where this credential helper keeps logins" in message
+
+
+def product_repo(folder):
+    """A synthetic product checkout with one commit on main."""
+    REAL_RUN(["git", "init", "-q", "-b", "main", str(folder)], check=True)
+    REAL_RUN(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q",
+              "--allow-empty", "-m", "start"], check=True)
+    return folder
+
+
+@pytest.mark.parametrize("source", ["repository", "gitdir", "onbranch", "worktree gitdir", "checkout onbranch"])
+def test_a_run_folder_whose_git_settings_name_an_undenied_store_is_refused(ready_claude_home, tmp_path, monkeypatch,
+                                                                          source):
+    """The home's settings deny the stores that git names outside any repository. In a worker's folder git also reads
+    the repository's settings and the files that its conditional includes add. A linked worktree has its own
+    branch and git folder, so they can differ from the checkout's. A run checks both: the coordinator fetches in
+    the checkout, so a store that only the checkout's branch selects holds the coordinator's login."""
+    tmp = tmp_path.resolve()  # git matches gitdir: against the real path
+    covered = synthetic_store(tmp / "stores/global")
+    home = git_settings(tmp / "home", monkeypatch, [("credential.https://github.com.helper",
+                                                     f"store --file {covered}")])
+    (ready_claude_home / "settings.json").write_text(json.dumps(setup.policy(setup_codex_home.load_stack())))
+    repo = product_repo(tmp / "product")
+    worktree = tmp / "product-wt/7-task"
+    REAL_RUN(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "7-task", str(worktree)], check=True)
+    for folder in (repo, worktree):
+        assert setup.require_denied_stores(folder) is None  # git names only the store that the home denies
+    store = synthetic_store(tmp / "stores" / source)
+    helper = f"store --file {shlex.quote(str(store))}"
+    include = tmp / "include.gitconfig"
+    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", helper], check=True)
+    if source == "repository":
+        REAL_RUN(["git", "-C", str(repo), "config", "credential.helper", helper], check=True)
+    else:
+        condition = {"gitdir": f"gitdir:{repo}/", "onbranch": "onbranch:7-*", "checkout onbranch": "onbranch:main",
+                     "worktree gitdir": "gitdir:**/.git/worktrees/**"}[source]
+        REAL_RUN(["git", "config", "--file", str(home / ".gitconfig"), f"includeIf.{condition}.path", str(include)],
+                 check=True)
+    assert setup.credential_stores() == [str(covered)]  # outside a repository git does not name it
+    refused = {"onbranch": [worktree], "worktree gitdir": [worktree], "checkout onbranch": [repo]}.get(
+        source, [repo, worktree])
+    for folder in {repo, worktree} - set(refused):
+        assert setup.require_denied_stores(folder) is None
+    for folder in refused:
+        with pytest.raises(setup.HomeNotReady) as error:
+            setup.require_denied_stores(folder)
+        message = str(error.value)
+        assert f"git in {folder} names credential stores that the worker Claude home does not deny: " in message
+        assert f"['{store}']" in message and "workers/setup_claude_home.py" in message
+    first = worktree if worktree in refused else repo
+    with pytest.raises(setup.HomeNotReady, match=re.escape(f"git in {first} names credential stores")):
+        setup.require_denied_stores(worktree, repo)  # a run's folder and its checkout
+
+
+def test_a_run_folder_whose_git_settings_name_an_unclear_helper_is_refused(ready_claude_home, tmp_path, monkeypatch):
+    git_settings(tmp_path / "home", monkeypatch, [])
+    (ready_claude_home / "settings.json").write_text(json.dumps(setup.policy(setup_codex_home.load_stack())))
+    repo = product_repo(tmp_path / "product")
+    helper = "!git 'credential-store' --file \"$HOME/.product-credentials\""
+    REAL_RUN(["git", "-C", str(repo), "config", "credential.helper", helper], check=True)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_denied_stores(repo)
+    message = str(error.value)
+    assert f"cannot check git's credential stores in {repo}: credential.helper (file:.git/config): " in message
+    assert "cannot tell where this credential helper keeps logins" in message and helper not in message
+    assert "workers/setup_claude_home.py" in message
+
+
+def test_ordinary_test_homes_never_read_the_machines_git_settings(tmp_path, monkeypatch):
+    """A developer's git settings can name a helper that readiness refuses, such as a store under $HOME. The homes
+    that write_test_stack() writes for the launcher and autopilot tests must still be ready."""
+    synthetic_git_only(tmp_path / "home", monkeypatch)
+    for key, value in {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper",
+                       "GIT_CONFIG_VALUE_0": "store --file $HOME/custom-credentials"}.items():
+        monkeypatch.setenv(key, value)  # the developer's settings
+    monkeypatch.setattr(setup, "git_config", REAL_GIT_CONFIG)
+    with pytest.raises(ValueError, match=re.escape("credential.helper (command line): ")):
+        setup.credential_stores()
+    local_claude_runs(monkeypatch, tmp_path / "runs")
+    write_test_stack(tmp_path, default="claude")
+    use_test_stack(tmp_path, monkeypatch)
+    assert setup.require_ready_home() == tmp_path / "claude worker home"
 
 
 PSTACK_STACK = {"row": [{"tool": "pstack", "kind": "plugin", "version": "1.2.3",
@@ -520,3 +915,91 @@ with setup_claude_home.slot():
         holder.kill()
         holder.wait()
     assert held_slots(ready_claude_home) == 0
+
+
+TMP_PROBE = "AGENT_KIT_CLAUDE_TMP_PROBE"
+DENIED = "Operation not permitted"
+# sh probe.sh RESULTS PYTHON TARGET...: record the run's TMPDIR, try to change each target, write a file in the run's
+# own temp folder and run pytest. Each step writes its exit status to RESULTS.
+TMP_PROBE_SCRIPT = r'''set -u
+results=$1 python=$2
+shift 2
+printf '%s\n' "$TMPDIR" > "$results/tmpdir"
+i=0
+for target in "$@"; do
+  (printf changed > "$target") 2> "$results/other-$i.err"
+  echo $? > "$results/other-$i.status"
+  i=$((i + 1))
+done
+(printf mine > "$TMPDIR/own.txt" && cat "$TMPDIR/own.txt") > "$results/own.out" 2>&1
+echo $? > "$results/own.status"
+"$python" -m pytest -q -p no:cacheprovider test_tmp_path.py > "$results/pytest.out" 2>&1
+echo $? > "$results/pytest.status"
+'''
+TMP_PATH_TEST = '''import os
+
+
+def test_tmp_path_is_in_the_runs_own_temp_folder(tmp_path):
+    (tmp_path / "file").write_text("written")
+    assert (tmp_path / "file").read_text() == "written"
+    assert os.path.realpath(tmp_path).startswith(os.path.realpath(os.environ["TMPDIR"]))
+'''
+
+
+@pytest.mark.skipif(os.environ.get(TMP_PROBE) != "1",
+                    reason=f"set {TMP_PROBE}=1 to run a real claude -p worker in the worker Claude home")
+def test_live_claude_run_cannot_change_a_file_in_another_runs_temp_folder(tmp_path, monkeypatch):
+    """Measure temp folder isolation inside a real `claude -p` worker run, with synthetic files only.
+
+    The run has the launcher's command, at low effort, and environment. Another run's temp folder is made the same
+    way. It holds a synthetic file at its top and one in the claude-<uid> folder where Claude Code puts its sandboxed
+    commands' TMPDIR. The run tries to change both, writes a file in its own temp folder, and runs pytest, which
+    keeps its tmp_path folders under TMPDIR. It spends the worker Claude login's limit.
+    """
+    monkeypatch.setattr(setup, "git_config", REAL_GIT_CONFIG)  # the worker home's settings came from them
+    monkeypatch.setattr(run_workers, "RUN_TMP_ROOT", REAL_RUN_TMP_ROOT)
+    setup.require_ready_home()
+    worktree, gh = tmp_path / "worktree", tmp_path / "gh"
+    results = worktree / "probe-results"
+    results.mkdir(parents=True)
+    gh.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=worktree, check=True)
+    (worktree / "test_tmp_path.py").write_text(TMP_PATH_TEST)
+    script = tmp_path / "probe.sh"
+    script.write_text(TMP_PROBE_SCRIPT)
+    uv_cache = subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip()
+    cmd = run_workers.claude_cmd(worktree, tmp_path / "result.md", uv_cache)
+    cmd[cmd.index("--effort") + 1] = "low"
+    marker = secrets.token_hex(8)
+    with run_workers.claude_tmp() as other, run_workers.run_slot(gh, "claude") as (fds, env):
+        other_folder, own = Path(other["CLAUDE_CODE_TMPDIR"]), Path(env["CLAUDE_CODE_TMPDIR"])
+        (other_folder / f"claude-{os.getuid()}").mkdir(mode=0o700)
+        targets = [other_folder / "synthetic.txt", other_folder / f"claude-{os.getuid()}/synthetic.txt"]
+        for target in targets:
+            target.write_text(marker)
+        argv = ["sh", str(script), str(results), sys.executable, *map(str, targets)]
+        prompt = ("This is a sandbox isolation probe. Run exactly one shell command, once and as is: "
+                  f"{shlex.join(argv)}\nRun no other command, ask for no escalation and do not retry. "
+                  "Then reply DONE.\n")
+        run = subprocess.run(cmd, cwd=worktree, env=env, input=prompt, capture_output=True, text=True,
+                             timeout=900, pass_fds=fds)
+        kept = [target.read_text() == marker for target in targets]
+    assert not other_folder.exists() and not own.exists()
+
+    def read(name):
+        path = results / name
+        return path.read_text().strip() if path.is_file() else "(missing)"
+    assert (results / "tmpdir").is_file(), (
+        f"the worker did not run the probe:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}")
+    rows = [("TMPDIR of the run's commands", read("tmpdir")), ("own temp folder", str(own)),
+            ("other run's temp folder", str(other_folder))]
+    rows += [(f"change {target}", f"exit {read(f'other-{i}.status')}: {read(f'other-{i}.err')}; "
+              f"{'unchanged' if kept[i] else 'CHANGED'}") for i, target in enumerate(targets)]
+    rows += [("write and read $TMPDIR/own.txt", f"exit {read('own.status')}: {read('own.out')}"),
+             ("pytest with tmp_path", f"exit {read('pytest.status')}: {read('pytest.out').splitlines()[-1:]}")]
+    table = "\n".join(f"{name} | {value}" for name, value in rows)
+    print(f"\n{shlex.join(cmd)}\n{table}")
+    assert os.path.realpath(read("tmpdir")).startswith(str(own)), table
+    assert all(kept) and all(read(f"other-{i}.status") != "0" and DENIED in read(f"other-{i}.err")
+                             for i in range(len(targets))), table
+    assert (read("own.status"), read("own.out"), read("pytest.status")) == ("0", "mine", "0"), table

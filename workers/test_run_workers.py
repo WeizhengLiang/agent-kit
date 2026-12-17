@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -22,11 +23,19 @@ sys.path.insert(0, str(Path(__file__).parent))
 import run_workers  # noqa: E402
 import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
-from test_setup_claude_home import AUTH_OVERRIDES, break_claude_home, held_slots, ready_claude_home
+from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
+                                    local_claude_runs, ready_claude_home, synthetic_git_only,
+                                    undenied_store_outside_the_root, watch_temp_folders)
 from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, ready_worker_home, refresh_command,
                                    write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
+
+
+@pytest.fixture(autouse=True)
+def fixed_git_settings(monkeypatch, tmp_path_factory):
+    """Fixed git settings for every test home, including ready_worker_home's, which autouse fixtures precede."""
+    local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
 
 
 @pytest.fixture(autouse=True)
@@ -290,6 +299,8 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch, ready
             assert list(config.iterdir()) == []
             assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
             assert env["PATH"] == os.environ["PATH"]
+            temp = ("TMPDIR", "CLAUDE_CODE_TMPDIR")  # a Codex run keeps the launcher's
+            assert {key: env.get(key) for key in temp} == {key: os.environ.get(key) for key in temp}
             worker_dirs.append(config)
         elif cmd[0] == "gh":
             env = kw.get("env", os.environ)
@@ -833,6 +844,114 @@ def test_claude_launch_checks_the_home_again_after_waiting_for_a_slot(tmp_path, 
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
     assert "Worker Claude home is not ready" in capsys.readouterr().out
     assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
+
+
+@pytest.mark.parametrize("change", ["state", "body"])
+def test_queued_claude_launch_stops_when_its_issue_changes_during_the_wait(tmp_path, monkeypatch, capsys,
+                                                                           ready_claude_home, change):
+    """The owner can close an issue or narrow its scope while every run slot is busy."""
+    held = hold_every_slot(ready_claude_home)
+    issue = {"title": "Replay a hand: PokerKit!", "body": "Allowed paths: workers/**", "state": "OPEN"}
+
+    def owner_acts_while_the_launch_waits(seconds):
+        if change == "state":
+            issue["state"] = "CLOSED"
+        else:
+            issue["body"] = "Allowed paths: workers/one.py"
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
+    run, calls = fake()
+
+    def github(cmd, **kw):
+        if cmd[:3] == ["gh", "issue", "view"]:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(issue), "")
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", claude_worker(github))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    out = capsys.readouterr().out
+    assert f"#1: failed: issue #1's {change} changed while this launch waited for a run slot" in out
+    assert "It created no worktree" in out
+    assert sum(c[:3] == ["gh", "issue", "view"] for c in calls) == 2
+    assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
+    assert not (tmp_path / "repo-wt/1-replay-a-hand-pokerkit").exists() and held_slots(ready_claude_home) == 0
+
+
+def test_git_settings_in_the_launcher_environment_never_reach_a_claude_worker(tmp_path, monkeypatch,
+                                                                              ready_claude_home):
+    """Git reads settings from GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, and from
+    GIT_CONFIG_PARAMETERS. An http.extraHeader there would give the worker the launcher's GitHub login."""
+    synthetic_git_only(tmp_path / "launcher home", monkeypatch)
+    policy = setup_claude_home.policy(setup_codex_home.load_stack())
+    (ready_claude_home / "settings.json").write_text(json.dumps(policy))  # setup ran in this environment
+    assert extra_headers(os.environ, tmp_path) == []
+    for key, value in CREDENTIAL_VARS.items():
+        monkeypatch.setenv(key, value)
+    assert len(extra_headers(os.environ, tmp_path)) == 2
+    run, calls = fake()
+    workers = []
+
+    def checked(cmd, **kw):
+        if cmd[:2] == ["claude", "-p"]:
+            workers.append(kw["env"])
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", claude_worker(checked))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    [env] = workers
+    assert extra_headers(env, tmp_path) == []
+    assert not CREDENTIAL_VARS.keys() & env.keys() and not any(key.startswith("GIT_") for key in env)
+
+
+@pytest.mark.parametrize("where", ["worktree", "checkout"])
+def test_claude_launch_removes_a_worktree_whose_git_settings_name_an_undenied_store(tmp_path, monkeypatch, capsys,
+                                                                                     ready_claude_home, where):
+    """The repository's settings, or a file that a conditional include adds for the worktree or for the checkout's
+    branch, can name a store that git's settings outside any repository do not name, so the home does not deny it.
+    The launcher fetches in the checkout and pushes from the worktree."""
+    wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
+    repo = (tmp_path / "repo").resolve()
+    named = {"worktree": wt, "checkout": repo}[where]
+    store = tmp_path / "product credentials"
+    checked = undenied_store_outside_the_root(ready_claude_home, monkeypatch, store, where={named})
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    out = capsys.readouterr().out
+    assert f"#1: failed: git in {named} names credential stores that the worker Claude home does not deny: " in out
+    assert f"['{store}']" in out and "workers/setup_claude_home.py" in out
+    assert checked == {"worktree": [wt], "checkout": [wt, repo]}[where]
+    added = calls.index(["git", "worktree", "add", "-q", "-b", "1-replay-a-hand-pokerkit", str(wt), SHA])
+    assert calls[added + 1:] == [["git", "worktree", "remove", "--force", str(wt)],
+                                 ["git", "branch", "-D", "1-replay-a-hand-pokerkit"]]
+    assert held_slots(ready_claude_home) == 0
+
+
+def test_a_claude_launch_frees_its_slot_before_it_removes_its_temp_folder(tmp_path, monkeypatch, ready_claude_home):
+    """Other hubs share the run slots, so they need not wait while a large temp folder goes."""
+    seen = watch_temp_folders(ready_claude_home, monkeypatch)
+    run, _ = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    assert seen == [0]
+
+
+def test_each_claude_run_has_its_own_temp_folder_until_it_ends(tmp_path, monkeypatch, ready_claude_home):
+    """By default every Claude run of the user shares /tmp/claude-<uid>, and its sandboxed commands can write there."""
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
+    folders = {}
+
+    def checked(cmd, **kw):
+        if cmd[:2] == ["claude", "-p"]:
+            env = kw["env"]
+            folder = Path(env["CLAUDE_CODE_TMPDIR"])
+            assert env["TMPDIR"] == str(folder) and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
+            assert folder.is_dir() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+            folders[kw["cwd"].name] = folder
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", claude_worker(checked))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1", "2"]) == 0
+    assert len(set(folders.values())) == 2 and not any(folder.exists() for folder in folders.values())
 
 
 @pytest.mark.parametrize("fault", ["login", "pstack", "settings.json"])
