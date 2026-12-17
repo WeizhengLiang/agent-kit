@@ -1555,15 +1555,17 @@ with run_workers.ENGINES["claude"].scratch() as (fds, env):
 '''
 
 
-def test_a_claude_runs_temp_folder_stays_until_the_run_ends_when_only_its_launcher_is_killed():
+def test_a_claude_runs_temp_folder_stays_until_the_run_ends_when_only_its_launcher_is_killed(tmp_path):
     """At its deadline autopilot kills a job's whole process group, Claude run and all. A launcher can also end
-    alone while its Claude run goes on, and the run still needs its folder."""
+    alone while its Claude run goes on, and the run still needs its folder. The folder's path may hold spaces."""
+    root = tmp_path / "runs with spaces"
+    root.mkdir()
     launcher = subprocess.Popen([sys.executable, "-c", LAUNCHER_OF_A_CLAUDE_RUN, str(Path(__file__).parent),
-                                 run_workers.RUN_TMP_ROOT], stdout=subprocess.PIPE, text=True, start_new_session=True)
+                                 str(root)], stdout=subprocess.PIPE, text=True, start_new_session=True)
     claude = None
     try:
         with launcher.stdout:
-            folder, claude = launcher.stdout.readline().split()
+            folder, claude = launcher.stdout.readline().rsplit(maxsplit=1)
         folder, claude = Path(folder), int(claude)
         launcher.kill()
         launcher.wait()
