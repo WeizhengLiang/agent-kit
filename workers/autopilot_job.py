@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from autopilot_ci import CiSteps
 from autopilot_fix import FixSteps
 from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
-from autopilot_merge import MergeStep
+from autopilot_merge import MERGE_WAIT_S, MergeStep
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
 import run_workers as launcher
@@ -26,6 +26,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     checks: list = field(default_factory=list)
     start: str = ""
     engine: str = ""  # the queue always sets it
+    merge_wait: float = MERGE_WAIT_S
 
     @property
     def item(self):
@@ -101,6 +102,20 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.label("pr", "needs-owner")
         self.record("needs-owner", "fork branch changes belong to its owner")
 
+    def update_branch(self):
+        """Have GitHub merge main into the PR branch. Return False if they conflict."""
+        updated = run(["gh", "pr", "update-branch", str(self.pr["number"]), "--repo", self.remote],
+                      cwd=self.repo, check=False)
+        if not updated.returncode:
+            if "up-to-date" not in updated.stdout:  # gh's note when the branch already contains main
+                self.record("updated", "base merged by GitHub")
+            return True
+        _, current = self.live()
+        if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
+                "conflict" not in updated.stderr.lower()):
+            raise RuntimeError(updated.stderr)
+        return False
+
     def perform(self, scratch):
         if self.action == "needs-owner":
             self.escalate(INVALID_REVIEW_LABELS if INVALID_REVIEW_LABELS[-1] in tags(self.pr) else FIX_LABELS)
@@ -114,15 +129,8 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             return
         details = ""
         if self.action == "update":
-            updated = run(["gh", "pr", "update-branch", str(self.pr["number"]), "--repo", self.remote],
-                          cwd=self.repo, check=False)
-            if not updated.returncode:
-                self.record("updated", "base merged by GitHub")
+            if self.update_branch():
                 return
-            _, current = self.live()
-            if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
-                    "conflict" not in updated.stderr.lower()):
-                raise RuntimeError(updated.stderr)
             details = ("Resolve the merge conflicts with origin/main. Stage each resolution "
                        "with git add or git rm and leave the merge uncommitted.")
         if self.action == "fix":
@@ -132,10 +140,10 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         (scratch / "gh").mkdir()
         if self.action == "review":
             verdict = self.review(wt, scratch)
-            self.live()
-            if verdict["verdict"] == "approve":
+            if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
                 self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
                 return
+            self.live()
             if self.pr["isCrossRepository"]:
                 self.pause_fork()
                 return

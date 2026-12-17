@@ -15,17 +15,29 @@ from cleanup_worktrees import clean_merged
 from new_hub import owned_repo, detail
 
 
+class CheckFailed(RuntimeError):
+    """The named check finished without success on the selected PR head."""
+
+
+class Moved(RuntimeError):
+    """The PR head changed, or main moved past it, while the merge waited."""
+
+
+class Unreviewed(RuntimeError):
+    """The PR head has changes that neither the reviewed head nor the base branch accounts for."""
+
+
+class RulesRefused(RuntimeError):
+    """The product rules could not be verified at the selected PR head."""
+
+
 def check_passed(pages: list[dict], head: str, name: str) -> bool:
     runs = [run for page in pages for run in page["check_runs"]
             if run["head_sha"] == head and run["name"] == name]
     for run in runs:
         if run["status"] == "completed" and run["conclusion"] != "success":
-            raise RuntimeError(f"check {name!r} on {head} finished with {run['conclusion']}")
+            raise CheckFailed(f"check {name!r} on {head} finished with {run['conclusion']}")
     return bool(runs) and all(run["status"] == "completed" for run in runs)
-
-
-class RulesRefused(RuntimeError):
-    """The product rules could not be verified at the selected PR head."""
 
 
 def check_rules(rules: Path, head: str, remaining) -> None:
@@ -149,8 +161,8 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
     if expect_head is not None and head != expect_head:
         extra = unreviewed_files(checkout, expect_head, head, pull["baseRefOid"], remaining)
         if extra:
-            raise RuntimeError(f"head moved from reviewed {expect_head} to {head} with changes beyond "
-                               f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")
+            raise Unreviewed(f"head moved from reviewed {expect_head} to {head} with changes beyond "
+                             f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")
 
     while True:
         pages = read("api", f"repos/{repo}/commits/{head}/check-runs", "--method", "GET",
@@ -158,7 +170,10 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         passed = check_passed(pages, head, check)
         current = read(*view, "headRefOid,mergeStateStatus")
         if current["headRefOid"] != head:
-            raise RuntimeError(f"PR head changed from {head} to {current['headRefOid']}")
+            raise Moved(f"PR head changed from {head} to {current['headRefOid']}")
+        if current["mergeStateStatus"] == "BEHIND":
+            # Only an update of the branch can make it clean, and that moves the head.
+            raise Moved(f"PR head {head} is behind its base branch")
         seconds = remaining()
         if passed and current["mergeStateStatus"] == "CLEAN":
             break

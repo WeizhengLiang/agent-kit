@@ -35,7 +35,8 @@ def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
-               expect_head=None, main=None, base="main", origin=None, merge_renames=False):
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False):
+        """Run the CLI, or with refusal=True call merge_pr directly and return the error it raises."""
         elapsed = 0
         poll = 0
         merges = []
@@ -84,6 +85,11 @@ def exercise(monkeypatch, runner_hubs):
         monkeypatch.setattr(merge_pr, "monotonic", lambda: elapsed)
         monkeypatch.setattr(merge_pr, "sleep", sleep)
         monkeypatch.setattr(merge_pr.subprocess, "run", gh)
+        if refusal:
+            with pytest.raises(RuntimeError) as caught:
+                merge_pr.merge_pr(REPO, 9, CHECK, timeout, checkout=merge_pr.owned_repo(REPO)[1],
+                                  expect_head=expect_head)
+            return caught.value, merges, elapsed
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
             args.extend([rules_flag, str(rules)])
@@ -129,6 +135,32 @@ def test_timeout_in_either_wait_refuses_merge(exercise, capsys, stuck):
     result, merges, elapsed = exercise(stuck, timeout=12)
     assert result != 0 and merges == [] and elapsed == 12
     assert "timed out" in capsys.readouterr().err.lower()
+
+
+def test_branch_behind_main_refuses_without_waiting(exercise, capsys):
+    # Strict branch protection keeps such a branch from a clean merge state until someone updates it.
+    result, merges, elapsed = exercise(Poll([run_info("in_progress", None)], "BEHIND"))
+    assert result == 1 and merges == [] and elapsed == 0
+    assert "behind" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("polls", "error"), [
+    ([Poll([run_info()], "BEHIND")], merge_pr.Moved),
+    ([Poll([]), Poll([run_info()], head=OTHER)], merge_pr.Moved),
+    ([Poll([run_info(conclusion="failure")])], merge_pr.CheckFailed),
+], ids=["behind", "pushed", "check-failed"])
+def test_refusals_name_their_cause(exercise, polls, error):
+    caught, merges, _ = exercise(*polls, refusal=True)
+    assert type(caught) is error and merges == []
+
+
+def test_head_with_unreviewed_changes_names_its_cause(exercise, runner_hubs):
+    commits = make_history(runner_hubs[1] / "project")
+    head = commits["worker"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], refusal=True)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    assert str(caught).endswith(": notes.md")
 
 
 def test_push_at_merge_propagates_github_refusal(exercise):

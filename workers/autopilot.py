@@ -21,6 +21,7 @@ from autopilot_ci import ci_state
 from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
                               remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
+from autopilot_merge import MERGE_WAIT_S
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail, owned_repo, worktree_root
 import run_workers as launcher
 
@@ -166,7 +167,7 @@ class Queue:
             if not candidates:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr,
-                      engine=self.args.engine)
+                      engine=self.args.engine, merge_wait=self.args.merge_wait)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
             if any(paused) and (not fixes_exhausted or reviews_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
@@ -250,10 +251,14 @@ def main(argv=None, *, start_job=start_job):
     parser.add_argument("--engine", choices=sorted(launcher.ENGINES),
                         help="engine for launches and fix rounds (default: the stack's build row)")
     parser.add_argument("--interval", type=float, default=180, help="seconds between ticks (default: 180)")
+    parser.add_argument("--merge-wait", type=float, default=MERGE_WAIT_S, metavar="SECONDS",
+                        help="seconds an approved PR may wait for passing checks on a head that is up to date "
+                             "with main and a clean merge state. Raised to three runs of its slowest check "
+                             f"(default: {MERGE_WAIT_S:.0f})")
     parser.add_argument("--dry-run", action="store_true", help="print one planning tick")
     args = parser.parse_args(argv)
-    if not all(math.isfinite(x) and x > 0 for x in (args.hours, args.interval, args.max_workers)):
-        parser.error("hours, interval and max-workers must be positive and finite")
+    if not all(math.isfinite(x) and x > 0 for x in (args.hours, args.interval, args.max_workers, args.merge_wait)):
+        parser.error("hours, interval, max-workers and merge-wait must be positive and finite")
     try:
         args.remote, repo = owned_repo(args.repo)
         directory = worktree_root(repo) / "logs"
