@@ -75,8 +75,8 @@ def active_work(repo, run=run, launches=()):
 
     An issue is active while a worker runs for it, an open PR closes it, or a launch holds it. launches lists what
     launches hold as (issue, why, the body its worker starts from, PR). A launch in progress holds its issues with no
-    PR. A launch's new PR holds its issue until GitHub lists the PR as closing the issue or the PR is no longer open,
-    because GitHub can list a new PR, or link it to its issue, some time after it opens.
+    PR. A launch's new PR holds its issue, with that body, until the PR is no longer open: GitHub can list a new PR,
+    or link it to its issue, some time after it opens, and the owner can edit the issue's Allowed paths meanwhile.
 
     Return the numbers of the open issues; for each active issue why it is active and the bodies whose Allowed paths
     it reserves, its current body and those its launches started from; and the new PRs that hold their issues no
@@ -99,15 +99,13 @@ def active_work(repo, run=run, launches=()):
 
     reasons = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
     prs = listed("pr", "number,closingIssuesReferences")
-    linked = set()
     for pr in prs:
         for number in refs(pr, f"https://github.com/{repo}"):
             reasons.setdefault(number, f"open PR #{pr['number']}")
-            linked.add(number)
     shown = {pr["number"] for pr in prs}
     started, ended = {}, set()
     for number, why, body, pr in launches:
-        if pr is not None and (number in linked or pr not in shown and view("pr", pr, "state") != "OPEN"):
+        if pr is not None and pr not in shown and view("pr", pr, "state") != "OPEN":
             ended.add(pr)
             continue
         reasons.setdefault(number, why)
