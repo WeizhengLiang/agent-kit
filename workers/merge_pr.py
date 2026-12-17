@@ -24,7 +24,7 @@ class Moved(RuntimeError):
 
 
 class Unreviewed(RuntimeError):
-    """The PR head has changes that neither the reviewed head nor the base branch accounts for."""
+    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base."""
 
 
 class RulesRefused(RuntimeError):
@@ -97,7 +97,7 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
     The head's base must be the review's base or a later one. The head may differ from the base
     branch only in files the reviewed change touched, where the branch left the file alone or a clean
     merge of the branch into the review gives the head's copy. Each file the reviewed change touched
-    must keep its reviewed content.
+    must keep its reviewed content. Raise Unreviewed for a head on an older base that no file shows.
     """
     def git(*args, codes=(0,)):
         # Raw bytes: Git paths need not be UTF-8, and text mode rewrites carriage returns.
@@ -131,6 +131,9 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
         if git("merge-base", "--is-ancestor", reviewed_base, base, codes=(0, 1)).returncode:
             # A head on an older base can revert the branch's content that the review had.
             extra |= changed(base, reviewed_base)
+            if not extra:  # the bases' trees match, say because the branch reverted a change
+                raise Unreviewed(f"head moved from reviewed {reviewed} to {head} on base {base}, "
+                                 f"which is not the reviewed base {reviewed_base} or a later one")
         return sorted(extra)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {detail(exc)}") from exc
