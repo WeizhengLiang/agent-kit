@@ -15,17 +15,33 @@ from cleanup_worktrees import clean_merged
 from new_hub import owned_repo, detail
 
 
+class CheckFailed(RuntimeError):
+    """The named check finished without success on the selected PR head."""
+
+
+class Moved(RuntimeError):
+    """The PR head changed, or main moved past it or into a conflict with it, while the merge waited."""
+
+
+class Unreviewed(RuntimeError):
+    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base."""
+
+
+class RulesRefused(RuntimeError):
+    """The product rules could not be verified at the selected PR head."""
+
+    def __init__(self, message: str, head: str):
+        super().__init__(message)
+        self.head = head
+
+
 def check_passed(pages: list[dict], head: str, name: str) -> bool:
     runs = [run for page in pages for run in page["check_runs"]
             if run["head_sha"] == head and run["name"] == name]
     for run in runs:
         if run["status"] == "completed" and run["conclusion"] != "success":
-            raise RuntimeError(f"check {name!r} on {head} finished with {run['conclusion']}")
+            raise CheckFailed(f"check {name!r} on {head} finished with {run['conclusion']}")
     return bool(runs) and all(run["status"] == "completed" for run in runs)
-
-
-class RulesRefused(RuntimeError):
-    """The product rules could not be verified at the selected PR head."""
 
 
 def check_rules(rules: Path, head: str, remaining) -> None:
@@ -52,9 +68,11 @@ def check_rules(rules: Path, head: str, remaining) -> None:
                            check=True, text=True, capture_output=True, timeout=remaining())
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise RulesRefused(f"{rules.name} at {head}: {detail}") from exc
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RulesRefused(f"{rules.name} at {head}: {exc}") from exc
+        raise RulesRefused(f"{rules.name} at {head}: {detail}", head) from exc
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise  # the wait ran out before a verdict on the rules, so nothing merges and a later try checks again
+    except OSError as exc:
+        raise RulesRefused(f"{rules.name} at {head}: {exc}", head) from exc
 
 
 def has_rules(rules: Path, head: str, remaining) -> bool:
@@ -67,8 +85,10 @@ def has_rules(rules: Path, head: str, remaining) -> bool:
         if git("cat-file", "-e", f"{head}^{{commit}}", check=False).returncode:
             git("fetch", "--no-tags", "--no-write-fetch-head", "origin", head)
         return bool(git("ls-tree", "--name-only", head, "--", rules.name).stdout)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise RulesRefused(f"{rules.name} at {head}: {detail(exc)}") from exc
+        raise RulesRefused(f"{rules.name} at {head}: {detail(exc)}", head) from exc
 
 
 def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaining) -> list[bytes]:
@@ -77,7 +97,7 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
     The head's base must be the review's base or a later one. The head may differ from the base
     branch only in files the reviewed change touched, where the branch left the file alone or a clean
     merge of the branch into the review gives the head's copy. Each file the reviewed change touched
-    must keep its reviewed content.
+    must keep its reviewed content. Raise Unreviewed for a head on an older base that no file shows.
     """
     def git(*args, codes=(0,)):
         # Raw bytes: Git paths need not be UTF-8, and text mode rewrites carriage returns.
@@ -111,6 +131,9 @@ def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaini
         if git("merge-base", "--is-ancestor", reviewed_base, base, codes=(0, 1)).returncode:
             # A head on an older base can revert the branch's content that the review had.
             extra |= changed(base, reviewed_base)
+            if not extra:  # the bases' trees match, say because the branch reverted a change
+                raise Unreviewed(f"head moved from reviewed {reviewed} to {head} on base {base}, "
+                                 f"which is not the reviewed base {reviewed_base} or a later one")
         return sorted(extra)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {detail(exc)}") from exc
@@ -149,8 +172,8 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
     if expect_head is not None and head != expect_head:
         extra = unreviewed_files(checkout, expect_head, head, pull["baseRefOid"], remaining)
         if extra:
-            raise RuntimeError(f"head moved from reviewed {expect_head} to {head} with changes beyond "
-                               f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")
+            raise Unreviewed(f"head moved from reviewed {expect_head} to {head} with changes beyond "
+                             f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")
 
     while True:
         pages = read("api", f"repos/{repo}/commits/{head}/check-runs", "--method", "GET",
@@ -158,7 +181,12 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         passed = check_passed(pages, head, check)
         current = read(*view, "headRefOid,mergeStateStatus")
         if current["headRefOid"] != head:
-            raise RuntimeError(f"PR head changed from {head} to {current['headRefOid']}")
+            raise Moved(f"PR head changed from {head} to {current['headRefOid']}")
+        # Only an update of the branch, or a fix of its conflicts, can make it clean. Both move the head.
+        if current["mergeStateStatus"] == "BEHIND":
+            raise Moved(f"PR head {head} is behind its base branch")
+        if current["mergeStateStatus"] == "DIRTY":
+            raise Moved(f"PR head {head} conflicts with its base branch")
         seconds = remaining()
         if passed and current["mergeStateStatus"] == "CLEAN":
             break

@@ -21,7 +21,9 @@ from autopilot_ci import ci_state
 from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
                               remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
-from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail, owned_repo, worktree_root
+from autopilot_merge import MERGE_WAIT_S
+from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
+                     worktree_root)
 import run_workers as launcher
 
 
@@ -55,6 +57,7 @@ class Queue:
         self.repo = str(args.repo.resolve())
         self.args, self.log, self.start = args, log, start
         self.running = {}
+        self.approvals = {}  # PR number: approved head, issue number and issue body at the review
         self.failed_launches = set()
         self.failures = 0
         self.identity = None
@@ -74,6 +77,12 @@ class Queue:
                     raise launcher.HomeNotReady(refusal.read_text(encoding="utf-8"))
                 if result and job.action == "launch":
                     self.failed_launches.add(n)
+                approval = Path(scratch.name) / "approval"
+                if approval.is_file():
+                    self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
+                                                        job.issue["number"], job.issue["body"])
+                elif job.pr:
+                    self.approvals.pop(job.pr["number"], None)
                 scratch.cleanup()
                 del self.running[n]
                 self.failures = self.failures + 1 if result else 0
@@ -166,7 +175,7 @@ class Queue:
             if not candidates:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr,
-                      engine=self.args.engine)
+                      engine=self.args.engine, merge_wait=self.args.merge_wait, required_check=self.args.check)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
             if any(paused) and (not fixes_exhausted or reviews_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
@@ -179,15 +188,28 @@ class Queue:
                 continue
             if job.issue["number"] in self.running:
                 continue
+            kept = self.approvals.get(pr["number"])
+            if kept and kept[1:] != (job.issue["number"], job.issue["body"]):
+                del self.approvals[pr["number"]]  # the review judged another scope
+            elif kept:
+                job.approved = kept[0]
+            # The merge step updates a branch that main moved past. It merges without a second review
+            # if the update brought only main's content.
+            resume = job.approved and not pr["isDraft"]
+            behind = pr["mergeStateStatus"] == "BEHIND"
             if reviews_exhausted:
                 job.action, reason = "needs-owner", "two invalid reviews"
             elif any(paused):
                 job.action, reason = "needs-owner", "two fix rounds used"
-            elif pr["mergeStateStatus"] in {"BEHIND", "DIRTY"} or pr["mergeable"] == "CONFLICTING":
+            elif pr["mergeStateStatus"] == "DIRTY" or pr["mergeable"] == "CONFLICTING" or (
+                    behind and (not resume or pr["isCrossRepository"])):
                 job.action, reason = "update", "behind or conflicting with main"
             else:
                 job.checks = job.head_checks(pr)
                 job.action, reason = ci_state(job.checks)
+                if resume and (behind or job.action == "review"):
+                    job.action, reason = "merge", f"kept approval of {job.approved}; " + (
+                        "behind main" if behind else reason)
                 if job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
@@ -250,12 +272,17 @@ def main(argv=None, *, start_job=start_job):
     parser.add_argument("--engine", choices=sorted(launcher.ENGINES),
                         help="engine for launches and fix rounds (default: the stack's build row)")
     parser.add_argument("--interval", type=float, default=180, help="seconds between ticks (default: 180)")
+    parser.add_argument("--merge-wait", type=float, default=MERGE_WAIT_S, metavar="SECONDS",
+                        help="seconds an approved PR may wait for hub.toml's required check to pass on a head "
+                             "that is up to date with main and a clean merge state. Raised to three runs of "
+                             f"that check (default: {MERGE_WAIT_S:.0f})")
     parser.add_argument("--dry-run", action="store_true", help="print one planning tick")
     args = parser.parse_args(argv)
-    if not all(math.isfinite(x) and x > 0 for x in (args.hours, args.interval, args.max_workers)):
-        parser.error("hours, interval and max-workers must be positive and finite")
+    if not all(math.isfinite(x) and x > 0 for x in (args.hours, args.interval, args.max_workers, args.merge_wait)):
+        parser.error("hours, interval, max-workers and merge-wait must be positive and finite")
     try:
         args.remote, repo = owned_repo(args.repo)
+        args.check = read_hub(current_hub() / "hub.toml")["repos"][args.remote]
         directory = worktree_root(repo) / "logs"
         args.engine = args.engine or launcher.default_engine()
     except ERRORS as exc:
