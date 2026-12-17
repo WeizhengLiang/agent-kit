@@ -1,0 +1,95 @@
+"""Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+from autopilot_github import run, tags
+from new_hub import FIX_LABELS
+import run_workers as launcher
+
+
+class FixSteps:
+    def launch(self):
+        def guarded(cmd, **kw):
+            # The launcher adds the worktree after it gets a run slot, and the owner can pause or edit
+            # the issue during that wait.
+            if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] in (
+                    ["gh", "pr", "create"], ["git", "worktree", "add"]):
+                self.live()
+            if cmd[0] == "gh":
+                cmd = [*cmd, "--repo", self.remote]
+            return run(cmd, **kw)
+
+        report = launcher.work(self.issue["number"], Path(self.repo), False, False, guarded,
+                               start_point=self.start, engine=self.engine, issue=self.issue)
+        evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
+        if f": {self.engine} " in report:  # the engine failed or made no changes
+            raise RuntimeError(report)
+        self.record("opened", report, evidence / f"{self.issue['number']}.log")
+
+    @contextmanager
+    def fix_round(self):
+        # Revalidate the PR and reserve the fix right before the engine starts, even if it then crashes.
+        label = self.record_attempt(FIX_LABELS)
+        try:
+            yield label
+        except Exception:
+            if label == FIX_LABELS[-1]:
+                self.escalate(FIX_LABELS)
+            raise
+
+    def fix(self, wt, scratch, details, conflict=False):
+        if FIX_LABELS[-1] in tags(self.pr):
+            self.escalate(FIX_LABELS)
+            return
+        allowed = launcher._allowed_paths(self.issue["body"])
+        baseline = head = self.pr["headRefOid"]
+        if conflict:
+            merged = run(["git", "merge", "--no-ff", "--no-commit", "origin/main"], cwd=wt, check=False)
+            if merged.returncode:
+                conflicts = launcher._changed_paths(wt, run, "--diff-filter=U")
+                if not conflicts:
+                    raise RuntimeError(merged.stderr)
+                launcher._check_changed_paths(conflicts, allowed)
+                # ort's pre-resolution tree includes clean incoming changes outside scope.
+                baseline = run(["git", "rev-parse", "AUTO_MERGE^{tree}"], cwd=wt).stdout.strip()
+            else:
+                baseline = run(["git", "write-tree"], cwd=wt).stdout.strip()
+
+        engine = launcher.ENGINES[self.engine]
+        prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
+        prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
+        cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
+        # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
+        # Free it when the engine exits: publication needs no engine, and other hubs share the slots.
+        with ExitStack() as slot:
+            fds = slot.enter_context(engine.slot())
+            env = launcher.worker_env(scratch / "gh", self.engine)  # the home can change during the wait
+            with self.fix_round() as label:
+                try:
+                    done = run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
+                finally:
+                    slot.close()
+                if engine.json:
+                    launcher.claude_report(done.stdout)
+                self.live()
+                branch = self.pr["headRefName"]
+                if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
+                        run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
+                    raise ValueError("worker changed branch or committed")
+                if conflict:
+                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.pr["baseRefOid"]:
+                        raise ValueError("merge parent changed")
+                    if launcher._changed_paths(wt, run, "--diff-filter=U"):
+                        raise ValueError("worker left unresolved conflicts in the index")
+                run(["git", "add", "-A"], cwd=wt)
+                staged = launcher._changed_paths(wt, run, "--cached", baseline)
+                launcher._check_changed_paths(staged, allowed)
+                if not staged and not conflict:
+                    raise ValueError("fix worker made no changes")
+                run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}"], cwd=wt)
+                commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+                launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
+                self.live()
+                run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+                self.pr["headRefOid"] = commit
+                self.record("push", f"{label} {commit}")

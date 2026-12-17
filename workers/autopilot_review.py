@@ -1,0 +1,127 @@
+"""Review a PR head with Codex or Claude, and parse the verdict."""
+import json
+import re
+import subprocess
+
+from autopilot_github import Stale, run, tags
+from new_hub import INVALID_REVIEW_LABELS
+import run_workers as launcher
+
+
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes"]},
+        "findings": {"type": "array"},
+    },
+    "required": ["verdict", "findings"],
+}
+REVIEW_DIFF_MAX_BYTES = 200_000
+REVIEW_DIFF_MAX_LINE = 10_000
+
+
+def parse_review(raw, reviewer):
+    def reject_constant(token):
+        raise ValueError(f"{token} is not a JSON number")
+
+    comments = []
+    if reviewer == "claude":
+        result = json.loads(raw, parse_constant=reject_constant)
+        if not isinstance(result, dict) or result.get("is_error") or "structured_output" not in result:
+            raise ValueError("Claude returned no successful structured output")
+        review = result["structured_output"]
+    else:
+        # Codex renders overall_explanation and then appends its native findings under a heading
+        # whose wording varies ("Review comment:", "Full review comments:"). No line of the JSON
+        # verdict can end in "comments:", so the first such line starts the comments.
+        body, *comments = re.split(r"(?im)^[^\n]*comments?:[ \t]*\r?\n", raw, maxsplit=1)
+        block = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", body.strip(), re.DOTALL)
+        review = json.loads(block[1] if block else body, parse_constant=reject_constant)
+
+    if not isinstance(review, dict):
+        raise ValueError("review must be an object")
+    types = {"string": str, "array": list}
+    for key in VERDICT_SCHEMA["required"]:
+        field = VERDICT_SCHEMA["properties"][key]
+        value = review.get(key)
+        if not isinstance(value, types[field["type"]]) or ("enum" in field and value not in field["enum"]):
+            raise ValueError(f"invalid reviewer {key}")
+    if comments:
+        review["verdict"] = "changes"
+        review["findings"].append(comments[0].strip())
+    return review
+
+
+def review_diff(wt):
+    diff = run(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                "--ignore-submodules=none", "main...HEAD", "--"], cwd=wt, text=False).stdout
+    sections = []
+    for raw in re.split(rb"(?m)^(?=diff --git )", diff):
+        binary = re.search(rb"(?m)^Binary files .* differ$", raw)
+        if not binary and len(raw) <= REVIEW_DIFF_MAX_BYTES:
+            text = raw.decode(errors="replace")
+            if max(map(len, text.split("\n"))) <= REVIEW_DIFF_MAX_LINE:
+                sections.append(text)
+                continue
+        header = raw.partition(b"\n@@")[0].decode(errors="replace").rstrip("\n")
+        old, new = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", header).groups()
+        deleted = not new.strip("0")
+        blob = old if deleted else new
+        lines, where = "N/A (binary)", "the file"
+        if binary and not deleted:
+            size = int(run(["git", "cat-file", "-s", blob], cwd=wt).stdout)
+        else:
+            data = run(["git", "cat-file", "blob", blob], cwd=wt, text=False).stdout
+            size = len(data)
+            if not binary:
+                lines = f"{len(data.splitlines()):,}"
+            if deleted:
+                copy = wt / ".git" / "autopilot-review-deleted" / blob
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(data)
+                where = f"the deleted file at {copy}"
+        sections.append(f"{header}\n(Diff body left out of this prompt. File size {size:,} bytes, "
+                        f"line count {lines}. Read {where} if you need it.)\n")
+    return "".join(sections)
+
+
+class ReviewStep:
+    def review(self, wt, scratch):
+        head = self.pr["headRefOid"]
+        schema = json.dumps(VERDICT_SCHEMA)
+        prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
+                  f"Return a verdict matching this JSON schema: {schema}. "
+                  "Request changes for unmet requirements.\n\n"
+                  f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
+        if self.reviewer == "claude":
+            diff = review_diff(wt)
+            # The PR's checkout must not supply settings or hooks, so load only the worker home's.
+            cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+                   "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
+                   "--json-schema", schema]
+            input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
+        else:
+            # The pinned Codex CLI makes --base and a positional prompt mutually exclusive.
+            instruction = wt / ".git" / "autopilot-review-instructions.txt"
+            instruction.write_text(prompt + "\nIn the native Codex review format, put the verdict JSON "
+                                   "alone in overall_explanation.", encoding="utf-8")
+            result = scratch / "verdict.json"
+            cmd = ["codex", "exec", "-s", "read-only", "review", "--base", "main", "--ephemeral",
+                   "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
+                   "-o", str(result)]
+            input_args = {"stdin": subprocess.DEVNULL}
+        with launcher.ENGINES[self.reviewer].slot() as fds:
+            # The home and the PR can change while the review waits for a slot.
+            env = launcher.worker_env(scratch / "gh", self.reviewer)
+            _, current = self.live()
+            if INVALID_REVIEW_LABELS[-1] in tags(current):
+                raise Stale("two invalid reviews already recorded")
+            try:
+                completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
+                raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
+                print(raw, flush=True)
+                return parse_review(raw, self.reviewer)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
+                    self.escalate(INVALID_REVIEW_LABELS)
+                raise

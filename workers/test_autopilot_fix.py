@@ -1,0 +1,196 @@
+"""Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
+import os
+import subprocess
+
+import pytest
+
+import autopilot as ap
+import setup_claude_home
+from test_autopilot import SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home, runner_hubs, world
+from test_run_workers import hold_every_slot
+from test_setup_claude_home import held_slots
+
+
+@pytest.mark.parametrize("kind", ["changes", "ci", "conflict"])
+def test_fix_round_gets_item_evidence_and_pushes_only_scoped_changes(world, kind):
+    if kind == "changes":
+        world.verdict = {"verdict": "changes", "findings": ["handle the empty list"]}
+        evidence = "handle the empty list"
+    elif kind == "ci":
+        world.checks = [check(conclusion="failure")]
+        evidence = "assertion failed in parser"
+    else:
+        world.prs[0].update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+        evidence = "conflict"
+    # Stop the test queue after the first completed round.
+    original = world.run
+    def run(cmd, **kw):
+        result = original(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(subprocess, "run", run)
+        world.execute()
+    assert world.has("git", "push") and not world.has("gh", "pr", "merge")
+    assert "autopilot-fix-1" in [x["name"] for x in world.prs[0]["labels"]]
+    assert "Must work 1" in world.prompts[-1] and evidence in world.prompts[-1]
+    assert any("refs/heads/topic-20" in c[-1] for c in world.calls if c[:2] == ["git", "push"])
+    assert not any("--admin" in c for c in world.calls)
+    if kind == "conflict":
+        assert world.has("gh", "pr", "update-branch") and world.has("git", "merge")
+
+
+@pytest.mark.parametrize("fault", ["staged", "committed", "owner"])
+def test_fix_cannot_publish_after_scope_or_owner_change(world, fault):
+    world.checks = [check(conclusion="failure")]
+    if fault == "owner":
+        world.after_fix = lambda: world.prs[0]["labels"].extend(labels("needs-owner"))
+    else:
+        setattr(world, fault, b"private.txt\0")
+    world.execute()
+    assert not world.has("git", "push") and not world.has("gh", "pr", "merge")
+
+
+def test_ready_launch_goes_through_existing_launcher(world):
+    world.prs = []
+    assert world.execute() == 0
+    assert world.has("git", "worktree", "add") and world.has("gh", "pr", "create")
+    assert "Issue #1: Task 1" in world.prompts[0]
+    assert world.has("git", "push", "-q", "-u", "origin", "1-task-1")
+
+
+def test_conflict_outside_allowed_paths_never_reaches_worker(world):
+    world.prs[0].update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    world.conflicts = b"other/file\0"
+    assert world.execute() == 1
+    assert not world.prompts and not world.has("git", "push")
+
+
+@pytest.mark.parametrize("last_verdict", ["approve", "changes"])
+def test_review_after_two_successful_fixes(world, last_verdict):
+    pull = world.prs[0]
+    world.verdict = {"verdict": "changes", "findings": ["fix parser"]}
+    def finish_fix():
+        if "autopilot-fix-2" in ap.tags(pull):
+            world.verdict = {"verdict": last_verdict, "findings": []}
+    world.after_fix = finish_fix
+    assert world.execute() == 0
+    assert [r[2] for r in world.rows() if r[2] in {"review", "push"}] == [
+        "review", "push", "review", "push", "review"]
+    assert len(world.prompts) == 5 and SECOND_COMMIT in world.prompts[-1]
+    if last_verdict == "approve":
+        assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS)
+    else:
+        assert pull["state"] == "OPEN" and "needs-owner" in ap.tags(pull)
+        assert "needs-owner" in ap.tags(world.issues[0])
+
+
+def test_second_failed_fix_escalates_instead_of_running_a_third_worker(world):
+    world.checks = [check(conclusion="failure")]
+    world.staged = b"outside\0"
+    assert world.execute() == 0
+    assert len(world.prompts) == 2 and not world.has("git", "push")
+    assert all("needs-owner" in ap.tags(item) for item in (world.prs[0], world.issues[0]))
+
+
+def test_owner_can_pause_an_issue_worker_before_publication(world):
+    world.prs = []
+    world.after_fix = lambda: world.issues[0]["labels"].extend(labels("needs-owner"))
+    assert world.execute() == 0
+    assert world.has("codex", "exec")
+    assert not any(world.has("git", action) for action in ["commit", "push"])
+    assert not world.has("gh", "pr", "create")
+
+
+def test_claude_engine_launches_from_the_stack_and_holds_a_slot(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute() == 0
+    workers = [c for c in claude_world.calls if c[:2] == ["claude", "-p"] and "--json-schema" not in c]
+    assert len(workers) == 1 and claude_world.has("gh", "pr", "create") and claude_world.has("gh", "pr", "merge")
+    assert "Issue #1: Task 1" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert not claude_world.has("codex", "exec", "-s", "workspace-write")
+
+
+def test_claude_fix_round_uses_the_same_engine(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    assert claude_world.execute() == 0
+    assert claude_world.has("claude", "-p") and not claude_world.has("codex", "exec", "-s", "workspace-write")
+    assert "Fix PR #20" in claude_world.prompts[0] and claude_world.slots == [1]
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
+
+
+def test_failed_claude_launch_is_a_failure(claude_world):
+    claude_world.prs = []
+    claude_world.worker_exit = 1
+    claude_world.execute()
+    assert not claude_world.has("gh", "pr", "create")
+    rows = claude_world.rows()
+    assert any(r[2] == "failure" and "claude exited 1" in r[3] for r in rows)
+    assert not any(r[2] == "opened" for r in rows)
+
+
+def test_failed_claude_fix_publishes_nothing(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    claude_world.worker_reply = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": ""}
+    claude_world.execute()
+    assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
+    assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
+    assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
+
+
+def test_fix_round_is_reserved_only_while_it_holds_a_slot(claude_world):
+    claude_world.checks = [check(conclusion="failure")]
+    assert claude_world.execute() == 0
+    assert claude_world.label_slots == [1] and claude_world.slots == [1]
+
+
+def test_fix_round_that_never_gets_a_slot_keeps_its_attempt(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    held = hold_every_slot(claude_world.claude_home)
+
+    def run_ends(seconds):
+        raise TimeoutError("the run ended while this fix waited")
+    monkeypatch.setattr(setup_claude_home, "sleep", run_ends)
+    try:
+        claude_world.execute()
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert not claude_world.has("gh", "pr", "edit") and not claude_world.has("claude", "-p")
+    assert not ap.tags(claude_world.prs[0])
+
+
+@pytest.mark.parametrize("change", ["paused", "edited"])
+def test_queued_launch_rechecks_the_issue_before_it_creates_a_worktree(claude_world, monkeypatch, change):
+    claude_world.prs = []
+    held = hold_every_slot(claude_world.claude_home)
+    issue = claude_world.issues[0]
+
+    def owner_acts_while_the_launch_waits(seconds):
+        if change == "paused":
+            issue["labels"].extend(labels("needs-owner"))
+        else:
+            issue["body"] = issue["body"].replace("src/**", "docs/**")
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
+    claude_world.execute()
+    assert any(r[2] == "skip" and "paused or edited" in r[3] for r in claude_world.rows())
+    if change == "paused":
+        assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts
+    else:  # a later tick launches from the edited issue
+        assert claude_world.prompts and all("docs/**" in p and "src/**" not in p for p in claude_world.prompts)
+
+
+def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    publishing = []
+
+    def run(cmd, **kw):
+        if cmd[:2] in (["git", "add"], ["git", "commit"], ["git", "push"]):
+            publishing.append(held_slots(claude_world.claude_home))
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 0
+    assert claude_world.slots == [1] and claude_world.has("git", "push") and publishing == [0, 0, 0]
