@@ -95,6 +95,20 @@ def test_brief_header_is_at_most_12_lines():
     assert len(run_workers.HEADER.splitlines()) <= 12
 
 
+CODEX_RESET_RULE = (
+    "The owner explicitly requests and allows one Codex usage-limit reset per task, when Codex reports that 1% or less "
+    "of the weekly limit is left. Use it only in that case, never more than once per task. Report its use in your "
+    "report for the PR, with the remaining percentage that Codex reported."
+)
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_brief_allows_one_codex_reset_at_one_percent_weekly_left(engine):
+    """The Codex app uses a reset only when the conversation explicitly requests it."""
+    paragraphs = [" ".join(p.split()) for p in run_workers.brief(4, "T", "B", False, engine).split("\n\n")]
+    assert CODEX_RESET_RULE in paragraphs
+
+
 @pytest.mark.parametrize(("engine", "start"), [("claude", "/pstack:poteto-mode\n"), ("codex", "$pstack:poteto-mode\n")])
 def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
     assert run_workers.brief(4, "T", "B", True, engine).startswith(start)

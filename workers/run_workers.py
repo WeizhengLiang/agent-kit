@@ -51,6 +51,10 @@ Do not seek GitHub access, commit, push, merge or open pull requests.
 Write tests first where practical. Run the project's tests and lint if available.
 Briefly report changes, commands, results and open questions.
 
+The owner explicitly requests and allows one Codex usage-limit reset per task, when Codex reports that 1% or less
+of the weekly limit is left. Use it only in that case, never more than once per task. Report its use in your
+report for the PR, with the remaining percentage that Codex reported.
+
 Issue #{n}: {title}
 
 {body}
