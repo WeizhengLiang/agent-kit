@@ -71,5 +71,21 @@ The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as acti
 
 The Codex home must not set `service_tier`, so Codex workers never use fast mode. Setup removes the key.
 Each Codex run also passes `-c service_tier="default"`, which outranks a trusted checkout's `.codex/config.toml`.
+
+Setup writes the `agent-kit-worker` permission profile to the Codex home and selects it with `default_permissions`.
+The profile extends Codex's `:workspace` profile. It writes to the worktree, the uv cache and the temp folders, keeps `.git`, `.agents`, `.codex` and `.aws` read-only in them, and has network.
+It denies reads of the same credential stores as the Claude settings, with the worker Claude home in place of the worker Codex home.
+It also denies the Codex home's `auth.json`. Workers keep reading the rest of that home, which holds pstack.
+Setup removes `sandbox_mode` and `[sandbox_workspace_write]` from the home, because `sandbox_mode` makes Codex ignore the profile.
+The readiness check refuses those keys, a missing profile and a profile with a missing deny.
+
+Remaining exposure: Codex workers can still read the credential stores and look up keychain items.
+`workers/run_workers.py` starts each Codex worker with `-s workspace-write`. With that flag, Codex ignores every permission profile and uses its older sandbox, which reads every file.
+With network on, that sandbox can also reach the keychain service.
+Removing `-s workspace-write` from the launcher applies the profile. The owner decides that change.
+Codex reviews pass `-s read-only`, so they can read every file too, without network.
+The live probe measures each read in a real `codex exec` worker run. It uses only a synthetic file, a synthetic keychain and folder listings.
+It spends the worker Codex login's limit:
+`AGENT_KIT_CODEX_READ_PROBE=1 uv run pytest workers/test_setup_codex_home.py -k live -s -rxX`.
 `stack_check.py` requires `worker_claude_home` and `claude_max_workers` when a build row uses Claude Code.
 It also requires the `build` and `build-option` rows to name different engines.

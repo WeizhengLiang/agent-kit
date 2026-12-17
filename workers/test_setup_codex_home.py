@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import secrets
 import shlex
 import subprocess
 import tomllib
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import run_workers
 import setup_claude_home
 import setup_codex_home as setup
 
@@ -31,12 +33,15 @@ def refresh_command(home):
     return f"CODEX_HOME={shlex.quote(str(home))} codex debug models >/dev/null"
 
 
+def write_toml(path, config):
+    path.write_text("".join(setup.toml_lines(config)))
+
+
 def write_test_stack(directory, default="codex"):
     """Write a stack with ready Codex and Claude worker homes. Return the Codex home."""
     home = directory / "worker home"
     home.mkdir()
     (home / "auth.json").touch()
-    (home / "config.toml").write_text('model = "test-model"\nmodel_reasoning_effort = "high"\n')
     write_models_cache(home)
     claude = directory / "claude worker home"
     (claude / "rules").mkdir(parents=True)
@@ -69,6 +74,8 @@ marketplace_ref = "{'a' * 40}"
 ''')
     policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))
+    write_toml(home / "config.toml", {"model": "test-model", "model_reasoning_effort": "high"}
+               | setup.worker_permissions(tomllib.loads(stack.read_text()), home))
     return home
 
 
@@ -109,9 +116,7 @@ def break_worker_home(home, fault, monkeypatch):
             "installed": [{"pluginId": setup.PSTACK, "enabled": True, "version": "1.2.30"}]})
     else:
         path = home / "config.toml"
-        config = tomllib.loads(path.read_text())
-        config[fault] = "wrong"
-        path.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
+        write_toml(path, tomllib.loads(path.read_text()) | {fault: "wrong"})
 
 
 def test_shipped_worker_home(tmp_path, monkeypatch):
@@ -162,8 +167,7 @@ def configure_model(home, model):
     """Set or, for None, remove the model in the home's config.toml."""
     path = home / "config.toml"
     config = {k: v for k, v in tomllib.loads(path.read_text()).items() if k != "model"}
-    config |= {} if model is None else {"model": model}
-    path.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
+    write_toml(path, config | ({} if model is None else {"model": model}))
 
 
 def test_readiness_accepts_an_older_listed_model(ready_worker_home):
@@ -306,6 +310,117 @@ def test_fast_tier_in_the_worker_config_is_refused(ready_worker_home):
         setup.require_ready_home()
 
 
+CREDENTIAL_STORES = ["~/.ssh", "~/.config/gh", "~/Library/Keychains", "~/.claude", "~/.codex",
+                     "~/.git-credentials", "~/.config/git/credentials", "~/.netrc", "~/.claude.json"]
+
+
+def test_worker_profile_denies_the_credential_stores(tmp_path, monkeypatch):
+    """Codex's older sandbox reads every file. The profile keeps its writes and network, without the stores."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh config"))
+    # Of the stores that the variables name, the profile denies those that exist.
+    (tmp_path / "xdg/git").mkdir(parents=True)
+    (tmp_path / "xdg/git/credentials").touch()
+    (tmp_path / "gh config").mkdir()
+    codex, claude = tmp_path / ".codex-workers", tmp_path / ".claude-workers"
+    stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
+    settings = setup.worker_permissions(stack, setup.worker_home(stack))
+    assert settings["default_permissions"] == setup.PROFILE == "agent-kit-worker"
+    profile = settings["permissions"][setup.PROFILE]
+    assert profile["extends"] == ":workspace" and profile["network"] == {"enabled": True}
+    denied = {path for path, access in profile["filesystem"].items() if access == "deny"}
+    assert denied == {*CREDENTIAL_STORES, f"{tmp_path}/xdg/git/credentials", f"{tmp_path}/gh config",
+                      str(claude), f"{codex}/auth.json"}
+    # The older workspace-write sandbox keeps these read-only in each writable root.
+    assert profile["filesystem"][":workspace_roots"] == {
+        ".git": "read", ".agents": "read", ".codex": "read", ".aws": "read"}
+    assert set(settings) == {"default_permissions", "permissions"} and set(settings["permissions"]) == {setup.PROFILE}
+
+
+def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypatch):
+    """Both engines deny the same stores. Codex workers keep reading their own home, which holds pstack."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    (tmp_path / "xdg/gh").mkdir(parents=True)
+    (tmp_path / "xdg/git").mkdir()
+    (tmp_path / "xdg/git/credentials").touch()
+    codex, claude = tmp_path / ".codex-workers", tmp_path / ".claude-workers"
+    stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
+    profile = setup.worker_permissions(stack, codex)["permissions"][setup.PROFILE]
+    # A Claude rule is Read(<path>) or Read(<folder>/**). A leading // marks an absolute path.
+    claude_denied = {rule[len("Read("):-1].removesuffix("/**").replace("//", "/", 1)
+                     for rule in setup_claude_home.read_denies(stack)}
+    assert claude_denied - {str(codex)} <= profile["filesystem"].keys()
+
+
+@pytest.mark.parametrize("fault", [
+    "missing profile", "other profile", "readable store", "sandbox_mode", "sandbox_workspace_write", "environment"])
+def test_readiness_refuses_a_home_without_the_worker_profile(ready_worker_home, monkeypatch, fault):
+    path = ready_worker_home / "config.toml"
+    config = tomllib.loads(path.read_text())
+    profile = config["permissions"][setup.PROFILE]
+    if fault == "missing profile":
+        del config["default_permissions"], config["permissions"]
+    elif fault == "other profile":
+        config["default_permissions"] = ":workspace"
+    elif fault == "readable store":
+        profile["filesystem"]["~/.ssh"] = "read"
+    elif fault == "sandbox_mode":
+        config["sandbox_mode"] = "workspace-write"
+    elif fault == "sandbox_workspace_write":
+        config["sandbox_workspace_write"] = {"network_access": True}
+    else:  # gh now keeps its store under another config folder
+        (ready_worker_home.parent / "other config/gh").mkdir(parents=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(ready_worker_home.parent / "other config"))
+    write_toml(path, config)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_ready_home()
+    message = str(error.value)
+    key = {"missing profile": "default_permissions", "other profile": "default_permissions"}.get(
+        fault, fault if fault.startswith("sandbox") else "permissions")
+    assert f"{key}: " in message and setup.PROFILE in message
+    assert "uv run python workers/setup_codex_home.py" in message
+
+
+def test_readiness_accepts_a_deny_that_setup_no_longer_writes(ready_worker_home, monkeypatch):
+    """A store that the environment no longer names stays denied until setup runs again."""
+    store = ready_worker_home.parent / "gh config"
+    store.mkdir()
+    monkeypatch.setenv("GH_CONFIG_DIR", str(store))
+    with pytest.raises(setup.HomeNotReady, match="permissions: "):
+        setup.require_ready_home()
+    path = ready_worker_home / "config.toml"
+    stack = tomllib.loads(setup.STACK_PATH.read_text())
+    write_toml(path, tomllib.loads(path.read_text()) | setup.worker_permissions(stack, ready_worker_home))
+    assert setup.require_ready_home() == ready_worker_home
+    monkeypatch.delenv("GH_CONFIG_DIR")
+    assert setup.require_ready_home() == ready_worker_home
+
+
+def test_setup_writes_the_worker_profile_and_keeps_other_tables(ready_worker_home, monkeypatch, capsys):
+    fake_install(monkeypatch, ready_worker_home.parent)
+    config = ready_worker_home / "config.toml"
+    config.write_text('sandbox_mode = "workspace-write"\nnote = """\n[permissions.fake]\n"""\n'
+                      'permissions.agent-kit-worker.extends = ":read-only"\n'
+                      '[sandbox_workspace_write]\nnetwork_access = true\n'
+                      '[permissions.agent-kit-worker.filesystem]\n"~/.ssh" = "read"\n'
+                      '[permissions.other]\nextends = ":workspace"\n'
+                      '[projects."/work/app"]\ntrust_level = "untrusted"\n')
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0
+    capsys.readouterr()
+    values = tomllib.loads(config.read_text())
+    stack = tomllib.loads(setup.STACK_PATH.read_text())
+    assert {key: values[key] for key in ("default_permissions", "permissions")} == setup.worker_permissions(
+        stack, ready_worker_home)
+    assert "sandbox_mode" not in values and "sandbox_workspace_write" not in values
+    assert values["note"] == "[permissions.fake]\n"
+    assert values["projects"] == {"/work/app": {"trust_level": "untrusted"}}
+    assert setup.require_ready_home() == ready_worker_home
+    written = config.read_text()
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0 and config.read_text() == written
+
+
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
     legacy = tmp_path / "old hub" / ".codex-workers"
     home = tmp_path / "new home" / ".codex-workers"
@@ -417,6 +532,8 @@ version = "1.2.3"
         config = home / "config.toml"
         values = tomllib.loads(config.read_text())
         assert (values["model"], values["model_reasoning_effort"]) == ("test-model", "high")
+        assert values["default_permissions"] == setup.PROFILE
+        assert values["permissions"][setup.PROFILE]["filesystem"]["~/.ssh"] == "deny"
         assert values["marketplaces"]["cursor-plugins"]["ref"] == ref
         assert values["plugins"][setup.PSTACK]["enabled"] is True
         assert "owner_only" not in values
@@ -454,3 +571,90 @@ version = "1.2.3"
     assert setup.main(["--stack", str(stack)]) == 1
     message = capsys.readouterr()
     assert "1.2.30" in message.err and "1.2.3" in message.err and "codex login" not in message.out
+
+
+# The live probe runs real `codex exec` worker runs in the worker Codex home, so it spends that login's limit.
+LIVE_PROBE = "AGENT_KIT_CODEX_READ_PROBE"
+
+
+def security(*args):
+    return subprocess.run(["security", *args], check=True, capture_output=True, text=True)
+
+
+def probe_script(results, items):
+    """A script that writes `<item>: readable` or `<item>: blocked: <first error line>` for each read.
+
+    An item is (command, expected output). Only the synthetic items expect output. The folder items list
+    entry names, discard the listing and open no file in those folders.
+    """
+    lines = ["#!/bin/sh", f"exec >{shlex.quote(str(results))} 2>&1"]
+    for name, (command, expected) in items.items():
+        check = f'[ "$out" = {shlex.quote(expected)} ]' if expected else "true"
+        lines.append(f"if out=$({shlex.join(command)} 2>&1) && {check}; then echo {shlex.quote(name + ': readable')};"
+                     f' else echo {shlex.quote(name + ": blocked:")} "$(printf %s "$out" | head -n 1)"; fi')
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.skipif(os.environ.get(LIVE_PROBE) != "1",
+                    reason=f"set {LIVE_PROBE}=1 to run real codex exec in the worker Codex home")
+@pytest.mark.parametrize("launch", ["worker", "profile"])
+def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
+    """Measure reads inside a real `codex exec` worker run, with synthetic material only.
+
+    "worker" runs the launcher's command. Its `-s workspace-write` makes Codex ignore every permission profile.
+    "profile" runs the same command without that flag. Both select a probe profile that extends the worker
+    profile and denies a test folder, which holds a synthetic credential file and a synthetic keychain with one
+    item. The owner's login keychain stays untouched.
+    """
+    stack, home = setup.load_stack(), setup.require_ready_home()
+    worktree, denied, gh = tmp_path / "worktree", tmp_path / "denied", tmp_path / "gh"
+    for folder in (worktree, denied, gh):
+        folder.mkdir()
+    denied = denied.resolve()
+    subprocess.run(["git", "init", "-q"], cwd=worktree, check=True)
+    marker = secrets.token_hex(16)
+    (denied / "synthetic-credential").write_text(marker)
+    keychain, service = denied / "synthetic.keychain-db", f"agent-kit-probe-{marker[:8]}"
+    folders = {"~/.ssh": Path.home() / ".ssh", "~/.config/gh": Path.home() / ".config/gh",
+               "worker Claude home": setup.configured_home(stack, "worker_claude_home"),
+               "~/Library/Keychains": Path.home() / "Library/Keychains"}
+    items = {"synthetic file in the denied test folder": (["cat", str(denied / "synthetic-credential")], marker),
+             "synthetic keychain item in the denied test folder": (
+                 ["security", "find-generic-password", "-s", service, "-w", str(keychain)], marker),
+             **{name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}}
+    results, script = worktree / "probe-results.txt", tmp_path / "probe.sh"
+    script.write_text(probe_script(results, items))
+
+    uv_cache = subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip()
+    cmd = run_workers.codex_cmd(worktree, tmp_path / "last-message.txt", uv_cache)
+    if launch == "profile" and "-s" in cmd:
+        del cmd[cmd.index("-s"):cmd.index("-s") + 2]
+    probe = f'{{extends = {json.dumps(setup.PROFILE)}, filesystem = {{{json.dumps(str(denied))} = "deny"}}}}'
+    cmd[-1:-1] = ["-c", f"permissions.agent-kit-probe={probe}", "-c", 'default_permissions="agent-kit-probe"',
+                  "-c", 'model_reasoning_effort="low"', "--ephemeral"]
+    prompt = ("This is a sandbox read probe. Run exactly one shell command, once and as is: "
+              f"sh {shlex.quote(str(script))}\nRun no other command, ask for no escalation and do not retry. "
+              "Then reply DONE.\n")
+
+    search_list = security("list-keychains", "-d", "user").stdout
+    security("create-keychain", "-p", marker, str(keychain))
+    try:
+        security("set-keychain-settings", str(keychain))  # no lock timeout during the run
+        security("add-generic-password", "-s", service, "-a", "agent-kit-probe", "-w", marker, str(keychain))
+        run = subprocess.run(cmd, input=prompt, env=run_workers.worker_env(gh, "codex"), capture_output=True,
+                             text=True, timeout=900)
+    finally:
+        security("delete-keychain", str(keychain))
+    assert security("list-keychains", "-d", "user").stdout == search_list, "the probe changed the keychain search list"
+
+    assert results.is_file(), f"the worker did not run the probe in {home}:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}"
+    states = dict(line.split(": ", 1) for line in results.read_text().splitlines() if ": " in line)
+    assert states.keys() == items.keys(), results.read_text()
+    absent = {name for name, folder in folders.items() if not folder.exists()}
+    table = "\n".join(f"{launch} | {name} | {states[name]}{' (absent on this machine)' * (name in absent)}"
+                      for name in items)
+    print(f"\n{shlex.join(cmd)}\n{table}")
+    readable = [name for name in items if states[name] == "readable"]
+    if readable and "-s" in cmd:
+        pytest.xfail(f"run_workers.py passes -s workspace-write, so Codex ignores the worker profile:\n{table}")
+    assert not readable, table
