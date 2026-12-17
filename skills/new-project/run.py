@@ -1,9 +1,20 @@
 """Set up a project hub from the Claude session's start folder."""
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
+
+
+def hubs_folder(kit):
+    """The kit owner keeps hubs beside the kit-owner hub. A kit user keeps them in the folder that setup saved."""
+    answers = kit.parent / "setup.json"
+    if not (kit.parent / "hub.toml").is_file() and answers.is_file():
+        hubs = json.loads(answers.read_text(encoding="utf-8")).get("hubs")
+        if hubs:
+            return Path(hubs)
+    return kit.parent.parent
 
 
 def main():
@@ -11,6 +22,7 @@ def main():
     parser.add_argument("repo", metavar="OWNER/NAME")
     parser.add_argument("folder", nargs="?", type=Path)
     parser.add_argument("--create-repo", action="store_true")
+    parser.add_argument("--public", action="store_true")
     parser.add_argument("--adopt", action="store_true")
     parser.add_argument("--kit-owner", action="store_true")
     parser.add_argument("--required-check")
@@ -21,7 +33,7 @@ def main():
     if args.folder is not None:
         hub = args.folder.expanduser().resolve()
     elif any(start.iterdir()):
-        hub = kit.parent.parent / args.repo.rsplit("/", 1)[-1]
+        hub = hubs_folder(kit) / args.repo.rsplit("/", 1)[-1]
     else:
         hub = start
 
@@ -29,6 +41,8 @@ def main():
     install = [*worker, "--repo", args.repo]
     if args.create_repo:
         install.append("--create-repo")
+    if args.public:
+        install.append("--public")
     if args.adopt:
         install.append("--adopt")
     if args.kit_owner:
@@ -45,7 +59,7 @@ def main():
     else:
         print(f"Start `claude` in `{hub}`.")
     for line in result.stdout.splitlines():
-        if not line.startswith(("OK ", "WARN ")):
+        if not line.startswith(("OK ", "WARN ", "SKIP ")):
             print(line)
     return result.returncode
 
