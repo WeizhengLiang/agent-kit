@@ -7,9 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 import autopilot as ap
+import merge_pr
 import run_workers as launcher
-from test_autopilot import (COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, check, inline_job, labels,
-                            ready_worker_home, runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
+                            labels, ready_worker_home, runner_hubs, world)
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -385,3 +386,229 @@ def test_kept_approval_of_an_uncovered_head_waits_for_its_update_and_checks(worl
     # The second review reads the update of the pushed head, once its checks pass.
     assert len(world.prompts) == 2 and COMMIT in world.prompts[1]
     assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+@pytest.mark.parametrize(("action", "steps"), [
+    ("review", ["review", "wait", "merge"]),
+    ("fix", ["fix", "label", "push", "review", "wait", "merge"]),
+    ("update", ["update", "label", "push", "review", "wait", "merge"]),
+    ("merge", ["review", "wait", "skip", "merge", "covered", "wait", "merge"]),
+])
+def test_every_action_checks_out_a_pr_whose_old_base_github_still_shows(world, monkeypatch, action, steps):
+    """Autopilot run of 2026-12-17: main had moved hours before, and GitHub still showed older bases for the
+    conflicting PRs #103 and #107. Each of their updates stopped with "branch moved before checkout"."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)  # GitHub shows BASE as the PR's base
+    if action == "fix":
+        world.checks = [check(conclusion="failure")]
+    elif action == "update":
+        pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    elif action == "merge":
+        # GitHub skipped the approved head's required check, so the merge waited. Then an update of the approved head
+        # brought main's tip and nothing else, and its checks passed. Against BASE, main's changes look unreviewed.
+        world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+        first_worker = ap.worker
+        def worker(job, scratch):
+            code = first_worker(job, scratch)
+            monkeypatch.setattr(ap, "worker", first_worker)
+            world.advance_head(COMMIT)
+            world.merged[COMMIT] = MAIN
+            return code
+        monkeypatch.setattr(ap, "worker", worker)
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:  # the fix round resolved the conflicts
+            pull.update(mergeStateStatus="CLEAN", mergeable="MERGEABLE")
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")  # the code before the fix skipped each poll's item until this deadline
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert [r[3] for r in rows if r[2] == "skip" and "checkout" in r[3]] == []
+    assert [r[2] for r in rows] == steps
+    assert pull["state"] == "MERGED" and pull["baseRefOid"] == BASE
+    if action == "merge":  # the merge compares the update with the approved head only against main's tip
+        assert world.compared == [(HEAD, COMMIT, MAIN)] and pull["headRefOid"] == COMMIT
+        assert rows[-1][3] == f"approved {COMMIT}, merged {COMMIT}"
+
+
+@pytest.mark.parametrize("approval", ["review", "kept"])
+def test_rules_table_that_main_added_after_the_base_github_shows_gates_the_merge(world, monkeypatch, approval):
+    """GitHub still shows the older base of a conflicting PR, from before main added a rules table. The conflict fix
+    merges main's tip and deletes the table. Its review approves it, or a later poll merges it with the kept approval
+    once the owner reruns a required check that GitHub skipped. Either merge leaves that deletion to the owner."""
+    pull = world.prs[0]
+    pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    world.mains.append(MAIN)
+    world.rules_revisions.add(MAIN)  # COMMIT, the head that the conflict fix pushes, has no table
+    refused = []
+    def refuse(rules, head, remaining):
+        refused.append(head)
+        raise merge_pr.RulesRefused(f"{rules.name} at {head}: no such file", head)
+    monkeypatch.setattr(merge_pr, "check_rules", refuse)
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:  # the fix round resolved the conflicts
+            world.merged[COMMIT] = MAIN
+            pull.update(mergeStateStatus="CLEAN", mergeable="MERGEABLE")
+            if approval == "kept":
+                world.checks = [check(head=COMMIT, name="lint"),
+                                check(head=COMMIT, name=REQUIRED, conclusion="skipped")]
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        if job.action == "review" and approval == "kept":
+            world.checks[1]["conclusion"] = "success"  # the owner reruns the required check
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    world.execute("--hours", "0.01")
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert refused == [COMMIT] and "needs-owner" in ap.tags(pull)
+    assert pull["state"] == "OPEN" and not world.has("gh", "pr", "merge") and pull["baseRefOid"] == BASE
+    assert any(r[2] == "merge" and r[3].startswith(f"kept approval of {COMMIT}") for r in rows) == (approval == "kept")
+
+
+@pytest.mark.parametrize("moved", ["head", "main at the clone", "main after the clone"])
+def test_a_move_during_checkout_stops_the_job_while_github_shows_an_old_base(world, monkeypatch, moved):
+    """GitHub still shows an older base than main's tip. While the job checks out the PR, its author pushes, or another
+    PR merges as the job clones main or after it did. The next poll reviews the PR again."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)
+    later = "9" * 40
+    moves = []
+    def run(cmd, **kw):
+        if not moves and cmd[:2] == ["git", "clone"] and moved != "main after the clone":
+            moves.append(cmd)
+            if moved == "head":
+                world.advance_head(SECOND_COMMIT)
+            else:
+                world.mains.append(later)
+        result = world.run(cmd, **kw)
+        if not moves and cmd[:3] == ["git", "rev-parse", "FETCH_HEAD"] and moved == "main after the clone":
+            moves.append(cmd)
+            world.mains.append(later)
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    reason = {"head": "branch moved before checkout",
+              "main at the clone": f"main moved from {MAIN} to {later} before checkout",
+              "main after the clone": f"main moved from {MAIN} to {later} during checkout"}[moved]
+    assert [r[2:4] for r in rows if r[2] in {"review", "skip"}] == [
+        ["review", "head checks passed"], ["skip", reason], ["review", "head checks passed"]]
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED"
+    assert pull["headRefOid"] == (SECOND_COMMIT if moved == "head" else HEAD)
+
+
+@pytest.mark.parametrize("shown", ["old base", "main's tip"])
+def test_main_moving_while_a_fix_collects_ci_logs_stops_the_fix(world, monkeypatch, shown):
+    """Review of PR #113: another PR merged while the fix read the failed job's log, and made this PR conflict. GitHub
+    showed main's tip as the PR's base, or not yet. The fix round must not start on main's new tip: the next poll
+    sees the conflict and resolves it."""
+    pull = world.prs[0]
+    world.checks = [check(conclusion="failure")]
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "run", "view"] and MAIN not in world.mains:
+            world.mains.append(MAIN)
+            pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+            if shown == "main's tip":
+                pull["baseRefOid"] = MAIN
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"  # stop the queue once a round pushed
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert [r[0] for r in rows] == ["fix", "skip", "update", "label", "push"], rows
+    assert rows[1][1] == f"main moved from {BASE} to {MAIN} before checkout"
+    assert len(world.prompts) == 1 and "Resolve the merge conflicts" in world.prompts[0]
+    assert rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},")
+
+
+def test_kept_approval_stays_the_reviewed_head_after_a_covered_head_stops(world, monkeypatch):
+    """Review of PR #113: coverage is not transitive. The review changed two files, and main landed the same change to
+    one of them. A covered update of the approved head then matches main in that file. GitHub showed the old base, so
+    the merge expected the covered update. Main moved again, and its update reverted that change. Against the covered
+    update the revert looks like main's own content. Against the review it does not."""
+    pull = world.prs[0]
+    later = "9" * 40
+    world.mains.append(MAIN)  # GitHub shows BASE as the PR's base throughout
+    world.base_lag = 10 ** 6
+    world.update_heads = [UPDATED_AGAIN]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):  # the merge stopped on the skipped check, and an update brought main's tip
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.advance_head(COMMIT)
+        world.merged[COMMIT] = MAIN
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    def run(cmd, **kw):
+        if cmd[-1] == "headRefOid,mergeStateStatus" and pull["headRefOid"] == COMMIT and later not in world.mains:
+            world.mains.append(later)  # main moves while the merge of the covered update waits
+            pull["mergeStateStatus"] = "BEHIND"
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    def compare(checkout, reviewed, head, tip, remaining):
+        if (reviewed, head) == (HEAD, UPDATED_AGAIN):
+            world.compared.append((reviewed, head, tip))
+            return [b"src/shared"]  # the review's change that main reverted
+        return world.unreviewed_files(checkout, reviewed, head, tip, remaining)
+    monkeypatch.setattr(merge_pr, "unreviewed_files", compare)
+    assert world.execute() == 0
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert any(r[2] == "covered" and r[3].startswith(f"approval of {HEAD} covers {COMMIT}") for r in rows)
+    assert any(r[2] == "skip" and r[3].startswith(f"PR head moved from {COMMIT} to {UPDATED_AGAIN}") for r in rows)
+    # The next poll compares the update with the review, not with the covered update, and reviews it again.
+    assert (HEAD, UPDATED_AGAIN, later) in world.compared and (COMMIT, UPDATED_AGAIN, later) not in world.compared
+    assert any(r[2] == "unreviewed" and "src/shared" in r[3] for r in rows)
+    assert len(world.prompts) == 2 and UPDATED_AGAIN in world.prompts[1]
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == UPDATED_AGAIN
+
+
+def test_push_during_the_merge_is_compared_with_mains_tip_while_github_shows_an_old_base(world, monkeypatch):
+    """Review of PR #113: merge_pr compares a head other than the approved one with the base that GitHub shows. The
+    author pushed a merge of main as the merge began. It kept the reviewed tree and dropped a change of main's, so
+    against GitHub's old base it adds nothing. Merging it would revert main's change without a review."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)  # GitHub shows BASE as the PR's base
+    world.merged[HEAD] = MAIN  # the approved head has main's tip, as after a conflict fix
+    def run(cmd, **kw):
+        if cmd[-1] == "headRefOid,baseRefName,baseRefOid" and pull["headRefOid"] == HEAD:
+            world.advance_head(SECOND_COMMIT)  # a push that GitHub shows to merge_pr's first read
+            world.merged[SECOND_COMMIT] = MAIN
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    def compare(checkout, reviewed, head, tip, remaining):
+        world.compared.append((reviewed, head, tip))
+        return [b"src/from-main"] if (head, tip) == (SECOND_COMMIT, MAIN) else []
+    monkeypatch.setattr(merge_pr, "unreviewed_files", compare)
+    assert world.execute() == 0
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert world.compared[0] == (HEAD, SECOND_COMMIT, BASE)  # merge_pr's comparison finds nothing
+    assert any(r[2] == "skip" and r[3].startswith(f"PR head moved from {HEAD} to {SECOND_COMMIT}") for r in rows)
+    assert any(r[2] == "unreviewed" and "src/from-main" in r[3] for r in rows)
+    assert len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
+
+
+def test_timeout_reading_mains_tip_for_the_checkout_defers_the_item(world, monkeypatch):
+    """Reading main's tip from origin ran out of time before the job checked out the PR. As after a timeout reading it
+    for a comparison, the next poll tries again."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)
+    timed_out = []
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "ls-remote"] and not timed_out:
+            timed_out.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert [r[2] for r in rows] == ["review", "skip", "review", "wait", "merge"], rows
+    assert rows[1][3].startswith("reading main's tip ran out of time")
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED"
