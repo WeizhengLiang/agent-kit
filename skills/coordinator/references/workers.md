@@ -3,6 +3,8 @@
 Workers run on one of two engines. The `build` row in the kit's `stack.toml` names the default engine.
 The default is Claude Code (`claude -p` with Opus at `xhigh` effort). Add `--engine codex` to use Codex (`codex exec`).
 Codex runs without fast mode, to save the limit of the Plus plan.
+Codex workers and reviews use the newest model listed in the worker Codex home's `models_cache.json` (`model = "latest"`). Each launch passes it at once, and reviews, which read the home's `config.toml`, move to it when setup runs again.
+A `--dry-run` line shows the model as `-c model="…"`, and each run's log and its PR's `Worker usage` line name it.
 
 1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
    Only the kit-owner hub dispatches kit workers.

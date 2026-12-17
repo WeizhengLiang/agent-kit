@@ -22,7 +22,8 @@ import run_workers  # noqa: E402
 import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
 from test_setup_claude_home import AUTH_OVERRIDES, break_claude_home, held_slots, ready_claude_home
-from test_setup_codex_home import break_worker_home, ready_worker_home
+from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, ready_worker_home, refresh_command,
+                                   write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
@@ -94,22 +95,90 @@ def test_brief_header_is_at_most_12_lines():
     assert len(run_workers.HEADER.splitlines()) <= 12
 
 
+CODEX_RESET_RULE = (
+    "The owner explicitly requests and allows one Codex usage-limit reset per task, when Codex reports that 1% or less "
+    "of the weekly limit is left. Use it only in that case, never more than once per task. Report its use in your "
+    "report for the PR, with the remaining percentage that Codex reported."
+)
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_brief_allows_one_codex_reset_at_one_percent_weekly_left(engine):
+    """The Codex app uses a reset only when the conversation explicitly requests it."""
+    paragraphs = [" ".join(p.split()) for p in run_workers.brief(4, "T", "B", False, engine).split("\n\n")]
+    assert CODEX_RESET_RULE in paragraphs
+
+
 @pytest.mark.parametrize(("engine", "start"), [("claude", "/pstack:poteto-mode\n"), ("codex", "$pstack:poteto-mode\n")])
 def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
     assert run_workers.brief(4, "T", "B", True, engine).startswith(start)
 
 
-def test_codex_cmd_uses_sandbox_and_stdin_on_the_normal_tier():
-    cmd = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
-    assert cmd[:2] == ["codex", "exec"] and "workspace-write" in cmd
-    # -c values outrank a trusted checkout's .codex/config.toml, so the checkout cannot select fast mode.
+def codex_config(cmd):
     config = {}
     for i, arg in enumerate(cmd):
         if arg == "-c":
             config |= tomllib.loads(cmd[i + 1])
-    assert config == {"service_tier": "default", "sandbox_workspace_write": {"network_access": True}}
+    return config
+
+
+def test_codex_cmd_uses_sandbox_stdin_and_the_newest_model_on_the_normal_tier():
+    cmd = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
+    assert cmd[:2] == ["codex", "exec"] and "workspace-write" in cmd
+    # -c values outrank a trusted checkout's .codex/config.toml, so the checkout cannot select fast mode
+    # or another model.
+    assert codex_config(cmd) == {"service_tier": "default", "sandbox_workspace_write": {"network_access": True},
+                                 "model": "test-model"}
     assert cmd[cmd.index("-C") + 1] == "/w" and cmd[cmd.index("-o") + 1] == "/r.md"
     assert cmd[-1] == "-"
+
+
+def test_codex_launch_passes_the_model_listed_at_launch(tmp_path, capsys, ready_worker_home):
+    run, _ = fake()
+    args = ["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]
+    assert run_workers.main(args, run=run) == 0
+    assert """ -c 'model="test-model"' """ in capsys.readouterr().out
+    write_models_cache(ready_worker_home, [*TEST_MODELS, NEXT_MODEL])  # a model ships after setup
+    assert run_workers.main(args, run=run) == 0
+    assert """ -c 'model="test-next"' """ in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale"])
+def test_codex_launch_refuses_without_a_current_model_cache(tmp_path, monkeypatch, capsys, ready_worker_home, fault):
+    if fault == "missing":
+        (ready_worker_home / "models_cache.json").unlink()
+    else:
+        write_models_cache(ready_worker_home, version="0.9.0")
+    run, calls = fake()
+    args = ["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]
+    for dry in (["--dry-run"], []):
+        assert run_workers.main([*args, *dry], run=run) == 1
+        output = capsys.readouterr()
+        message = output.out + output.err
+        assert "models_cache.json" in message and refresh_command(ready_worker_home) in message.splitlines()
+        assert "would run" not in message and "model=" not in message
+    assert not any(c[0] in ("codex", "git") for c in calls)
+
+
+def test_codex_log_and_pr_name_the_model_of_the_run(tmp_path, monkeypatch):
+    run, calls = fake()
+
+    def codex(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            os.write(kw["stdout"].fileno(), b"codex output\n")  # as the child process writes to the log
+        return run(cmd, **kw)
+
+    clock = iter([100.0, 850.0])
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", codex)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 0
+    assert codex_config(next(c for c in calls if c[:2] == ["codex", "exec"]))["model"] == "test-model"
+    log = (tmp_path / "repo-wt/logs/1.log").read_text()
+    assert log == "Worker model: test-model\ncodex output\n"
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    body = create[create.index("--body") + 1]
+    assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
+        "Worker usage: 12.5 min, model test-model."]
 
 
 def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
@@ -153,7 +222,7 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch, ready
     assert all(not config.exists() for config in worker_dirs)
 
 
-@pytest.mark.parametrize("fault", ["auth.json", "pstack", "model", "model_reasoning_effort"])
+@pytest.mark.parametrize("fault", ["auth.json", "pstack", "model", "model_reasoning_effort", "models_cache.json"])
 def test_launcher_refuses_unready_home(tmp_path, monkeypatch, capsys, ready_worker_home, fault):
     break_worker_home(ready_worker_home, fault, monkeypatch)
     run, calls = fake()
