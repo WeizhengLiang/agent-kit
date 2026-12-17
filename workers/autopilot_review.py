@@ -8,6 +8,7 @@ from pathlib import Path
 from autopilot_github import Stale, run, tags
 from new_hub import INVALID_REVIEW_LABELS
 import run_workers as launcher
+from setup_codex_home import REVIEW_PROFILE
 
 
 VERDICT_SCHEMA = {
@@ -89,6 +90,19 @@ def review_diff(wt):
     return "".join(sections)
 
 
+def codex_review_cmd(instruction, result):
+    """The Codex reviewer, under the worker home's read-only review profile.
+
+    A review reads PR content that workers wrote. Under -s read-only it could read the credential stores and quote
+    them in the review that autopilot posts on the PR, so no -s: it would make Codex ignore the profile.
+    The pinned Codex CLI makes --base and a positional prompt mutually exclusive, so the prompt is in a file.
+    """
+    return ["codex", "exec", "review", "--base", "main", "--ephemeral",
+            "-c", f"default_permissions={json.dumps(REVIEW_PROFILE)}",
+            "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
+            "-o", str(result)]
+
+
 class ReviewStep:
     def review(self, wt, scratch):
         head = self.pr["headRefOid"]
@@ -105,14 +119,11 @@ class ReviewStep:
                    "--json-schema", schema]
             input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
         else:
-            # The pinned Codex CLI makes --base and a positional prompt mutually exclusive.
             instruction = wt / ".git" / "autopilot-review-instructions.txt"
             instruction.write_text(prompt + "\nIn the native Codex review format, put the verdict JSON "
                                    "alone in overall_explanation.", encoding="utf-8")
             result = scratch / "verdict.json"
-            cmd = ["codex", "exec", "-s", "read-only", "review", "--base", "main", "--ephemeral",
-                   "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
-                   "-o", str(result)]
+            cmd = codex_review_cmd(instruction, result)
             input_args = {"stdin": subprocess.DEVNULL}
         with ExitStack() as slot:
             # The home and the PR can change while the review waits for a slot.

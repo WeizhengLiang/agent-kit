@@ -30,26 +30,25 @@ ENTRIES = ("config.toml", "auth.json", MODELS_CACHE, "rules", f"plugins/cache/{M
 PERSONAL_HOMES = (".claude", ".codex")  # the owner's own agent homes, under ~
 WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
 PLUGIN_TIMEOUT = 120
-# The worker permission profile. Codex ignores it when a run passes --sandbox or a loaded config sets
+# The permission profiles of Codex workers and Codex reviews. Each run selects its profile with -c
+# default_permissions. Codex ignores every profile when a run passes --sandbox or a loaded config sets
 # sandbox_mode, and then uses its older sandbox, which can read every file.
 PROFILE = "agent-kit-worker"
+REVIEW_PROFILE = "agent-kit-reviewer"
 # Credential stores under ~ that no worker command may read. The login keychain holds the gh token.
 SECRET_PATHS = (".ssh", ".config/gh", "Library/Keychains", *PERSONAL_HOMES,
                 ".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
 # The older workspace-write sandbox keeps these read-only in each writable root.
 READ_ONLY_IN_ROOTS = (".git", ".agents", ".codex", ".aws")
 # Top-level keys that setup removes and the readiness check refuses, with the reason. Setup keeps
-# [sandbox_workspace_write]: the launcher's -s workspace-write still selects the older sandbox, which it restricts.
+# [sandbox_workspace_write], which only the older sandbox reads.
 UNSET_KEYS = {
     "service_tier": "workers use the normal tier",  # so fast mode never spends the Plus limit
-    "sandbox_mode": f"it makes Codex ignore the {PROFILE} permission profile",
+    "sandbox_mode": f"it makes Codex ignore the {PROFILE} and {REVIEW_PROFILE} permission profiles",
+    # An earlier setup wrote a warning here while workers ran in the older sandbox. Every worker run gets the value.
+    "developer_instructions": "workers take their instructions from the brief",
 }
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
-# workers/run_workers.py starts each Codex worker with -s workspace-write, so Codex ignores the profile. Until the
-# launcher drops that flag, every worker run gets this warning as developer instructions from the home's config.
-EXPOSURE = ("The sandbox of this Codex run lets commands read credential stores and look up macOS keychain items. "
-            "Never read, list, copy or print {stores}. Never look up keychain items or stored credentials, "
-            "for example with `security`, `gh auth token` or `git credential fill`.")
 
 
 class HomeNotReady(ValueError):
@@ -194,13 +193,15 @@ def run_model() -> str:
 
 
 def worker_permissions(stack: dict, home: Path) -> dict:
-    """The config.toml keys that select the worker permission profile.
+    """The config.toml keys that hold the worker and review permission profiles and select the worker profile.
 
-    The profile extends Codex's :workspace profile, which writes and reaches the network as -s workspace-write
-    does. It also denies reads of the credential stores, which that older sandbox cannot do. git and gh look for
-    their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them. The profile denies those
-    that exist, so a home set up under other values, or before such a store appeared, fails the readiness check.
-    Workers keep reading the rest of their own home, which holds pstack.
+    Both profiles deny reads of the credential stores, which Codex's older sandbox cannot do. The worker profile
+    extends Codex's :workspace profile, which writes the run's folder and its --add-dir folders and, with network
+    on, reaches the network as -s workspace-write does. The review profile extends :read-only without network, as
+    -s read-only does: a review reads PR content that workers wrote, and could quote a credential in its comment.
+    git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them. The
+    profiles deny those that exist, so a home set up under other values, or before such a store appeared, fails the
+    readiness check. Runs keep reading the rest of the home, which holds pstack.
     """
     def absolute(value: str) -> Path:
         return Path(value).expanduser().absolute()
@@ -214,23 +215,14 @@ def worker_permissions(stack: dict, home: Path) -> dict:
     if "worker_claude_home" in stack:
         denied.append(str(configured_home(stack, "worker_claude_home")))
     denied.append(str(home / "auth.json"))  # Codex itself reads its login outside the sandbox.
-    profile = {
+    filesystem = dict.fromkeys(denied, "deny")
+    worker = {
         "extends": ":workspace",
-        "filesystem": dict.fromkeys(denied, "deny") | {":workspace_roots": dict.fromkeys(READ_ONLY_IN_ROOTS, "read")},
+        "filesystem": filesystem | {":workspace_roots": dict.fromkeys(READ_ONLY_IN_ROOTS, "read")},
         "network": {"enabled": True},
     }
-    return {"default_permissions": PROFILE, "permissions": {PROFILE: profile}}
-
-
-def worker_instructions(stack: dict) -> dict:
-    """The config.toml key that gives every Codex worker run the EXPOSURE warning as a developer message.
-
-    Codex reviews pass their own developer_instructions, which replace it.
-    """
-    stores = [f"~/{name}" for name in SECRET_PATHS]
-    if "worker_claude_home" in stack:
-        stores.append(str(configured_home(stack, "worker_claude_home")))
-    return {"developer_instructions": EXPOSURE.format(stores=", ".join([*stores, "auth.json in CODEX_HOME"]))}
+    review = {"extends": ":read-only", "filesystem": filesystem, "network": {"enabled": False}}
+    return {"default_permissions": PROFILE, "permissions": {PROFILE: worker, REVIEW_PROFILE: review}}
 
 
 def toml_lines(settings: dict, path: tuple[str, ...] = ()) -> list[str]:
@@ -281,7 +273,7 @@ def write_config(config: Path, settings: dict) -> None:
 
 
 def check_config(home: Path, row: dict, stack: dict | None = None) -> list[str]:
-    """Problems with the home's config.toml. With the stack, the home must also hold the worker profile."""
+    """Problems with the home's config.toml. With the stack, the home must also hold the permission profiles."""
     config = home / "config.toml"
     try:
         current = tomllib.loads(config.read_text(encoding="utf-8"))
@@ -310,25 +302,26 @@ def check_config(home: Path, row: dict, stack: dict | None = None) -> list[str]:
         problems.append(f"default_permissions: setup selects {PROFILE}, configured in {config}: "
                         f"{current.get('default_permissions', 'missing')}")
     expected = worker_permissions(stack, home)["permissions"]
-    if without_extra_denies(current.get("permissions"), expected) != expected:
-        problems.append(f"permissions: {config} differs from the {PROFILE} profile that setup writes")
-    problems += [f"{key}: {config} lacks the credential exposure warning that setup writes"
-                 for key, value in worker_instructions(stack).items() if current.get(key) != value]
+    found = current.get("permissions")
+    found = found if isinstance(found, dict) else {}
+    problems += [f"permissions: {config} differs from the {name} profile that setup writes"
+                 for name, profile in expected.items() if without_extra_denies(found.get(name), profile) != profile]
+    if extra := sorted(found.keys() - expected.keys()):
+        problems.append(f"permissions: {config} holds profiles that setup does not write: {extra}")
     return problems
 
 
-def without_extra_denies(permissions: object, expected: dict) -> object:
-    """The permissions without the deny entries that the expected profile lacks.
+def without_extra_denies(profile: object, expected: dict) -> object:
+    """The profile without the deny entries that the expected profile lacks.
 
-    Such an entry only restricts workers further, as a deny for a store that the environment no longer names.
+    Such an entry only restricts runs further, as a deny for a store that the environment no longer names.
     """
     try:
-        filesystem = permissions[PROFILE]["filesystem"]
-        kept = {path: access for path, access in filesystem.items()
-                if access != "deny" or path in expected[PROFILE]["filesystem"]}
-        return permissions | {PROFILE: permissions[PROFILE] | {"filesystem": kept}}
+        kept = {path: access for path, access in profile["filesystem"].items()
+                if access != "deny" or path in expected["filesystem"]}
+        return profile | {"filesystem": kept}
     except (KeyError, TypeError, AttributeError):
-        return permissions
+        return profile
 
 
 def check_pstack(home: Path, version: str, deadline: float = math.inf) -> list[str]:
@@ -350,10 +343,15 @@ def setup_command() -> str:
     return f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_codex_home.py"
 
 
-def require_ready_home(*, deadline: float = math.inf) -> Path:
+def require_ready_home(stack: dict | None = None, *, deadline: float = math.inf) -> Path:
+    """Return the worker home of the stack, by default the kit's, or raise HomeNotReady with the commands that fix it.
+
+    Each launch, fix round and review runs this check, and setup ends with it.
+    """
     setup = setup_command()
     try:
-        stack = load_stack()
+        if stack is None:
+            stack = load_stack()
         home = worker_home(stack)
         needs_move = not home.exists() and LEGACY_WORKER_HOME.is_dir()
     except (OSError, ValueError) as exc:
@@ -385,7 +383,7 @@ def prepare(stack: dict) -> Path:
     # Codex refuses a CODEX_HOME that does not exist, so create it before the login or cache refresh.
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.toml"
-    write_config(config, model_pins(build, home) | worker_permissions(stack, home) | worker_instructions(stack))
+    write_config(config, model_pins(build, home) | worker_permissions(stack, home))
     # Codex requires removing the previous source before registering a different ref.
     previous = tomllib.loads(config.read_text(encoding="utf-8")).get("marketplaces", {}).get(MARKETPLACE, {})
     if previous.get("source") == row["source"] and previous.get("ref") != ref:
@@ -406,7 +404,8 @@ def prepare(stack: dict) -> Path:
         staged = Path(tmp) / guard.name
         shutil.copyfile(guard, staged)
         staged.replace(rules / guard.name)
-    return home
+    # The Codex commands above can change the config, and the home needs a login. Report what a launch would refuse.
+    return require_ready_home(stack)
 
 
 def main(argv=None) -> int:

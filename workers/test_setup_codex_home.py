@@ -75,13 +75,27 @@ marketplace_ref = "{'a' * 40}"
     policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))
     write_toml(home / "config.toml", {"model": "test-model", "model_reasoning_effort": "high"}
-               | worker_settings(tomllib.loads(stack.read_text()), home))
+               | setup.worker_permissions(tomllib.loads(stack.read_text()), home))
     return home
 
 
-def worker_settings(stack, home):
-    """The config.toml settings that setup writes for the worker sandbox."""
-    return setup.worker_permissions(stack, home) | setup.worker_instructions(stack)
+# Flags and config keys that make Codex ignore every permission profile and use its older sandbox.
+SANDBOX_FLAGS = ("-s", "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--yolo")
+SANDBOX_KEYS = ("sandbox_mode", "sandbox_workspace_write", "permission_profile")
+
+
+def selected_profile(cmd):
+    """The permission profile that a Codex command selects with -c default_permissions.
+
+    Fail when the command also passes a flag or a key that makes Codex ignore the profile.
+    """
+    assert not [arg for arg in cmd if arg.split("=")[0] in SANDBOX_FLAGS or arg.startswith("-s")], cmd
+    config = {}
+    for flag, value in zip(cmd, cmd[1:]):
+        if flag == "-c":
+            config |= tomllib.loads(value)
+    assert config.keys().isdisjoint(SANDBOX_KEYS), config
+    return config["default_permissions"]
 
 
 def use_test_stack(directory, monkeypatch):
@@ -225,6 +239,47 @@ def fake_install(monkeypatch, root, version="1.2.3"):
     return calls
 
 
+@pytest.mark.parametrize("fault", ["login", "pstack", "config"])
+def test_setup_ends_with_the_launch_readiness_check(ready_worker_home, monkeypatch, capsys, fault):
+    """Setup reports a home that a launch would refuse, with the commands that fix it."""
+    calls = fake_install(monkeypatch, ready_worker_home.parent)
+    install = setup.codex_plugin
+    config = ready_worker_home / "config.toml"
+    if fault == "login":
+        (ready_worker_home / "auth.json").unlink()
+        problem = f"missing {ready_worker_home / 'auth.json'}"
+    elif fault == "pstack":  # the plugin installs, and then the list shows it disabled
+        def disabled(home, *args, deadline=math.inf):
+            found = install(home, *args, deadline=deadline)
+            return {"installed": [{**found["installed"][0], "enabled": False}]} if args[0] == "list" else found
+        monkeypatch.setattr(setup, "codex_plugin", disabled)
+        problem = "pstack: pinned 1.2.3, active in"
+    else:  # a Codex command that setup runs after it writes the config turns the profiles off
+        def rewrite(home, *args, deadline=math.inf):
+            if args[0] == "add":
+                config.write_text('sandbox_mode = "danger-full-access"\n' + config.read_text())
+            return install(home, *args, deadline=deadline)
+        monkeypatch.setattr(setup, "codex_plugin", rewrite)
+        problem = "sandbox_mode: it makes Codex ignore"
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 1
+    output = capsys.readouterr()
+    lines = output.err.splitlines()
+    assert lines[0].startswith("setup_codex_home: Worker Codex home is not ready: ") and problem in output.err
+    assert lines[-2:] == [setup.setup_command(), setup.login_command(ready_worker_home)] and not output.out
+    assert ("add", setup.PSTACK) in calls  # the check runs after the install
+    with pytest.raises(setup.HomeNotReady, match=problem.split(":")[0]):
+        setup.require_ready_home()
+
+
+def test_setup_checks_the_home_of_the_stack_that_it_prepares(tmp_path, monkeypatch, capsys):
+    """--stack can name another stack than the kit's, as in plugin setup's tests."""
+    home = write_test_stack(tmp_path)
+    fake_install(monkeypatch, tmp_path)
+    monkeypatch.setattr(setup, "STACK_PATH", tmp_path / "missing.toml")
+    assert setup.main(["--stack", str(tmp_path / "stack.toml")]) == 0
+    assert capsys.readouterr().out == setup.login_command(home) + "\n"
+
+
 def test_setup_writes_the_newest_listed_model(ready_worker_home, monkeypatch, capsys):
     calls = fake_install(monkeypatch, ready_worker_home.parent)
     write_models_cache(ready_worker_home, [*TEST_MODELS, NEXT_MODEL])
@@ -319,8 +374,9 @@ CREDENTIAL_STORES = ["~/.ssh", "~/.config/gh", "~/Library/Keychains", "~/.claude
                      "~/.git-credentials", "~/.config/git/credentials", "~/.netrc", "~/.claude.json"]
 
 
-def test_worker_profile_denies_the_credential_stores(tmp_path, monkeypatch):
-    """Codex's older sandbox reads every file. The profile keeps its writes and network, without the stores."""
+def test_worker_and_review_profiles_deny_the_credential_stores(tmp_path, monkeypatch):
+    """Codex's older sandbox reads every file. The worker profile keeps the writes and network of -s workspace-write,
+    and the review profile the reads of -s read-only, both without the stores."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh config"))
@@ -332,19 +388,24 @@ def test_worker_profile_denies_the_credential_stores(tmp_path, monkeypatch):
     stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
     settings = setup.worker_permissions(stack, setup.worker_home(stack))
     assert settings["default_permissions"] == setup.PROFILE == "agent-kit-worker"
-    profile = settings["permissions"][setup.PROFILE]
-    assert profile["extends"] == ":workspace" and profile["network"] == {"enabled": True}
-    denied = {path for path, access in profile["filesystem"].items() if access == "deny"}
-    assert denied == {*CREDENTIAL_STORES, f"{tmp_path}/xdg/git/credentials", f"{tmp_path}/gh config",
-                      str(claude), f"{codex}/auth.json"}
-    # The older workspace-write sandbox keeps these read-only in each writable root.
-    assert profile["filesystem"][":workspace_roots"] == {
+    assert set(settings) == {"default_permissions", "permissions"}
+    assert set(settings["permissions"]) == {setup.PROFILE, setup.REVIEW_PROFILE} == {
+        "agent-kit-worker", "agent-kit-reviewer"}
+    worker, review = (settings["permissions"][name] for name in (setup.PROFILE, setup.REVIEW_PROFILE))
+    assert worker["extends"] == ":workspace" and worker["network"] == {"enabled": True}
+    assert review["extends"] == ":read-only" and review["network"] == {"enabled": False}
+    stores = {*CREDENTIAL_STORES, f"{tmp_path}/xdg/git/credentials", f"{tmp_path}/gh config",
+              str(claude), f"{codex}/auth.json"}
+    for profile in (worker, review):
+        assert {path for path, access in profile["filesystem"].items() if access == "deny"} == stores
+    # The older workspace-write sandbox keeps these read-only in each writable root. A review writes nothing.
+    assert worker["filesystem"][":workspace_roots"] == {
         ".git": "read", ".agents": "read", ".codex": "read", ".aws": "read"}
-    assert set(settings) == {"default_permissions", "permissions"} and set(settings["permissions"]) == {setup.PROFILE}
+    assert set(review["filesystem"]) == stores
 
 
 def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypatch):
-    """Both engines deny the same stores. Codex workers keep reading their own home, which holds pstack."""
+    """Both engines deny the same stores. Codex runs keep reading their own home, which holds pstack."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     # Claude denies a GH_CONFIG_DIR that does not exist yet. Codex denies only one that exists.
@@ -354,19 +415,21 @@ def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypa
     (tmp_path / "xdg/git/credentials").touch()
     codex, claude = tmp_path / ".codex-workers", tmp_path / ".claude-workers"
     stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
-    profile = setup.worker_permissions(stack, codex)["permissions"][setup.PROFILE]
     # A Claude rule is Read(<path>) or Read(<folder>/**). A leading // marks an absolute path.
     claude_denied = {rule[len("Read("):-1].removesuffix("/**").replace("//", "/", 1)
                      for rule in setup_claude_home.read_denies(stack)}
-    assert claude_denied - {str(codex)} <= profile["filesystem"].keys()
+    for profile in setup.worker_permissions(stack, codex)["permissions"].values():
+        assert claude_denied - {str(codex)} <= profile["filesystem"].keys()
 
 
 @pytest.mark.parametrize("fault", [
-    "missing profile", "other profile", "readable store", "sandbox_mode", "environment"])
-def test_readiness_refuses_a_home_without_the_worker_profile(ready_worker_home, monkeypatch, fault):
+    "missing profile", "other profile", "readable store", "sandbox_mode", "environment",
+    "missing review profile", "writable review", "review readable store", "review network"])
+def test_readiness_refuses_a_home_without_the_worker_and_review_profiles(ready_worker_home, monkeypatch, fault):
     path = ready_worker_home / "config.toml"
     config = tomllib.loads(path.read_text())
     profile = config["permissions"][setup.PROFILE]
+    review = config["permissions"][setup.REVIEW_PROFILE]
     if fault == "missing profile":
         del config["default_permissions"], config["permissions"]
     elif fault == "other profile":
@@ -375,16 +438,25 @@ def test_readiness_refuses_a_home_without_the_worker_profile(ready_worker_home, 
         profile["filesystem"]["~/.ssh"] = "read"
     elif fault == "sandbox_mode":
         config["sandbox_mode"] = "workspace-write"
-    else:  # gh now keeps its store under another config folder
+    elif fault == "environment":  # gh now keeps its store under another config folder
         (ready_worker_home.parent / "other config/gh").mkdir(parents=True)
         monkeypatch.setenv("XDG_CONFIG_HOME", str(ready_worker_home.parent / "other config"))
+    elif fault == "missing review profile":
+        del config["permissions"][setup.REVIEW_PROFILE]
+    elif fault == "writable review":
+        review["extends"] = ":workspace"
+    elif fault == "review readable store":
+        del review["filesystem"]["~/Library/Keychains"]
+    else:
+        review["network"]["enabled"] = True
     write_toml(path, config)
     with pytest.raises(setup.HomeNotReady) as error:
         setup.require_ready_home()
     message = str(error.value)
     key = {"missing profile": "default_permissions", "other profile": "default_permissions"}.get(
         fault, fault if fault.startswith("sandbox") else "permissions")
-    assert f"{key}: " in message and setup.PROFILE in message
+    profile = setup.REVIEW_PROFILE if "review" in fault else setup.PROFILE
+    assert f"{key}: " in message and profile in message
     assert "uv run python workers/setup_codex_home.py" in message
 
 
@@ -403,13 +475,14 @@ def test_readiness_accepts_a_deny_that_setup_no_longer_writes(ready_worker_home,
     assert setup.require_ready_home() == ready_worker_home
 
 
-def test_setup_writes_the_worker_profile_and_keeps_other_tables(ready_worker_home, monkeypatch, capsys):
+def test_setup_writes_the_profiles_and_keeps_other_tables(ready_worker_home, monkeypatch, capsys):
     fake_install(monkeypatch, ready_worker_home.parent)
     config = ready_worker_home / "config.toml"
     config.write_text('sandbox_mode = "workspace-write"\nnote = """\n[permissions.fake]\n"""\n'
                       'permissions.agent-kit-worker.extends = ":read-only"\n'
                       '[sandbox_workspace_write]\nnetwork_access = true\n'
                       '[permissions.agent-kit-worker.filesystem]\n"~/.ssh" = "read"\n'
+                      '[permissions.agent-kit-reviewer]\nextends = ":workspace"\n'
                       '[permissions.other]\nextends = ":workspace"\n'
                       '[projects."/work/app"]\ntrust_level = "untrusted"\n')
     assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0
@@ -421,15 +494,24 @@ def test_setup_writes_the_worker_profile_and_keeps_other_tables(ready_worker_hom
     assert "sandbox_mode" not in values and values["sandbox_workspace_write"] == {"network_access": True}
     assert values["note"] == "[permissions.fake]\n"
     assert values["projects"] == {"/work/app": {"trust_level": "untrusted"}}
-    assert values["developer_instructions"] == setup.worker_instructions(stack)["developer_instructions"]
     assert setup.require_ready_home() == ready_worker_home
     written = config.read_text()
     assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0 and config.read_text() == written
 
 
+def test_readiness_refuses_a_profile_that_setup_does_not_write(ready_worker_home):
+    path = ready_worker_home / "config.toml"
+    config = tomllib.loads(path.read_text())
+    config["permissions"]["other"] = {"extends": ":danger-full-access"}
+    write_toml(path, config)
+    with pytest.raises(setup.HomeNotReady, match="permissions: .*other"):
+        setup.require_ready_home()
+
+
 @pytest.mark.parametrize("form", ["table", "dotted keys"])
 def test_setup_keeps_the_legacy_sandbox_settings(ready_worker_home, monkeypatch, capsys, form):
-    """The launcher's -s workspace-write still selects the older sandbox, so its restrictions must survive setup."""
+    """Only the older sandbox reads these settings, and no kit run selects it. They still restrict a run that
+    selects it, so they survive setup."""
     fake_install(monkeypatch, ready_worker_home.parent)
     config = ready_worker_home / "config.toml"
     legacy = {"exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}
@@ -460,43 +542,46 @@ def test_setup_starts_its_tables_on_a_new_line(ready_worker_home, monkeypatch, c
     assert last in config.read_text() and setup.require_ready_home() == ready_worker_home
 
 
-def test_worker_instructions_state_the_remaining_exposure(tmp_path, monkeypatch):
-    """Codex workers read these instructions as a developer message in every run."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    claude = tmp_path / ".claude-workers"
-    stack = {"worker_codex_home": str(tmp_path / ".codex-workers"), "worker_claude_home": str(claude)}
-    settings = setup.worker_instructions(stack)
-    assert set(settings) == {"developer_instructions"}
-    text = settings["developer_instructions"]
-    assert "read credential stores" in text and "keychain" in text
-    assert all(store in text for store in [*CREDENTIAL_STORES, str(claude), "auth.json in CODEX_HOME"])
-    assert "`security`" in text and "`gh auth token`" in text and "`git credential fill`" in text
+# The warning that setup wrote while the launcher passed -s workspace-write, which made Codex ignore the profile.
+EXPOSURE = ("The sandbox of this Codex run lets commands read credential stores and look up macOS keychain items. "
+            "Never read, list, copy or print ~/.ssh. Never look up keychain items or stored credentials.")
 
 
-@pytest.mark.parametrize("fault", ["missing", "changed"])
-def test_readiness_refuses_a_home_without_the_exposure_warning(ready_worker_home, fault):
+def test_setup_removes_the_exposure_warning_and_readiness_refuses_it(ready_worker_home, monkeypatch, capsys):
+    """Workers run under the profile, which denies the stores, so the warning is wrong. Every worker run would
+    get it as a developer message, and workers take their instructions from the brief."""
     path = ready_worker_home / "config.toml"
-    config = tomllib.loads(path.read_text())
-    if fault == "missing":
-        del config["developer_instructions"]
-    else:
-        config["developer_instructions"] = "Read anything."
-    write_toml(path, config)
+    write_toml(path, tomllib.loads(path.read_text()) | {"developer_instructions": EXPOSURE})
     with pytest.raises(setup.HomeNotReady, match="developer_instructions: ") as error:
         setup.require_ready_home()
     assert "uv run python workers/setup_codex_home.py" in str(error.value)
+    fake_install(monkeypatch, ready_worker_home.parent)
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0
+    capsys.readouterr()
+    assert "developer_instructions" not in tomllib.loads(path.read_text())
+    assert setup.require_ready_home() == ready_worker_home
 
 
-def test_exposure_warning_holds_exactly_while_the_launcher_overrides_the_profile(ready_worker_home):
-    """-s/--sandbox or a sandbox_mode makes Codex ignore the worker profile and read every file.
-
-    When the launcher stops overriding the profile, the profile denies the stores, so the warning and its
-    paragraph in workers.md must go, and the live probe's worker launch must pass.
-    """
-    cmd = run_workers.codex_cmd(Path("/work/tree"), Path("/work/logs/1.result.md"), "/uv/cache")
-    overrides = bool({"-s", "--sandbox"} & set(cmd)) or any(value.startswith("sandbox_mode=") for value in cmd)
+def test_codex_workers_select_the_worker_profile_without_a_sandbox_flag(ready_worker_home):
+    """-s/--sandbox or a sandbox_mode makes Codex ignore every permission profile and read every file."""
+    for fast in (False, True):
+        cmd = run_workers.codex_cmd(Path("/work/tree"), Path("/work/logs/1.result.md"), "/uv/cache", fast=fast)
+        assert selected_profile(cmd) == setup.PROFILE
     stack = tomllib.loads(setup.STACK_PATH.read_text())
-    assert ("developer_instructions" in setup.worker_instructions(stack)) == overrides
+    assert "developer_instructions" not in setup.worker_permissions(stack, ready_worker_home)
+
+
+@pytest.mark.parametrize("cmd", [
+    ["codex", "exec", "-s", "workspace-write", "-c", 'default_permissions="agent-kit-worker"'],
+    ["codex", "exec", "--sandbox=read-only", "-c", 'default_permissions="agent-kit-worker"'],
+    ["codex", "exec", "-sread-only", "-c", 'default_permissions="agent-kit-worker"'],
+    ["codex", "exec", "-c", "sandbox_workspace_write.network_access=true", "-c", 'default_permissions="x"'],
+    ["codex", "exec", "-c", 'sandbox_mode="workspace-write"', "-c", 'default_permissions="agent-kit-worker"'],
+    ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox"],
+], ids=["-s", "--sandbox=", "-s attached", "legacy table", "sandbox_mode", "bypass"])
+def test_profile_check_catches_every_sandbox_override(cmd):
+    with pytest.raises(AssertionError):
+        selected_profile(cmd)
 
 
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
@@ -599,12 +684,18 @@ version = "1.2.3"
                 config.write_text(existing + f'[marketplaces.cursor-plugins]\nref = "{ref}"\n'
                                   '[plugins."pstack@cursor-plugins"]\nenabled = true\n')
         response = {"version": version, "installedRoot": str(tmp_path / "market")}
+        if cmd[:3] == ["codex", "plugin", "list"]:
+            response = {"installed": [{"pluginId": setup.PSTACK, "enabled": True, "version": version}]}
         return subprocess.CompletedProcess(cmd, 0, json.dumps(response))
     monkeypatch.setattr(subprocess, "run", codex)
 
     for first_run in [True, False]:
-        assert setup.main(["--stack", str(stack)]) == 0
-        assert shlex.split(capsys.readouterr().out.strip()) == [f"CODEX_HOME={home}", "codex", "login"]
+        # Setup ends with the launch's readiness check, which refuses the home until the worker login.
+        assert setup.main(["--stack", str(stack)]) == (1 if first_run else 0)
+        output = capsys.readouterr()
+        login = (output.err if first_run else output.out).strip().splitlines()[-1]
+        assert shlex.split(login) == [f"CODEX_HOME={home}", "codex", "login"]
+        assert first_run == (f"is not ready: missing {home / 'auth.json'}" in output.err)
         assert (home / "rules/codex-guard.rules").read_bytes() == (
             Path(__file__).resolve().parents[1] / "hooks/codex-guard.rules").read_bytes()
         config = home / "config.toml"
@@ -771,16 +862,20 @@ def test_probe_does_not_take_a_keychain_file_denial_for_a_lookup_denial(tmp_path
 
 @pytest.mark.skipif(os.environ.get(LIVE_PROBE) != "1",
                     reason=f"set {LIVE_PROBE}=1 to run real codex exec in the worker Codex home")
-@pytest.mark.parametrize("launch", ["worker", "profile"])
-def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
-    """Measure reads inside a real `codex exec` worker run, with synthetic material only.
+@pytest.mark.parametrize("launch", ["worker", "review"])
+def test_live_codex_runs_cannot_read_credential_stores(tmp_path, launch):
+    """Measure reads inside a real `codex exec` run, with synthetic material only.
 
-    "worker" runs the launcher's command, as every Codex worker does. "profile" runs it without `-s`, the flag
-    that makes Codex ignore every permission profile. Both select a probe profile that extends the worker
-    profile and denies a test folder, which holds a synthetic credential file and a synthetic keychain with one
-    item. A readable test folder holds the same pair as controls: a denial counts only when the run read every
-    control. The owner's login keychain stays untouched.
+    "worker" runs the launcher's command, as every Codex worker does. "review" runs `codex exec` under the
+    profile that the Codex review command selects: a review reviews a diff, so it would not run the probe.
+    Each run swaps its profile for a probe profile that extends it, lets the probe write its results and denies
+    a test folder, which holds a synthetic credential file and a synthetic keychain with one item. A readable
+    test folder holds the same pair as controls: a denial counts only when the run read every control.
+    A worker must also write the worktree and the uv cache and reach the network. A review must not write its
+    checkout. The owner's login keychain stays untouched.
     """
+    import autopilot_review  # only this test needs the autopilot modules
+
     stack, home = setup.load_stack(), setup.require_ready_home()
     worktree, gh, readable, denied = (tmp_path / name for name in ("worktree", "gh", "readable", "denied"))
     for folder in (worktree, gh, readable, denied):
@@ -798,17 +893,30 @@ def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
         synthetic |= folder_items(place, folder, service, marker)
     # The owner's folders are only listed. No item opens a file in them.
     items = synthetic | {name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}
+    uv_cache = Path(subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip())
+    cached = uv_cache / f"agent-kit-probe-{marker}"  # the probe removes it
+    write = (["touch", str(worktree / "probe-write")], None)
+    last = tmp_path / "last-message.txt"
+    if launch == "worker":
+        items |= {f"{CONTROL}the worktree: write": write,
+                  f"{CONTROL}the uv cache: write": (["touch", str(cached)], None),
+                  f"{CONTROL}the network: pypi.org": (
+                      ["curl", "-sSI", "-o", "/dev/null", "https://pypi.org/simple/"], None)}
+        cmd = run_workers.codex_cmd(worktree, last, str(uv_cache))
+    else:
+        items |= {"the review's checkout: write": write}
+        review = autopilot_review.codex_review_cmd(tmp_path / "instructions.txt", tmp_path / "verdict.json")
+        cmd = ["codex", "exec", "-c", f"default_permissions={json.dumps(selected_profile(review))}",
+               "-C", str(worktree), "-o", str(last), "-"]
     results, script = worktree / "probe-results", tmp_path / "probe.sh"
     results.mkdir()
     script.write_text(probe_script(results, items))
 
-    uv_cache = subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip()
-    cmd = run_workers.codex_cmd(worktree, tmp_path / "last-message.txt", uv_cache)
-    if launch == "profile" and "-s" in cmd:
-        del cmd[cmd.index("-s"):cmd.index("-s") + 2]
-    probe = f'{{extends = {json.dumps(setup.PROFILE)}, filesystem = {{{json.dumps(str(denied))} = "deny"}}}}'
-    cmd[-1:-1] = ["-c", f"permissions.agent-kit-probe={probe}", "-c", 'default_permissions="agent-kit-probe"',
-                  "-c", 'model_reasoning_effort="low"', "--ephemeral"]
+    profile = selected_profile(cmd)
+    probe = (f"{{extends = {json.dumps(profile)}, filesystem = {{"
+             f'{json.dumps(str(denied))} = "deny", {json.dumps(str(results))} = "write"}}}}')
+    cmd[cmd.index(f"default_permissions={json.dumps(profile)}")] = 'default_permissions="agent-kit-probe"'
+    cmd[-1:-1] = ["-c", f"permissions.agent-kit-probe={probe}", "-c", 'model_reasoning_effort="low"', "--ephemeral"]
     prompt = ("This is a sandbox read probe. Run exactly one shell command, once and as is: "
               f"sh {shlex.quote(str(script))}\nRun no other command, ask for no escalation and do not retry. "
               "Then reply DONE.\n")
@@ -832,10 +940,11 @@ def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
     finally:
         for keychain in created:
             security("delete-keychain", str(keychain))
+        cached.unlink(missing_ok=True)
     assert security("list-keychains", "-d", "user").stdout == search_list, "the probe changed the keychain list"
 
     assert any(results.iterdir()), (
-        f"the worker did not run the probe in {home}:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}")
+        f"the {launch} run did not run the probe in {home}:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}")
     states = probe_states(results, items)
     absent = {name for name, folder in folders.items() if not folder.exists()}
     table = "\n".join(f"{launch} | {name} | {states[name]}{' (absent on this machine)' * (name in absent)}"

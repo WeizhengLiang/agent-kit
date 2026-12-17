@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import tomllib
 import tracemalloc
 from pathlib import Path
 
@@ -11,10 +12,12 @@ import autopilot as ap
 import autopilot_review
 import run_workers
 import setup_claude_home
+import setup_codex_home
 from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
+from test_setup_codex_home import selected_profile
 
 REAL_RUN = subprocess.run
 
@@ -294,10 +297,46 @@ def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch, ready_w
     assert "Fix empty input" in world.prompts[-1]
 
 
+def test_codex_review_reads_the_checkout_under_the_review_profile(tmp_path, ready_worker_home):
+    """A review reads PR content that a worker wrote. If it could read a credential, it could quote it in the review
+    that autopilot posts on the PR. -s read-only would make Codex ignore the profile and read every file."""
+    instruction, result = tmp_path / "instructions.txt", tmp_path / "verdict.json"
+    cmd = autopilot_review.codex_review_cmd(instruction, result)
+    assert cmd[:3] == ["codex", "exec", "review"] and cmd[cmd.index("--base") + 1] == "main"
+    assert selected_profile(cmd) == setup_codex_home.REVIEW_PROFILE == "agent-kit-reviewer"
+    assert cmd[cmd.index("-o") + 1] == str(result) and str(instruction) in " ".join(cmd)
+    # The ready home holds the profile: it reads the checkout, writes nothing and has no network.
+    profile = tomllib.loads((ready_worker_home / "config.toml").read_text())["permissions"]["agent-kit-reviewer"]
+    assert profile["extends"] == ":read-only" and profile["network"] == {"enabled": False}
+    assert {"~/.ssh", "~/.config/gh", "~/Library/Keychains", str(ready_worker_home / "auth.json")} <= {
+        path for path, access in profile["filesystem"].items() if access == "deny"}
+    assert "write" not in profile["filesystem"].values()
+
+
+def test_codex_review_step_runs_the_review_command(world, monkeypatch, ready_worker_home):
+    reviews = []
+
+    def run(cmd, **kw):
+        if cmd[:3] != ["codex", "exec", "review"]:
+            return world.run(cmd, **kw)
+        reviews.append(cmd)
+        assert Path(kw["env"]["CODEX_HOME"]) == ready_worker_home and "GH_TOKEN" not in kw["env"]
+        Path(cmd[cmd.index("-o") + 1]).write_text(APPROVAL)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "codex") == 0 and world.has("gh", "pr", "merge")
+    [cmd] = reviews
+    option = next(value for value in cmd if value.startswith("developer_instructions="))
+    instruction = Path(json.loads(option.split("=", 1)[1]).split("instructions in ", 1)[1])
+    assert cmd == autopilot_review.codex_review_cmd(instruction, Path(cmd[cmd.index("-o") + 1]))
+
+
 def test_claude_reviewer_holds_a_slot_and_engine_flag_picks_codex(claude_world):
     claude_world.prs = []
     assert claude_world.execute("--engine", "codex", "--reviewer", "claude") == 0
-    assert claude_world.has("codex", "exec", "-s", "workspace-write") and claude_world.has("gh", "pr", "merge")
+    workers = [c for c in claude_world.calls if c[:2] == ["codex", "exec"]]
+    assert len(workers) == 1 and selected_profile(workers[0]) == setup_codex_home.PROFILE
+    assert claude_world.has("gh", "pr", "merge")
     reviews = [c for c in claude_world.calls if c[0] == "claude"]
     assert len(reviews) == 1 and "--json-schema" in reviews[0] and claude_world.slots == [1]
 
