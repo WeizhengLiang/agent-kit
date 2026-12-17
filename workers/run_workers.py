@@ -11,7 +11,8 @@ The runner fetches origin/<base> (default main) once before starting workers. Ea
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
 engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
 only), with at most claude_max_workers runs at once across all hubs. A launch takes its run slot before it
-creates the worktree. Codex runs `codex exec` (workspace-write sandbox, network on).
+creates the worktree. Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
+launch resolves: the newest listed model in the worker home's model cache when the build row says "latest".
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
 """
@@ -74,6 +75,8 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
         # Workers run on the normal tier, so fast mode never spends the Plus limit. A -c value outranks
         # a trusted checkout's .codex/config.toml.
         "-c", 'service_tier="default"',
+        # Each launch resolves the model, so a "latest" build model follows the home's model cache.
+        "-c", f"model={json.dumps(codex_home.run_model())}",
         "--add-dir", uv_cache,
         "-C", str(worktree),
         "-o", str(result),
@@ -137,6 +140,16 @@ def default_engine() -> str:
     if not names:
         raise ValueError(f"the build row's tool {tool!r} is not a worker engine")
     return names[0]
+
+
+def passed_model(cmd: list[str]) -> str:
+    """The model a worker command passes, with Claude's --model or Codex's -c model=."""
+    for flag, value in zip(cmd, cmd[1:]):
+        if flag == "--model":
+            return value
+        if flag == "-c" and value.startswith("model="):
+            return json.loads(value.removeprefix("model="))
+    raise ValueError("the worker command passes no model")
 
 
 def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
@@ -319,6 +332,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.json"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
     cmd = spec.command(wt, result, uv_cache)
+    model = passed_model(cmd)
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
@@ -332,6 +346,8 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
+            out.write(f"Worker model: {model}\n")
+            out.flush()  # before the engine writes to the same file
             started = monotonic()
             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
                                   stderr=subprocess.STDOUT if stdout is out else out,
@@ -339,7 +355,10 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
             seconds = monotonic() - started
     if done.returncode != 0:
         return f"#{n}: {engine} exited {done.returncode}, see {log}"
-    usage = claude_result(raw, result, seconds) + "\n\n" if spec.json else ""
+    if spec.json:
+        usage = claude_result(raw, result, seconds)
+    else:
+        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}."
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
     head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
@@ -359,7 +378,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
-    body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}## Worker report\n\n{report}"
+    body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
     pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body", body],
              cwd=wt, check=True).stdout.strip()
     return f"#{n}: {pr}"

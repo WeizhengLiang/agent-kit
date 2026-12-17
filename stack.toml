@@ -28,10 +28,11 @@ tool = "codex"
 kind = "cli"
 version = "0.172.0"
 version_cmd = "codex --version"
-model = "gpt-6.2-astra"
+# "latest" is the listed model with the lowest priority in the worker home's models_cache.json from this CLI version.
+model = "latest"
 model_reasoning_effort = "xhigh"
 source = "https://github.com/openai/codex"
-why = "Worker engine with --engine codex. All 18 iteration 1 worker PRs merged with this model and effort."
+why = "Worker engine with --engine codex, on the newest listed Codex model (owner, 2026-12-17)."
 conflicts = []
 
 [[row]]

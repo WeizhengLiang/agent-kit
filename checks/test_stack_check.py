@@ -341,6 +341,16 @@ def test_engine_rows_require_their_own_model_settings(tmp_path, monkeypatch, job
     assert any(f"unknown field '{foreign}'" in p for p in problems([row | {foreign: "high"}], **top))
 
 
+@pytest.mark.parametrize(("model", "valid"), [
+    ("latest", True), ("gpt-6.3-astra", True), ("o3", True),
+    ("latest ", False), ("gpt 6", False), ("gpt-*", False), ('"latest"', False),
+])
+def test_codex_build_model_is_latest_or_an_exact_slug(model, valid):
+    found = problems([cli_row(job="build-option", model=model, model_reasoning_effort="xhigh")])
+    assert (found == []) == valid
+    assert all("'model' must be \"latest\" or an exact model slug" in p for p in found)
+
+
 def test_build_tool_must_be_a_worker_engine():
     assert any("build tool must be one of" in p for p in problems([cli_row(job="build", tool="gh")]))
 
@@ -391,6 +401,31 @@ def test_installed_compares_both_build_settings(tmp_path, capsys, model, effort)
     message = capsys.readouterr().out
     for key, actual in problems:
         assert key in message and row[key] in message and (actual or "missing") in message
+
+
+@pytest.mark.parametrize(("configured", "cache_version", "problem"), [
+    ("gpt-new", "1.2.3", None),
+    ("gpt-old", "1.2.3", None),  # an older listed model stays accepted until setup moves the home
+    ("gpt-reserve", "1.2.3", "model: newest listed gpt-new, configured in"),
+    ("gpt-new", "1.2.2", "client_version '1.2.2', but stack.toml pins Codex 1.2.3"),
+    ("gpt-new", None, "models_cache.json is missing"),
+])
+def test_installed_compares_the_newest_listed_model(tmp_path, capsys, configured, cache_version, problem):
+    path = kit(tmp_path, [cli_row(job="build", model="latest", model_reasoning_effort="high")])
+    home = tmp_path / "workers"
+    home.mkdir()
+    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
+    (home / "config.toml").write_text(f'model = "{configured}"\nmodel_reasoning_effort = "high"\n')
+    if cache_version:
+        models = [{"slug": "gpt-old", "visibility": "list", "priority": 2},
+                  {"slug": "gpt-reserve", "visibility": "hide", "priority": 0},
+                  {"slug": "gpt-new", "visibility": "list", "priority": 1}]
+        (home / "models_cache.json").write_text(json.dumps({"client_version": cache_version, "models": models}))
+    assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == int(bool(problem))
+    message = capsys.readouterr().out
+    assert problem is None or problem in message
+    # Only a cache from another CLI version, or none, needs a refresh.
+    assert ("codex debug models" in message) == (cache_version != "1.2.3")
 
 
 @pytest.mark.parametrize(("installed", "result"), [
