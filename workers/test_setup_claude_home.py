@@ -48,6 +48,8 @@ def break_claude_home(home, fault, monkeypatch):
         settings["syncClaudeAiSkills"] = True
     elif fault == "skill sync 0":  # equal to false in Python, but not the JSON boolean Claude Code reads
         settings["syncClaudeAiSkills"] = 0
+    elif fault == "plugin sync":  # a home set up before the kit turned plugin sync off
+        del settings["syncClaudeAiPlugins"]
     elif fault == "sandbox 1":
         settings["sandbox"]["enabled"] = 1
     elif fault == "skills":
@@ -67,6 +69,8 @@ def break_claude_home(home, fault, monkeypatch):
             "pstack": ("plugin", [{"id": setup.PSTACK, "version": "1.2.30", "enabled": True}]),
             "other@market": ("plugin", [{"id": setup.PSTACK, "version": "1.2.3", "enabled": True},
                                         {"id": "other@market", "version": "1.0.0", "enabled": True}]),
+            "finance@synced": ("plugin", [{"id": setup.PSTACK, "version": "1.2.3", "enabled": True},
+                                          {"id": "finance@synced", "version": "1.0.0", "enabled": True}]),
         }[fault]
         ready = setup.claude_cli
         monkeypatch.setattr(setup, "claude_cli", lambda path, *args, **kw: (
@@ -111,18 +115,19 @@ def test_cap_must_be_a_positive_integer(value):
         setup.max_workers({} if value is None else {"claude_max_workers": value})
 
 
-@pytest.mark.parametrize("folders", [[], ["skills"], ["skills/.trash/docx"]])
+@pytest.mark.parametrize("folders", [[], ["skills"], ["skills/.trash/docx"],
+                                     ["plugins/.trash/1a2b/finance", "plugins/synced/org_1"]])
 def test_ready_home_passes(ready_claude_home, folders):
-    """Claude Code moves the claude.ai skills that it no longer loads to skills/.trash."""
+    """Claude Code moves the claude.ai skills and plugins that it no longer loads to .trash folders."""
     for folder in folders:
         (ready_claude_home / folder).mkdir(parents=True)
     assert setup.require_ready_home() == ready_claude_home
 
 
-@pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "skills", "skills file", "skills link",
-                                   "synced", "skill sync", "skill sync 0", "sandbox 1", "settings.json",
-                                   "additionalDirectories", "credential read", "env", "hooks", "moved credential store",
-                                   "pstack-models.md"])
+@pytest.mark.parametrize("fault", ["login", "api_key", "pstack", "other@market", "finance@synced", "skills",
+                                   "skills file", "skills link", "synced", "skill sync", "skill sync 0", "plugin sync",
+                                   "sandbox 1", "settings.json", "additionalDirectories", "credential read", "env",
+                                   "hooks", "moved credential store", "pstack-models.md"])
 def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeypatch, fault):
     break_claude_home(ready_claude_home, fault, monkeypatch)
     with pytest.raises(setup.HomeNotReady) as error:
@@ -130,8 +135,8 @@ def test_unready_home_is_refused_with_setup_and_login(ready_claude_home, monkeyp
     message = str(error.value)
     assert {"login": "not logged in", "api_key": "its own claude.ai login", "pstack": "1.2.30",
             "skills file": "skills must be a real folder", "skills link": "skills must be a real folder",
-            "skill sync": "settings.json", "skill sync 0": "settings.json", "sandbox 1": "settings.json",
-            "additionalDirectories": "settings.json", "credential read": "settings.json",
+            "skill sync": "settings.json", "skill sync 0": "settings.json", "plugin sync": "settings.json",
+            "sandbox 1": "settings.json", "additionalDirectories": "settings.json", "credential read": "settings.json",
             "moved credential store": "settings.json"}.get(fault, fault) in message
     assert "workers/setup_claude_home.py" in message
     assert f"CLAUDE_CONFIG_DIR='{ready_claude_home}' claude auth login" in message
@@ -230,7 +235,11 @@ def test_readiness_check_never_creates_a_missing_home(ready_claude_home, monkeyp
 
 
 def fake_claude(home, market, calls, owner):
-    """Emulate the claude plugin commands on files, as Claude Code 2.1.339 does."""
+    """Emulate the claude plugin commands on files, as Claude Code 2.1.339 does.
+
+    plugin list enables the claude.ai plugins that a logged-in run downloaded to plugins/synced/<org>_<id>/<name>,
+    unless settings.json turns plugin sync off.
+    """
     state = home / "fake-plugins.json"
 
     def run(cmd, **kw):
@@ -254,7 +263,11 @@ def fake_claude(home, market, calls, owner):
             manifest = market / "harness/pstack/claude-code/.claude-plugin/plugin.json"
             data["plugins"] = [{"id": cmd[3], "version": json.loads(manifest.read_text())["version"], "enabled": True}]
         elif cmd[1:3] == ["plugin", "list"]:
-            out = json.dumps(data["plugins"])
+            settings = home / "settings.json"
+            sync = not settings.exists() or json.loads(settings.read_text()).get("syncClaudeAiPlugins") is not False
+            synced = [{"id": f"{path.name}@synced", "version": "1.0.0", "enabled": True}
+                      for path in sorted(home.glob("plugins/synced/*/*")) if sync and path.is_dir()]
+            out = json.dumps(data["plugins"] + synced)
         else:
             pytest.fail(f"unexpected command {cmd}")
         state.write_text(json.dumps(data))
@@ -297,7 +310,7 @@ version = "1.2.3"
         settings = json.loads((home / "settings.json").read_text())
         assert settings["sandbox"]["enabled"] is True and settings["sandbox"]["allowUnsandboxedCommands"] is False
         assert settings["sandbox"]["network"]["allowedDomains"] == ["*"]
-        assert settings["syncClaudeAiSkills"] is False
+        assert settings["syncClaudeAiSkills"] is False and settings["syncClaudeAiPlugins"] is False
         assert not (home / "skills/synced").exists() and not (home / "skills/.trash").exists()
         permissions = settings["permissions"]
         assert permissions["allow"] == ["Bash"] and permissions["defaultMode"] == "acceptEdits"
@@ -383,6 +396,25 @@ def fake_setup(tmp_path, monkeypatch, home):
     return fake_claude(home, market, [], owner)
 
 
+def test_setup_readies_a_home_that_synced_claude_ai_plugins(tmp_path, monkeypatch):
+    """Before the kit turned plugin sync off, a logged-in run downloaded and enabled the account's plugins."""
+    home = tmp_path / "worker home"
+    stack = PSTACK_STACK | {"worker_claude_home": str(home)}
+    monkeypatch.setattr(subprocess, "run", fake_setup(tmp_path, monkeypatch, home))
+    for plugin in ("data", "finance"):
+        (home / "plugins/synced/org_1" / plugin).mkdir(parents=True)
+    older = setup.policy(stack)
+    del older["syncClaudeAiPlugins"]
+    (home / "settings.json").write_text(json.dumps(older))
+
+    def enabled():
+        return [p["id"] for p in json.loads(setup.claude_cli(home, "plugin", "list", "--json")) if p["enabled"]]
+    assert enabled() == ["data@synced", "finance@synced"]
+    assert setup.prepare(stack) == home
+    assert enabled() == [setup.PSTACK]
+    assert setup.check_files(home, stack) + setup.check_plugins(home, "1.2.3") == []
+
+
 @pytest.mark.parametrize("link", ["skills", "skills/.trash"])
 def test_setup_removes_no_skills_through_a_link_that_a_claude_command_planted(tmp_path, monkeypatch, link):
     """worker_home() checks for links before the claude commands run. Setup must not follow one planted after it."""
@@ -402,11 +434,29 @@ def test_setup_removes_no_skills_through_a_link_that_a_claude_command_planted(tm
     assert sorted(path.relative_to(outside).as_posix() for path in outside.rglob("*")) == listing
 
 
-def test_setup_removes_no_skills_from_another_folder_when_a_parent_of_the_home_is_replaced(tmp_path, monkeypatch):
+def test_setup_writes_no_rule_through_a_link_that_a_claude_command_planted(tmp_path, monkeypatch):
+    home, outside = tmp_path / "worker home", tmp_path / "outside"
+    outside.mkdir()
+    fake = fake_setup(tmp_path, monkeypatch, home)
+
+    def run(cmd, **kw):
+        if cmd[1:3] == ["plugin", "install"]:
+            (home / setup.RULE.parent).symlink_to(outside)
+        return fake(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(OSError):
+        setup.prepare(PSTACK_STACK | {"worker_claude_home": str(home)})
+    assert list(outside.iterdir()) == []
+
+
+def test_setup_works_only_in_the_opened_home_when_a_parent_of_the_home_is_replaced(tmp_path, monkeypatch):
     """A claude command replaces the home's parent with a link to another folder until the next command runs."""
     parent, moved, other = tmp_path / "parent", tmp_path / "moved parent", tmp_path / "other"
     home = parent / "worker home"
-    listing = outside_skills(other / home.name / "skills")
+    away = other / home.name
+    outside_skills(away / "skills")
+    listing = sorted(path.relative_to(away).as_posix() for path in away.rglob("*"))
+    stack = PSTACK_STACK | {"worker_claude_home": str(home)}
     fake = fake_setup(tmp_path, monkeypatch, home)
 
     def run(cmd, **kw):
@@ -419,9 +469,9 @@ def test_setup_removes_no_skills_from_another_folder_when_a_parent_of_the_home_i
             parent.symlink_to(other)
         return result
     monkeypatch.setattr(subprocess, "run", run)
-    assert setup.prepare(PSTACK_STACK | {"worker_claude_home": str(home)}) == home
-    outside = other / home.name / "skills"
-    assert sorted(path.relative_to(outside).as_posix() for path in outside.rglob("*")) == listing
+    assert setup.prepare(stack) == home
+    assert sorted(path.relative_to(away).as_posix() for path in away.rglob("*")) == listing
+    assert setup.check_files(home, stack) == []
 
 
 def test_setup_removes_only_the_exact_skill_folder_names(tmp_path, monkeypatch):
