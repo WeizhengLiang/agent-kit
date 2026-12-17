@@ -16,9 +16,13 @@
    Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
    A step that runs goes first, then the PR with the lowest number among those that can take a step this tick.
    The other PR logs `wait` with `PR #<n> goes first: ...` while PR #n has a step to take.
-   A PR that cannot take a step keeps no other PR waiting: a draft, one that waits for its checks or for the owner's rerun of a skipped required check, one paused with `needs-owner`, or one skipped for its branch, its scope or its Allowed paths.
-   A step that hands a PR to the owner gets a worker slot only after the PRs' own steps.
-   A launch pushes its branch once its worker has ended. After the PR closes, such a worktree takes no slot and keeps no paths. Its issue logs `skip` with `finished launch left a worktree` until `workers/cleanup_worktrees.py` or the owner removes the worktree.
+   A PR that cannot take a step keeps no other PR waiting: one that waits for its checks or for the owner's rerun of a skipped required check, one paused with `needs-owner`, or one skipped for its branch, its scope or its Allowed paths.
+   Autopilot neither reviews nor merges a draft, so a draft whose checks passed keeps no PR waiting.
+   A draft that is behind main or has failed checks still takes its update or fix step, and an overlapping PR waits for it. Marking a PR as a draft does not unblock another PR.
+   A step that hands a PR to the owner gets a worker slot only after the PRs' own steps. While it runs, it keeps its slot and its issue's paths from launches, and no PR waits for it.
+   A launch's worktree takes a worker slot and keeps its issue's paths until the launch pushes the branch with `git push -u`, whatever branches the remote's fetch refspec maps.
+   Then the PR from that branch keeps the paths from launches until GitHub shows it closed, also before GitHub lists it or links it to the issue. Until GitHub links it, the issue logs `wait` with `PR #<n> is open; GitHub does not list it as closing this issue yet`.
+   A pushed branch from which GitHub shows no PR keeps the paths too. Its issue, and the issue of a branch whose PR closed, logs `skip` with `finished launch left a worktree` until `workers/cleanup_worktrees.py` or the owner removes the worktree.
 3. Start the approved run in the background. Record its PID and console log so the next session can locate it.
 4. Read the run's `<repo>-wt/logs/autopilot-*.tsv` through its final row. Follow its evidence paths for failures and skips.
    List issues **and** PRs with `--state all --label needs-owner --limit 1000000`.

@@ -133,6 +133,33 @@ class Queue:
             stop_job(proc)
             scratch.cleanup()
 
+    def launch_worktrees(self, remote, prs, loose):
+        """Sort launch worktrees, as (branch, issue), whose issue has no running item, failed launch or known open PR.
+
+        A worker runs in its worktree until the launch pushes the branch with git push -u. That records the branch it
+        pushed to, whatever branches the remote's fetch refspec maps. The PR from the branch then keeps the issue's
+        paths until GitHub shows it closed, also before GitHub lists it or links it to the issue. Return the issues
+        whose worker runs, and the others that keep their paths, each with its open PR, or None while GitHub shows no
+        PR from the branch.
+        """
+        heads = {p["headRefName"]: p["number"] for p in prs if not p["isCrossRepository"]}
+        merges = run(["git", "config", "--get-regexp", r"^branch\..*\.merge$"],
+                     cwd=self.repo, check=False).stdout  # which exits 1 if no branch has one
+        pushed = {b for b, ref in re.findall(r"(?m)^branch\.(.+)\.merge refs/heads/(.+)$", merges) if b == ref}
+        working, kept = set(), {}
+        for branch, n in loose:
+            if branch in heads:
+                kept[n] = heads[branch]
+            elif branch not in pushed:
+                working.add(n)
+            else:
+                found = [p for p in gh(self.repo, "pr", "list", "--repo", remote, "--head", branch, "--state", "all",
+                                       "--limit", LIST_LIMIT, "--json", "number,state,isCrossRepository")
+                         if not p["isCrossRepository"]]
+                if not found or any(p["state"] == "OPEN" for p in found):
+                    kept[n] = kept.get(n) or next((p["number"] for p in found if p["state"] == "OPEN"), None)
+        return working, kept
+
     def tick(self):
         if not self.identity:
             identity = gh(self.repo, "repo", "view", self.args.remote, "--json", "nameWithOwner,url")
@@ -164,20 +191,19 @@ class Queue:
             number in shown or gh(self.repo, "pr", "view", str(number), "--repo", remote,
                                   "--json", "state")["state"] == "OPEN")}
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
-        branches = re.findall(r"(?m)^branch refs/heads/((\d+)-.*)$", worktrees)
-        existing = {int(n) for _, n in branches}
-        # A launch pushes its branch, which gives it an upstream, once its worker has ended. A worktree on a pushed
-        # branch therefore holds no worker, also after its PR closed without merging.
-        upstreams = run(["git", "for-each-ref", "--format=%(refname:lstrip=2) %(upstream)", "refs/heads/"],
-                        cwd=self.repo).stdout if branches else ""
-        pushed = set(re.findall(r"(?m)^(\S+) \S", upstreams))
-        working = {int(n) for branch, n in branches if branch not in pushed}
+        branches = [(b, int(n)) for b, n in re.findall(r"(?m)^branch refs/heads/((\d+)-.*)$", worktrees)]
+        existing = {n for _, n in branches}
         retained = existing & self.failed_launches
         bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
-        # Workers take capacity: running jobs, and worktrees of launches that have opened no PR.
-        occupied = set(bodies) | ((working & issues.keys()) - linked - retained - self.opened.keys())
+        loose = [(b, n) for b, n in branches
+                 if n in issues and n not in bodies.keys() | linked | retained | self.opened.keys()]
+        working, kept = self.launch_worktrees(remote, prs, loose) if loose else (set(), {})
+        # Workers take capacity: running jobs, and worktrees of launches whose worker runs.
+        occupied = set(bodies) | working
         # An open PR keeps its issue's paths from launches whatever it does this tick, also before GitHub lists it.
-        held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])}
+        # A launch's worktree keeps them for any issue, as its worker did, until GitHub shows the PR from it closed.
+        held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])} | kept.keys()
+        unlinked = {**{n: number for n, number in kept.items() if number}, **self.opened}
 
         def reservations(numbers):
             return [p for n in sorted(numbers) for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
@@ -187,7 +213,8 @@ class Queue:
         # waits, is paused or skipped, or goes to the owner is not in line, so it keeps no other PR waiting.
         line = sorted((job.pr["number"], n, job.issue["body"]) for n, (job, _, _) in self.running.items()
                       if job.pr and job.action not in HANDOFFS)  # (PR number, issue number, issue body)
-        paths = reservations(occupied)
+        # A running handoff keeps its worker slot, and its issue's paths from launches only.
+        paths = reservations(occupied - {n for n, (job, _, _) in self.running.items() if job.action in HANDOFFS})
         active = bool(self.running)
         start_point = ""
 
@@ -341,9 +368,9 @@ class Queue:
             if n in retained:
                 job.record("skip", "failed launch left a worktree for inspection")
                 continue
-            if n in self.opened:
+            if n in unlinked:
                 active = True
-                job.record("wait", f"PR #{self.opened[n]} is open; GitHub does not list it as closing this issue yet")
+                job.record("wait", f"PR #{unlinked[n]} is open; GitHub does not list it as closing this issue yet")
                 continue
             if n in occupied:
                 active = True
