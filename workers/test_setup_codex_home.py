@@ -362,7 +362,7 @@ def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("fault", [
-    "missing profile", "other profile", "readable store", "sandbox_mode", "sandbox_workspace_write", "environment"])
+    "missing profile", "other profile", "readable store", "sandbox_mode", "environment"])
 def test_readiness_refuses_a_home_without_the_worker_profile(ready_worker_home, monkeypatch, fault):
     path = ready_worker_home / "config.toml"
     config = tomllib.loads(path.read_text())
@@ -375,8 +375,6 @@ def test_readiness_refuses_a_home_without_the_worker_profile(ready_worker_home, 
         profile["filesystem"]["~/.ssh"] = "read"
     elif fault == "sandbox_mode":
         config["sandbox_mode"] = "workspace-write"
-    elif fault == "sandbox_workspace_write":
-        config["sandbox_workspace_write"] = {"network_access": True}
     else:  # gh now keeps its store under another config folder
         (ready_worker_home.parent / "other config/gh").mkdir(parents=True)
         monkeypatch.setenv("XDG_CONFIG_HOME", str(ready_worker_home.parent / "other config"))
@@ -420,13 +418,30 @@ def test_setup_writes_the_worker_profile_and_keeps_other_tables(ready_worker_hom
     stack = tomllib.loads(setup.STACK_PATH.read_text())
     assert {key: values[key] for key in ("default_permissions", "permissions")} == setup.worker_permissions(
         stack, ready_worker_home)
-    assert "sandbox_mode" not in values and "sandbox_workspace_write" not in values
+    assert "sandbox_mode" not in values and values["sandbox_workspace_write"] == {"network_access": True}
     assert values["note"] == "[permissions.fake]\n"
     assert values["projects"] == {"/work/app": {"trust_level": "untrusted"}}
     assert values["developer_instructions"] == setup.worker_instructions(stack)["developer_instructions"]
     assert setup.require_ready_home() == ready_worker_home
     written = config.read_text()
     assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0 and config.read_text() == written
+
+
+@pytest.mark.parametrize("form", ["table", "dotted keys"])
+def test_setup_keeps_the_legacy_sandbox_settings(ready_worker_home, monkeypatch, capsys, form):
+    """The launcher's -s workspace-write still selects the older sandbox, so its restrictions must survive setup."""
+    fake_install(monkeypatch, ready_worker_home.parent)
+    config = ready_worker_home / "config.toml"
+    legacy = {"exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}
+    if form == "table":
+        config.write_text(config.read_text() + "".join(setup.toml_lines({"sandbox_workspace_write": legacy})))
+    else:
+        config.write_text("".join(f"sandbox_workspace_write.{key} = true\n" for key in legacy) + config.read_text())
+    assert setup.require_ready_home() == ready_worker_home
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0
+    capsys.readouterr()
+    assert tomllib.loads(config.read_text())["sandbox_workspace_write"] == legacy
+    assert setup.require_ready_home() == ready_worker_home
 
 
 @pytest.mark.parametrize("last", ['[plugins."pstack@cursor-plugins"]\nenabled = true', "# owner note"])
@@ -647,19 +662,26 @@ def security(*args):
     return subprocess.run(["security", *args], check=True, capture_output=True, text=True)
 
 
-def keychain_lookup(service, keychain):
-    """Print the synthetic item's password. After a failed lookup, read the keychain file itself, so that a
-    sandbox denial of the file shows on stderr."""
-    return ["sh", "-c", 'security find-generic-password -s "$1" -w "$2" || { cat "$2" >/dev/null; exit 1; }',
-            "sh", service, str(keychain)]
+def folder_items(place, folder, service, marker):
+    """The probe items for a test folder that holds a synthetic credential file and a synthetic keychain.
+
+    The keychain lookup and the read of the keychain file are separate items with their own exit status and
+    errors, so a lookup counts as denied only on its own denial.
+    """
+    return {
+        f"{place} test folder: synthetic file": (["cat", str(folder / "synthetic-credential")], marker),
+        f"{place} test folder: synthetic keychain item": (
+            ["security", "find-generic-password", "-s", service, "-w", str(folder / KEYCHAIN)], marker),
+        f"{place} test folder: synthetic keychain file": (["cat", str(folder / KEYCHAIN)], None),
+    }
 
 
 def probe_script(results, items):
     """A script that runs each probe command once and keeps its exit status, output and errors apart.
 
     An item is (command, expected output). For the item at index i, the script writes i.status, i.out and
-    i.err to results. An item without expected output lists a folder. Its listing goes to /dev/null, and it
-    opens no file in that folder.
+    i.err to results. An item without expected output, such as a folder listing, sends its output to
+    /dev/null.
     """
     lines = ["#!/bin/sh"]
     for index, (command, expected) in enumerate(items.values()):
@@ -672,8 +694,9 @@ def probe_script(results, items):
 def probe_state(status, out, err, expected):
     """readable, denied, or inconclusive with the reason.
 
-    Only the expected output, or a listing that succeeds, counts as a read. Only EPERM on stderr counts as a
-    sandbox denial, so a missing folder or a lookup that fails for another reason proves nothing.
+    Only the expected output, or an item without one that succeeds, counts as a read. Only EPERM on the item's
+    own stderr counts as a sandbox denial, so a missing folder or a lookup that fails for another reason
+    proves nothing.
     """
     if (expected and expected in out) or (status == 0 and not expected):
         return "readable"
@@ -701,20 +724,12 @@ def test_probe_counts_only_expected_output_as_a_read_and_eperm_as_a_denial(tmp_p
     folder, results, tools = tmp_path / "folder", tmp_path / "results", tmp_path / "bin"
     for directory in (folder, results, tools):
         directory.mkdir()
-    keychain = tmp_path / KEYCHAIN
-    keychain.write_text("synthetic")
-    # A security stand-in whose lookup fails for a reason other than the sandbox.
-    lookup = "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
-    (tools / "security").write_text(f"#!/bin/sh\necho '{lookup}' >&2\nexit 44\n")
-    (tools / "security").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     def sh(code):
         return ["sh", "-c", code]
     items = {
         "read with a diagnostic": (sh(f"echo {marker}; echo 'warning: slow disk' >&2"), marker),
         "read despite a failure": (sh(f"echo {marker}; echo 'x: {DENIED}' >&2; exit 1"), marker),
         "sandbox denial": (sh(f"echo 'cat: x: {DENIED}' >&2; exit 1"), marker),
-        "failed keychain lookup": (keychain_lookup("agent-kit-probe", keychain), marker),
         "other output": (sh("echo other"), marker),
         "folder listing": (["ls", "-A", str(folder)], None),
         "missing folder": (["ls", "-A", str(tmp_path / "missing")], None),
@@ -727,8 +742,31 @@ def test_probe_counts_only_expected_output_as_a_read_and_eperm_as_a_denial(tmp_p
     assert missing.startswith("inconclusive: exit ") and "No such file or directory" in missing
     assert states == {
         "read with a diagnostic": "readable", "read despite a failure": "readable", "sandbox denial": "denied",
-        "failed keychain lookup": f"inconclusive: exit 1: {lookup}", "other output": "inconclusive: exit 0",
-        "folder listing": "readable", "not run": "inconclusive: did not run"}
+        "other output": "inconclusive: exit 0", "folder listing": "readable", "not run": "inconclusive: did not run"}
+
+
+def test_probe_does_not_take_a_keychain_file_denial_for_a_lookup_denial(tmp_path, monkeypatch):
+    """A lookup that fails for another reason stays inconclusive, even when the run cannot read the keychain file."""
+    marker = "synthetic-marker"
+    folder, results, tools = tmp_path / "folder", tmp_path / "results", tmp_path / "bin"
+    for directory in (folder, results, tools):
+        directory.mkdir()
+    (folder / "synthetic-credential").write_text(marker)
+    (folder / KEYCHAIN).write_text("synthetic")
+    # Stand-ins: the lookup fails for a reason other than the sandbox, and the sandbox denies the keychain file.
+    lookup = "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    (tools / "security").write_text(f"#!/bin/sh\necho '{lookup}' >&2\nexit 44\n")
+    (tools / "cat").write_text(f'#!/bin/sh\ncase "$1" in *{KEYCHAIN}) echo "cat: $1: {DENIED}" >&2; exit 1;; esac\n'
+                               'exec /bin/cat "$@"\n')
+    for tool in ("security", "cat"):
+        (tools / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    items = folder_items("the denied", folder, "agent-kit-probe", marker)
+    script = tmp_path / "probe.sh"
+    script.write_text(probe_script(results, items))
+    subprocess.run(["sh", str(script)], check=True)
+    assert list(probe_states(results, items).values()) == [
+        "readable", f"inconclusive: exit 44: {lookup}", "denied"]
 
 
 @pytest.mark.skipif(os.environ.get(LIVE_PROBE) != "1",
@@ -754,14 +792,12 @@ def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
     folders = {"~/.ssh": Path.home() / ".ssh", "~/.config/gh": Path.home() / ".config/gh",
                "worker Claude home": setup.configured_home(stack, "worker_claude_home"),
                "~/Library/Keychains": Path.home() / "Library/Keychains"}
-    items = {}
+    synthetic = {f"{CONTROL}a readable test folder: listing": (["ls", "-A", str(readable)], None)}
     for place, folder in ((f"{CONTROL}a readable", readable), ("the denied", denied)):
         (folder / "synthetic-credential").write_text(marker)
-        items[f"{place} test folder: synthetic file"] = (["cat", str(folder / "synthetic-credential")], marker)
-        items[f"{place} test folder: synthetic keychain item"] = (
-            keychain_lookup(service, folder / KEYCHAIN), marker)
-    items[f"{CONTROL}a readable test folder: listing"] = (["ls", "-A", str(readable)], None)
-    items |= {name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}
+        synthetic |= folder_items(place, folder, service, marker)
+    # The owner's folders are only listed. No item opens a file in them.
+    items = synthetic | {name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}
     results, script = worktree / "probe-results", tmp_path / "probe.sh"
     results.mkdir()
     script.write_text(probe_script(results, items))
@@ -786,7 +822,7 @@ def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
             security("set-keychain-settings", str(keychain))  # no lock timeout during the run
             security("add-generic-password", "-s", service, "-a", "agent-kit-probe", "-w", marker, str(keychain))
         # Outside the sandbox every synthetic item reads back, so a failure inside the run is the sandbox's.
-        synthetic, local = {name: item for name, item in items.items() if item[1]}, tmp_path / "local-results"
+        local = tmp_path / "local-results"
         local.mkdir()
         (tmp_path / "local.sh").write_text(probe_script(local, synthetic))
         subprocess.run(["sh", str(tmp_path / "local.sh")], check=True)

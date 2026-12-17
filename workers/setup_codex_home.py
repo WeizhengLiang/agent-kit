@@ -38,11 +38,11 @@ SECRET_PATHS = (".ssh", ".config/gh", "Library/Keychains", *PERSONAL_HOMES,
                 ".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
 # The older workspace-write sandbox keeps these read-only in each writable root.
 READ_ONLY_IN_ROOTS = (".git", ".agents", ".codex", ".aws")
-# Top-level keys that setup removes and the readiness check refuses, with the reason.
+# Top-level keys that setup removes and the readiness check refuses, with the reason. Setup keeps
+# [sandbox_workspace_write]: the launcher's -s workspace-write still selects the older sandbox, which it restricts.
 UNSET_KEYS = {
     "service_tier": "workers use the normal tier",  # so fast mode never spends the Plus limit
     "sandbox_mode": f"it makes Codex ignore the {PROFILE} permission profile",
-    "sandbox_workspace_write": f"the {PROFILE} permission profile replaces it",
 }
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 # workers/run_workers.py starts each Codex worker with -s workspace-write, so Codex ignores the profile. Until the
