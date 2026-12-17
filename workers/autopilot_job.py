@@ -29,6 +29,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     merge_wait: float = MERGE_WAIT_S
     required_check: str = ""  # hub.toml's; the queue sets it for PRs
     approved: str = ""  # the approved head. Its approval covers a later head that adds only main's content.
+    rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
 
     @property
     def item(self):
@@ -55,6 +56,14 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                     raise Stale(f"PR {key} changed")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
+            if self.rereview and self.action == "review" and check_revisions:
+                # A head that an approval did not cover is reviewed only once its required check passed. The checks
+                # can start again before the review, which calls live() once it has a reviewer slot.
+                checks = self.head_checks(current)
+                if ci_state(checks)[0] != "review" or not succeeded(checks, self.required_check):
+                    raise Stale(f"the next poll reviews {current['headRefOid']} once its checks pass, "
+                                f"{self.required_check} included")
+                self.checks = checks
             return issue, current
         prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--state", "open",
                  "--limit", LIST_LIMIT, "--json", "closingIssuesReferences")
@@ -144,17 +153,15 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             if self.approval_covers(wt, self.pr["headRefOid"]):
                 self.merge(wt)
                 return
-            self.approved = ""
-            # Without the approval, the queue updates the branch or waits for its checks before a review. The
-            # checks can start again during the checkout and comparison, so read them again.
+            # Without the approval, the queue updates the branch and waits for its required check before a review.
+            # live() reads the checks again: they can start again during the checkout and comparison.
+            self.approved, self.rereview, self.action = "", True, "review"
             _, current = self.live()
-            checks = self.head_checks(current)
-            if current["mergeStateStatus"] == "BEHIND" or ci_state(checks)[0] != "review" or (
-                    not succeeded(checks, self.required_check)):
-                raise Stale("the next poll reviews the head once it is up to date and its checks pass")
-            self.checks, self.action = checks, "review"
+            if current["mergeStateStatus"] == "BEHIND":
+                raise Stale("the next poll updates the head and reviews the update once its checks pass")
         if self.action == "review":
             verdict = self.review(wt, scratch)
+            self.rereview = False
             if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
                 self.approved = self.pr["headRefOid"]
                 self.merge(wt)
@@ -184,4 +191,8 @@ def worker(job, scratch):
     finally:
         if job.approved:  # the queue keeps it for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
+        # Last, as the queue reads the PR's state only from an item that wrote it. "1" if the PR's next review waits
+        # for its required check.
+        if job.pr:
+            (scratch / "rereview").write_text(str(int(job.rereview)), encoding="utf-8")
     return 0

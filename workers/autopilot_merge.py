@@ -158,8 +158,9 @@ class MergeStep:
                 _, current = self.live(check_revisions=False)
                 head = current["headRefOid"]
                 if not self.approval_covers(wt, head):
-                    self.approved = ""
-                    raise Stale(str(exc)) from exc  # the next poll reviews the new head
+                    # A later poll reviews the new head once its required check passes.
+                    self.approved, self.rereview = "", True
+                    raise Stale(str(exc)) from exc
                 # merge_pr refused before it read the checks. Leave a head whose required check ended without
                 # success to the queue, which fixes a failed check and waits for the owner to rerun a skipped one.
                 self.pr["headRefOid"] = head  # head_checks reads the job's head
@@ -182,11 +183,15 @@ class MergeStep:
                                 f"{detail(exc)}") from exc
                 if isinstance(exc, RuntimeError):
                     raise
+                # A failure only if main stayed put and the head has main's tip. GitHub can show main's new tip as
+                # the base of a head that lacks it, and keep that head BLOCKED or UNKNOWN rather than BEHIND, so ask
+                # Git, as a refused merge does.
                 _, current = self.live(check_revisions=False)
-                if (current["headRefOid"], current["baseRefOid"]) == start and (
-                        current["mergeStateStatus"] not in MOVED) and current["baseRefOid"] == self.main_tip():
+                head, base = current["headRefOid"], current["baseRefOid"]
+                if (head, base) == start and current["mergeStateStatus"] not in MOVED and (
+                        base == self.main_tip()) and self.contains(wt, head, base):
                     raise
-                raise MainMoved(f"main moved; {check} on {current['headRefOid']} and a clean merge state "
+                raise MainMoved(f"main moved; {check} on {head} and a clean merge state "
                                 f"took longer than {wait:.0f} s") from exc
             if monotonic() + SETTLE_S >= deadline:
                 raise MainMoved(f"main moved; no up-to-date head merged within {wait:.0f} s") from moved
