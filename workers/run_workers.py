@@ -100,7 +100,9 @@ def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
         "claude", "-p",
         "--strict-mcp-config",
         "--no-session-persistence",
-        "--output-format", "json",
+        # A run ends with several results when a background subagent or a scheduled reminder wakes it after
+        # a reply. json prints only the last result. stream-json, which needs --verbose, prints them all.
+        "--output-format", "stream-json", "--verbose",
         "--model", row["model"],
         "--effort", row["effort"],
         # Project and local settings could turn the sandbox off or add hooks, so load only the home's.
@@ -127,7 +129,7 @@ class Engine:
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
     command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
-    json: bool  # prints a JSON result on stdout
+    json: bool  # prints stream-json events on stdout
 
 
 ENGINES = {
@@ -161,40 +163,45 @@ def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
     return ENGINES[engine].pstack + text if pstack else text
 
 
-def claude_report(output: str) -> dict:
-    """Parse the JSON result that `claude -p` prints. Raise ValueError unless the run succeeded.
+def claude_report(output: str) -> list[dict]:
+    """Return the results in the stream-json lines that `claude -p` prints, in order.
 
-    Claude can exit 0 with is_error set, for example after its turn limit, so the exit status alone
-    does not show success.
+    Raise ValueError unless there is a result and every result succeeded. Claude can exit 0 with is_error
+    set, for example after its turn limit, so the exit status alone does not show success.
     """
-    data = json.loads(output)
-    if not isinstance(data, dict) or data.get("is_error") or not isinstance(data.get("result"), str):
+    events = [json.loads(line) for line in output.splitlines() if line.strip()]
+    results = [event for event in events if isinstance(event, dict) and event.get("type") == "result"]
+    if not results or any(r.get("is_error") or not isinstance(r.get("result"), str) for r in results):
         raise ValueError("claude returned no successful result")
-    return data
+    return results
 
 
 def claude_result(raw: Path, result: Path, seconds: float) -> str:
-    """Save the worker report from Claude's JSON result. Return the PR's usage line.
+    """Save every result text of Claude's run, in order, as the worker report. Return the PR's usage line.
 
-    A background subagent that finishes after a reply starts another result. The printed result then
-    holds duration_ms, num_turns and usage for its own part only, so the line takes the run's wall
-    time, and tokens from modelUsage, which covers the whole session like total_cost_usd.
+    Each result's duration_ms, num_turns and usage cover only its own part of the run. modelUsage,
+    total_cost_usd and subagent_stats cover the whole session, so the line takes those from the last
+    result, adds up the turns, and takes the run's wall time.
     """
     try:
-        data = claude_report(raw.read_text(encoding="utf-8"))
+        results = claude_report(raw.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"{exc}, see {raw}") from exc
-    result.write_text(data["result"], encoding="utf-8")
-    models = list((data.get("modelUsage") or {}).values())
+    texts = [r["result"] for r in results]
+    if len(texts) > 1:
+        texts = [f"### Result {i} of {len(texts)}\n\n{text.strip()}" for i, text in enumerate(texts, 1)]
+    result.write_text("\n\n".join(texts), encoding="utf-8")
+    last = results[-1]
+    models = list((last.get("modelUsage") or {}).values())
     cached = sum(m.get("cacheReadInputTokens", 0) for m in models)
     read = cached + sum(m.get("inputTokens", 0) + m.get("cacheCreationInputTokens", 0) for m in models)
     written = sum(m.get("outputTokens", 0) for m in models)
-    turns = f"{data.get('num_turns', 0)} turns"
-    if data.get("result_index"):
-        turns += f" in the last of {data['result_index'] + 1} results"
-    agents = (data.get("subagent_stats") or {}).get("spawned", 0)
+    turns = f"{sum(r.get('num_turns', 0) for r in results)} turns"
+    if len(results) > 1:
+        turns += f" in {len(results)} results"
+    agents = (last.get("subagent_stats") or {}).get("spawned", 0)
     return (f"Worker usage: {seconds / 60:.1f} min, {turns}, {read:,} input tokens ({cached:,} cache reads), "
-            f"{written:,} output tokens, ${data.get('total_cost_usd', 0):.2f} estimated cost, {agents} subagents.")
+            f"{written:,} output tokens, ${last.get('total_cost_usd', 0):.2f} estimated cost, {agents} subagents.")
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -333,7 +340,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     branch = f"{n}-{slug(issue['title'])}"
     root = worktree_root(repo)
     wt, logs = root / branch, root / "logs"
-    result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.json"
+    result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.jsonl"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
     cmd = spec.command(wt, result, uv_cache)
     model = passed_model(cmd)

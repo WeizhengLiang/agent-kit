@@ -509,24 +509,73 @@ def test_runner_uses_shared_kits_registry(runner_hubs, capsys):
 
 # --- Claude Code engine ----------------------------------------------------------
 
+CLAUDE_INIT = {"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5-5"}
+
+
+def said(text: str) -> dict:
+    """An assistant message, as `claude -p --output-format stream-json --verbose` prints it."""
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            "parent_tool_use_id": None, "session_id": "s1"}
+
+
+def model_usage(read: int, written: int, created: int, fresh: int) -> dict:
+    return {"inputTokens": fresh, "outputTokens": written, "cacheReadInputTokens": read,
+            "cacheCreationInputTokens": created}
+
+
 CLAUDE_RESULT = {
     "type": "result", "subtype": "success", "is_error": False, "result": "Changed workers/file.py.",
     "duration_ms": 900, "num_turns": 42, "total_cost_usd": 3.456, "subagent_stats": {"spawned": 3},
-    "modelUsage": {
-        "claude-opus-5-5": {"inputTokens": 1_000, "outputTokens": 2_000, "cacheReadInputTokens": 300_000,
-                            "cacheCreationInputTokens": 50_000},
-        "claude-haiku-5-5": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 0,
-                             "cacheCreationInputTokens": 0},
-    },
+    "modelUsage": {"claude-opus-5-5": model_usage(300_000, 2_000, 50_000, 1_000),
+                   "claude-haiku-5-5": model_usage(0, 20, 0, 10)},
+    "result_index": 0,
 }
+ONE_RESULT = [CLAUDE_INIT, said("Changed workers/file.py."), CLAUDE_RESULT]
+
+# The #54 pilot (PR #65) ended three times. The worker replied with its report while its background subagent
+# still ran, replied again when that subagent finished, and last answered its own fallback reminder.
+# Each result's num_turns counts its own part. modelUsage, total_cost_usd and subagent_stats cover the session:
+# the last result counts the subagent that the first part started. The last result is the recorded one.
+# The two earlier results are reconstructed, because `--output-format json` printed only the last.
+PILOT_REPORT = """Added `review_diff` to `workers/autopilot.py`, so a review prompt carries a bounded diff.
+
+- **Tests.** Wrote the large-PR test first. It failed on main and passes now. The full suite passes.
+- **Subagent.** A background subagent is checking deleted, binary and symlinked files. I'll review its diff.
+
+Nothing is committed or pushed."""
+PILOT_SUBAGENT_REPLY = "The subagent finished. I reviewed its diff and fixed a stray blank line in the test file."
+PILOT_REMINDER_REPLY = """This was the fallback reminder I'd scheduled, and everything it asks for was already done \
+in my last reply. Nothing changed after that.
+
+Nothing is committed or pushed."""
+PILOT_RUN = [
+    CLAUDE_INIT, said(PILOT_REPORT),
+    CLAUDE_RESULT | {"result": PILOT_REPORT, "num_turns": 31, "result_index": 0, "total_cost_usd": 2.9,
+                     "subagent_stats": {"spawned": 1, "started_in_background": 1, "completed": 0},
+                     "modelUsage": {"claude-opus-5-5": model_usage(2_900_000, 69_000, 150_000, 80)}},
+    said(PILOT_SUBAGENT_REPLY),
+    CLAUDE_RESULT | {"result": PILOT_SUBAGENT_REPLY, "num_turns": 2, "result_index": 1, "total_cost_usd": 3.2,
+                     "subagent_stats": {"spawned": 1, "started_in_background": 1, "completed": 1},
+                     "modelUsage": {"claude-opus-5-5": model_usage(3_100_000, 74_000, 162_000, 84)}},
+    said(PILOT_REMINDER_REPLY),
+    CLAUDE_RESULT | {"result": PILOT_REMINDER_REPLY, "num_turns": 1, "result_index": 2, "duration_ms": 6099,
+                     "total_cost_usd": 3.352826000000001,
+                     "subagent_stats": {"spawned": 1, "started_in_background": 1, "completed": 1},
+                     "modelUsage": {"claude-opus-5-5": model_usage(3_247_900, 75_585, 165_070, 88)}},
+]
 
 
-def claude_worker(run, reply=CLAUDE_RESULT, returncode=0):
-    """Make `claude -p` print its JSON result on stdout, as Claude Code does."""
+def stream(events) -> str:
+    """stream-json output: one JSON object per line."""
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def claude_worker(run, events=ONE_RESULT, returncode=0):
+    """Make `claude -p` print its stream-json events on stdout, as Claude Code does."""
     def subprocess_run(cmd, **kw):
         done = run(cmd, **kw)
         if cmd[:2] == ["claude", "-p"]:
-            kw["stdout"].write(json.dumps(reply))
+            kw["stdout"].write(stream(events))
             done.returncode = returncode
         return done
     return subprocess_run
@@ -584,13 +633,15 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
     flags = json.loads(cmd[cmd.index("--settings") + 1])
     assert flags["sandbox"] == {"filesystem": {"allowWrite": ["/tmp/uv-cache"]}}
     assert cmd[cmd.index("--name") + 1] == str(wt)
-    assert cmd[cmd.index("--output-format") + 1] == "json"
+    # stream-json prints every result of the run. json would print only the last.
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json" and "--verbose" in cmd
     assert (cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]) == ("opus", "xhigh")
     excluded = flags["claudeMdExcludes"]
     for guide in ("CLAUDE.md", "AGENTS.md", ".claude/rules/coordinator.md", "repo-wt/CLAUDE.md"):
         assert any(fnmatchcase(str(tmp_path / guide), pattern) for pattern in excluded), guide
     assert not any(fnmatchcase(str(wt / "CLAUDE.md"), pattern) for pattern in excluded)
 
+    assert (tmp_path / "repo-wt/logs/1.jsonl").read_text() == stream(ONE_RESULT)
     assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == "Changed workers/file.py."
     create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
     body = create[create.index("--body") + 1]
@@ -689,20 +740,56 @@ def test_codex_option_keeps_the_worker_codex_home_check(tmp_path, monkeypatch, c
     assert not calls
 
 
-@pytest.mark.parametrize(("returncode", "reply"), [
-    (1, CLAUDE_RESULT), (0, CLAUDE_RESULT | {"is_error": True, "subtype": "error_max_turns"}),
-])
-def test_failed_claude_run_publishes_nothing(tmp_path, monkeypatch, capsys, ready_claude_home, returncode, reply):
+FAILED_RESULT = CLAUDE_RESULT | {"is_error": True, "subtype": "error_max_turns"}
+
+
+@pytest.mark.parametrize(("returncode", "events"), [
+    (1, ONE_RESULT),
+    (0, [CLAUDE_INIT, FAILED_RESULT]),
+    (0, [*PILOT_RUN[:3], FAILED_RESULT | {"result_index": 1}, *PILOT_RUN[-2:]]),  # a later result succeeds
+    (0, [CLAUDE_INIT, said("Changed workers/file.py.")]),  # the output ends before any result
+], ids=["exit-1", "error-result", "error-in-the-middle", "no-result"])
+def test_failed_claude_run_publishes_nothing(tmp_path, monkeypatch, capsys, ready_claude_home, returncode, events):
     run, calls = fake()
-    monkeypatch.setattr(subprocess, "run", claude_worker(run, reply, returncode))
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, events, returncode))
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
     assert "#1:" in capsys.readouterr().out
     assert not any(c[:2] in (["git", "add"], ["git", "commit"], ["git", "push"], ["gh", "pr"]) for c in calls)
+    assert not (tmp_path / "repo-wt/logs/1.result.md").exists()
 
 
-def test_usage_line_marks_turns_counted_only_for_the_last_result(tmp_path):
-    raw, result = tmp_path / "1.json", tmp_path / "1.result.md"
-    raw.write_text(json.dumps(CLAUDE_RESULT | {"result_index": 2, "result": "Report."}))
-    line = run_workers.claude_result(raw, result, 90.0)
-    assert line.startswith("Worker usage: 1.5 min, 42 turns in the last of 3 results, 351,010 input tokens")
-    assert result.read_text() == "Report."
+PILOT_PR_REPORT = f"""## Worker report
+
+### Result 1 of 3
+
+{PILOT_REPORT}
+
+### Result 2 of 3
+
+{PILOT_SUBAGENT_REPLY}
+
+### Result 3 of 3
+
+{PILOT_REMINDER_REPLY}"""
+
+
+def test_run_with_several_results_keeps_every_report_and_whole_run_usage(tmp_path, monkeypatch, ready_claude_home):
+    run, calls = fake()
+    clock = iter([0.0, 1770.0])  # the pilot's 29.5 minutes
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, PILOT_RUN))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--pstack", "1", "1"]) == 0
+
+    logs = tmp_path / "repo-wt/logs"
+    assert (logs / "1.jsonl").read_text() == stream(PILOT_RUN)
+    assert (logs / "1.result.md").read_text() == PILOT_PR_REPORT.removeprefix("## Worker report\n\n")
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    # Turns add up over the results. Tokens, cost and subagents come from the last result, which covers the session.
+    assert create[create.index("--body") + 1] == f"""Closes #1.
+
+Worker: claude -p, pstack poteto-mode.
+
+Worker usage: 29.5 min, 34 turns in 3 results, 3,413,058 input tokens (3,247,900 cache reads), \
+75,585 output tokens, $3.35 estimated cost, 1 subagents.
+
+{PILOT_PR_REPORT}"""

@@ -7,7 +7,7 @@ import pytest
 import autopilot as ap
 import setup_claude_home
 from test_autopilot import SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home, runner_hubs, world
-from test_run_workers import hold_every_slot
+from test_run_workers import PILOT_RUN, hold_every_slot, stream
 from test_setup_claude_home import held_slots
 
 
@@ -134,6 +134,36 @@ def test_failed_claude_launch_is_a_failure(claude_world):
 def test_failed_claude_fix_publishes_nothing(claude_world):
     claude_world.checks = [check(conclusion="failure")]
     claude_world.worker_reply = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": ""}
+    claude_world.execute()
+    assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
+    assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
+    assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
+
+
+def claude_prints(world, monkeypatch, events):
+    """Make the world's Claude workers print these stream-json events."""
+    def run(cmd, **kw):
+        done = world.run(cmd, **kw)
+        if cmd[:2] == ["claude", "-p"] and "--json-schema" not in cmd:
+            done.stdout = stream(events)
+        return done
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_claude_fix_round_with_several_results_publishes(claude_world, monkeypatch):
+    claude_world.checks = [check(conclusion="failure")]
+    claude_prints(claude_world, monkeypatch, PILOT_RUN)
+    assert claude_world.execute() == 0
+    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
+
+
+@pytest.mark.parametrize("failed", [0, 1, 2])
+def test_claude_fix_round_with_any_failed_result_publishes_nothing(claude_world, monkeypatch, failed):
+    claude_world.checks = [check(conclusion="failure")]
+    results = [i for i, event in enumerate(PILOT_RUN) if event["type"] == "result"]
+    events = list(PILOT_RUN)
+    events[results[failed]] = events[results[failed]] | {"is_error": True, "subtype": "error_during_execution"}
+    claude_prints(claude_world, monkeypatch, events)
     claude_world.execute()
     assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
     assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
