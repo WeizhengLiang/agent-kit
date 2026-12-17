@@ -434,11 +434,29 @@ def test_setup_removes_no_skills_through_a_link_that_a_claude_command_planted(tm
     assert sorted(path.relative_to(outside).as_posix() for path in outside.rglob("*")) == listing
 
 
-def test_setup_removes_no_skills_from_another_folder_when_a_parent_of_the_home_is_replaced(tmp_path, monkeypatch):
+def test_setup_writes_no_rule_through_a_link_that_a_claude_command_planted(tmp_path, monkeypatch):
+    home, outside = tmp_path / "worker home", tmp_path / "outside"
+    outside.mkdir()
+    fake = fake_setup(tmp_path, monkeypatch, home)
+
+    def run(cmd, **kw):
+        if cmd[1:3] == ["plugin", "install"]:
+            (home / setup.RULE.parent).symlink_to(outside)
+        return fake(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(OSError):
+        setup.prepare(PSTACK_STACK | {"worker_claude_home": str(home)})
+    assert list(outside.iterdir()) == []
+
+
+def test_setup_works_only_in_the_opened_home_when_a_parent_of_the_home_is_replaced(tmp_path, monkeypatch):
     """A claude command replaces the home's parent with a link to another folder until the next command runs."""
     parent, moved, other = tmp_path / "parent", tmp_path / "moved parent", tmp_path / "other"
     home = parent / "worker home"
-    listing = outside_skills(other / home.name / "skills")
+    away = other / home.name
+    outside_skills(away / "skills")
+    listing = sorted(path.relative_to(away).as_posix() for path in away.rglob("*"))
+    stack = PSTACK_STACK | {"worker_claude_home": str(home)}
     fake = fake_setup(tmp_path, monkeypatch, home)
 
     def run(cmd, **kw):
@@ -451,9 +469,9 @@ def test_setup_removes_no_skills_from_another_folder_when_a_parent_of_the_home_i
             parent.symlink_to(other)
         return result
     monkeypatch.setattr(subprocess, "run", run)
-    assert setup.prepare(PSTACK_STACK | {"worker_claude_home": str(home)}) == home
-    outside = other / home.name / "skills"
-    assert sorted(path.relative_to(outside).as_posix() for path in outside.rglob("*")) == listing
+    assert setup.prepare(stack) == home
+    assert sorted(path.relative_to(away).as_posix() for path in away.rglob("*")) == listing
+    assert setup.check_files(home, stack) == []
 
 
 def test_setup_removes_only_the_exact_skill_folder_names(tmp_path, monkeypatch):

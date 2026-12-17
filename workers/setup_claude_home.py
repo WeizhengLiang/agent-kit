@@ -16,9 +16,8 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import sleep
 
 if __package__:
@@ -148,9 +147,9 @@ def check_plugins(home: Path, version: str, deadline: float = math.inf) -> list[
 
 
 @contextmanager
-def opened(home: Path):
-    """Yield a descriptor of the home. Work relative to it stays in this folder when a parent folder is replaced."""
-    fd = os.open(home, REAL_FOLDER)
+def opened(path: Path, folder: int | None = None):
+    """Yield a descriptor of a real folder. Work relative to it stays in this folder when a parent folder is replaced."""
+    fd = os.open(path, REAL_FOLDER, dir_fd=folder)
     try:
         yield fd
     finally:
@@ -271,13 +270,17 @@ def slot():
         sleep(SLOT_POLL_S)
 
 
-def write_atomic(path: Path, content: bytes) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as tmp:
-        staged = Path(tmp) / path.name
-        staged.write_bytes(content)
-        staged.chmod(0o600)
-        staged.replace(path)
+def write_atomic(folder: int, name: str, content: bytes) -> None:
+    """Replace the file name in the folder that this descriptor holds in one step."""
+    staged = f".{name}.{os.urandom(8).hex()}"
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(content)
+        os.replace(staged, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except BaseException:
+        os.unlink(staged, dir_fd=folder)
+        raise
 
 
 def prepare(stack: dict) -> Path:
@@ -289,7 +292,7 @@ def prepare(stack: dict) -> Path:
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A claude command can replace the home or a parent folder after worker_home() checked them.
-    # The skill removal works in the home that this descriptor holds.
+    # The writes and the skill removal work in the home that this descriptor holds.
     with opened(home) as home_fd:
         markets = {m["name"]: m for m in json.loads(claude_cli(home, "plugin", "marketplace", "list", "--json"))}
         previous = markets.get(MARKETPLACE)
@@ -305,8 +308,11 @@ def prepare(stack: dict) -> Path:
             raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
         claude_cli(home, "plugin", "install", PSTACK, "--json")
         # With the policy in place, Claude Code no longer enables the claude.ai plugins that an earlier run synced.
-        write_atomic(home / RULE, TEMPLATE.read_bytes())
-        write_atomic(home / "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
+        with suppress(FileExistsError):
+            os.mkdir(RULE.parent, 0o700, dir_fd=home_fd)
+        with opened(RULE.parent, home_fd) as rules:
+            write_atomic(rules, RULE.name, TEMPLATE.read_bytes())
+        write_atomic(home_fd, "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
         # check_plugins checks the skills path again, so it runs only when the skills pass.
         problems = check_skills(home, home_fd, remove=(SYNCED_SKILLS, TRASH)) or check_plugins(home, version)
     if problems:
