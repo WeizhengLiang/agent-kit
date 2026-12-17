@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import functools
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approve
 import autopilot_job
 from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
+import issue_check
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
@@ -108,16 +110,18 @@ class Queue:
                 if opened.is_file():
                     self.opened[n] = int(opened.read_text(encoding="utf-8"))
                 approval, rereview = Path(scratch.name) / "approval", Path(scratch.name) / "rereview"
-                # An item that ended before it reported leaves the PR's approval and re-review guard as they were.
-                # Until a merge step finds that the approval does not cover the head, the approval alone keeps a
-                # review waiting for the required check.
-                if job.pr and rereview.is_file():
+                # An item that ended before it reported leaves the PR's approval and re-review guard as they were. So
+                # does one that ended while it wrote the rereview marker, which it writes last: only a whole "0" or
+                # "1" reports. Until a merge step finds that the approval does not cover the head, the approval alone
+                # keeps a review waiting for the required check.
+                marker = rereview.read_text(encoding="utf-8") if rereview.is_file() else ""
+                if job.pr and marker in {"0", "1"}:
                     if approval.is_file():
                         self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
                                                             job.issue["number"], job.issue["body"])
                     else:
                         self.approvals.pop(job.pr["number"], None)
-                    if rereview.read_text(encoding="utf-8") == "1":
+                    if marker == "1":
                         self.rereviews.add(job.pr["number"])
                     else:
                         self.rereviews.discard(job.pr["number"])
@@ -134,31 +138,63 @@ class Queue:
             scratch.cleanup()
 
     def launch_worktrees(self, remote, prs, loose):
-        """Sort launch worktrees, as (branch, issue), whose issue has no running item, failed launch or known open PR.
+        """Sort launch worktrees, as (branch, issue, HEAD), whose issue has no running item, failed launch or known
+        open PR.
 
         A worker runs in its worktree until the launch pushes the branch with git push -u. That records the branch it
-        pushed to, whatever branches the remote's fetch refspec maps. The PR from the branch then keeps the issue's
-        paths until GitHub shows it closed, also before GitHub lists it or links it to the issue. Return the issues
-        whose worker runs, and the others that keep their paths, each with its open PR, or None while GitHub shows no
-        PR from the branch.
+        pushed to, whatever branches the remote's fetch refspec maps. The record outlives a branch that cleanup
+        deletes, so a launch in progress that claims the issue, or a worker process in its worktree, also shows a
+        worker that runs. The PR from the branch then keeps the issue's paths until GitHub shows it closed, also before
+        GitHub lists it or links it to the issue. A new launch can reuse the branch name of a closed PR, so a closed PR
+        ends the reservation only if it published the worktree's HEAD. Return the issues whose worker runs, and the
+        others that keep their paths, each with its open PR, or None while GitHub shows no PR from the branch.
         """
         heads = {p["headRefName"]: p["number"] for p in prs if not p["isCrossRepository"]}
         merges = run(["git", "config", "--get-regexp", r"^branch\..*\.merge$"],
                      cwd=self.repo, check=False).stdout  # which exits 1 if no branch has one
         pushed = {b for b, ref in re.findall(r"(?m)^branch\.(.+)\.merge refs/heads/(.+)$", merges) if b == ref}
+        live = functools.cache(lambda: self.live_issues(remote))
         working, kept = set(), {}
-        for branch, n in loose:
+        for branch, n, head in loose:
             if branch in heads:
                 kept[n] = heads[branch]
-            elif branch not in pushed:
+            elif branch not in pushed or n in live():
                 working.add(n)
             else:
                 found = [p for p in gh(self.repo, "pr", "list", "--repo", remote, "--head", branch, "--state", "all",
-                                       "--limit", LIST_LIMIT, "--json", "number,state,isCrossRepository")
+                                       "--limit", LIST_LIMIT, "--json", "number,state,headRefOid,isCrossRepository")
                          if not p["isCrossRepository"]]
-                if not found or any(p["state"] == "OPEN" for p in found):
+                if any(p["state"] == "OPEN" for p in found) or not any(
+                        self.published(remote, head, p["headRefOid"]) for p in found):
                     kept[n] = kept.get(n) or next((p["number"] for p in found if p["state"] == "OPEN"), None)
         return working, kept
+
+    def live_issues(self, remote):
+        """The issues that a launch in progress of run_workers.py claims, or whose worker process ps shows."""
+        folder = launcher.launch_folder(Path(self.repo))
+        with launcher.launch_lock(folder, preview=True):  # a launch writes its claim under the lock
+            claimed = {n for n, _, _, pr in launcher.reservations(folder, None, clean=False) if pr is None}
+        return claimed | issue_check.running_issues(remote)
+
+    def published(self, remote, local, head):
+        """Whether a PR head contains local, the HEAD of the launch's worktree, as cleanup_worktrees.py checks before
+        it removes the worktree. Autopilot's fix rounds and branch updates advance the head past it, also outside this
+        clone."""
+        if local == head:
+            return True
+        if not local:
+            return False
+        ancestor = run(["git", "merge-base", "--is-ancestor", local, head], cwd=self.repo, check=False)
+        if ancestor.returncode in (0, 1):
+            return ancestor.returncode == 0
+        try:
+            compared = run(["gh", "api", f"repos/{remote}/compare/{local}...{head}", "--jq", ".status"],
+                           cwd=self.repo).stdout
+        except subprocess.CalledProcessError:
+            # GitHub cannot compare a commit that it lacks, such as one that the launch did not push. The worktree
+            # keeps its paths, also when GitHub's error passes: a later poll asks again.
+            return False
+        return compared.strip() in {"ahead", "identical"}
 
     def tick(self):
         if not self.identity:
@@ -191,11 +227,12 @@ class Queue:
             number in shown or gh(self.repo, "pr", "view", str(number), "--repo", remote,
                                   "--json", "state")["state"] == "OPEN")}
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
-        branches = [(b, int(n)) for b, n in re.findall(r"(?m)^branch refs/heads/((\d+)-.*)$", worktrees)]
-        existing = {n for _, n in branches}
+        branches = [(b, int(n), head) for head, b, n in  # git lists a worktree's HEAD right before its branch
+                    re.findall(r"(?m)^(?:HEAD (\S+)\n)?branch refs/heads/((\d+)-.*)$", worktrees)]
+        existing = {n for _, n, _ in branches}
         retained = existing & self.failed_launches
         bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
-        loose = [(b, n) for b, n in branches
+        loose = [(b, n, head) for b, n, head in branches
                  if n in issues and n not in bodies.keys() | linked | retained | self.opened.keys()]
         working, kept = self.launch_worktrees(remote, prs, loose) if loose else (set(), {})
         # Workers take capacity: running jobs, and worktrees of launches whose worker runs.
@@ -205,8 +242,14 @@ class Queue:
         held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])} | kept.keys()
         unlinked = {**{n: number for n, number in kept.items() if number}, **self.opened}
 
-        def reservations(numbers):
-            return [p for n in sorted(numbers) for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
+        def reservations(numbers, current=()):
+            """The paths of the body that each issue's running job started from, or else of its current body. An issue
+            in current reserves both: the owner can edit its Allowed paths while its open PR's job runs."""
+            def scopes(n):
+                if n not in bodies:
+                    return [issues[n]["body"]]
+                return dict.fromkeys([bodies[n], issues[n]["body"]]) if n in current else [bodies[n]]
+            return list(dict.fromkeys(p for n in sorted(numbers) for body in scopes(n) for p in reserved(n, body)))
 
         # Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
         # A step that runs goes first, then the PRs that can take a step this tick, lowest number first. A PR that
@@ -355,7 +398,7 @@ class Queue:
         for job, reason in handoffs:
             schedule(job, reason)
 
-        paths[:] = reservations(occupied | held)  # also the PRs that are not in line or listed yet
+        paths[:] = reservations(occupied | held, held)  # also the PRs that are not in line or listed yet
         states = {str(n): i["state"] for n, i in issues.items()}
         for n, issue in sorted(issues.items()):
             if "autopilot" not in tags(issue):
