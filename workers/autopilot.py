@@ -22,7 +22,7 @@ from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approve
                               remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
-from autopilot_merge import MERGE_WAIT_S, TIMEOUTS, succeeded, unsuccessful
+from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
@@ -105,14 +105,16 @@ class Queue:
                 opened = Path(scratch.name) / "opened"
                 if opened.is_file():
                     self.opened[n] = int(opened.read_text(encoding="utf-8"))
-                approval = Path(scratch.name) / "approval"
-                if approval.is_file():
-                    self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
-                                                        job.issue["number"], job.issue["body"])
-                elif job.pr:
-                    self.approvals.pop(job.pr["number"], None)
-                rereview = Path(scratch.name) / "rereview"
-                if job.pr and rereview.is_file():  # an item that ended before it reported keeps the guard
+                approval, rereview = Path(scratch.name) / "approval", Path(scratch.name) / "rereview"
+                # An item that ended before it reported leaves the PR's approval and re-review guard as they were.
+                # Until a merge step finds that the approval does not cover the head, the approval alone keeps a
+                # review waiting for the required check.
+                if job.pr and rereview.is_file():
+                    if approval.is_file():
+                        self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
+                                                            job.issue["number"], job.issue["body"])
+                    else:
+                        self.approvals.pop(job.pr["number"], None)
                     if rereview.read_text(encoding="utf-8") == "1":
                         self.rereviews.add(job.pr["number"])
                     else:
@@ -251,13 +253,14 @@ class Queue:
                 passed = succeeded(job.checks, job.required_check)
                 # merge_pr refuses a required check that ended without success, such as a skipped one, until the
                 # owner reruns it. An update of a branch that is behind runs it again. GitHub can show BEHIND for a
-                # while after the head got main's tip, so ask Git, as a refused merge does.
+                # while after the head got main's tip, so ask GitHub's comparison of the branches, as gh pr
+                # update-branch does. The owner's checkout can lack the head, or have a shallow history.
                 if resume and behind and not passed:
                     try:
-                        behind = not job.contains(self.repo, pr["headRefOid"], job.main_tip())
-                    except TIMEOUTS as exc:  # a later poll asks again, and the other items go on
-                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip ran out of time: "
-                                           f"{detail(exc)}")
+                        behind = gh(self.repo, "api", f"repos/{remote}/compare/main...{pr['headRefOid']}",
+                                    "--jq", ".behind_by") != 0
+                    except ERRORS as exc:  # a later poll asks again, and the other items go on
+                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
                         active = True
                         continue
                 # A head that an approval does not cover is reviewed only once that check passed, even after the

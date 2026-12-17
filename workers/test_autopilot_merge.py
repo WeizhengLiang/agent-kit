@@ -428,9 +428,12 @@ def test_fork_merge_wait_on_a_new_base_that_it_lacks_is_not_a_failure(world, mon
     assert len(world.prompts) == 1 and pull["state"] == "OPEN"
 
 
-def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rerun(world, monkeypatch):
+@pytest.mark.parametrize("checkout", ["complete", "shallow"])
+def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rerun(world, monkeypatch, checkout):
     """GitHub skipped the approved head's required check, so the merge stopped. GitHub showed the head BEHIND although
-    it had main's tip, and gh pr update-branch found it up to date. Only the owner's rerun lets the approval merge."""
+    it had main's tip, and gh pr update-branch found it up to date. Only the owner's rerun lets the approval merge.
+    Review of PR #103: the owner's checkout can be shallow, with the head as a boundary whose parents it lacks, so
+    Git there finds no main's tip in the head."""
     pull = world.prs[0]
     world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
     def stale_behind():
@@ -443,6 +446,10 @@ def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rer
         if cmd[:3] == ["gh", "pr", "update-branch"] and pull["mergeStateStatus"] == "BEHIND":
             world.calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "✓ PR branch already up-to-date", "")
+        if checkout == "shallow" and cmd[1:3] == ["merge-base", "--is-ancestor"] and (
+                Path(kw["cwd"]).resolve() == world.repo.resolve()):
+            world.calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, "", "")
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute() == 0
@@ -576,10 +583,11 @@ def test_timeout_reading_mains_tip_for_a_comparison_keeps_the_approval(world, mo
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
-def test_timeout_reading_mains_tip_in_the_queue_defers_only_its_pr(world, monkeypatch):
+@pytest.mark.parametrize("failure", ["timeout", "refused"])
+def test_failed_comparison_with_main_in_the_queue_defers_only_its_pr(world, monkeypatch, failure):
     """Review of PR #103: GitHub skipped the approved head's required check, so the merge stopped. Then main moved,
-    and on three polls the queue ran out of time reading main's tip to learn whether the head has it. Another PR was
-    ready for review."""
+    and on three polls the queue's question whether the head has main's tip ran out of time, or GitHub refused it.
+    Another PR was ready for review."""
     pull = world.prs[0]
     world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
     first_worker = ap.worker
@@ -592,11 +600,13 @@ def test_timeout_reading_mains_tip_in_the_queue_defers_only_its_pr(world, monkey
         world.prs.append(pr(21, 2))
         return code
     monkeypatch.setattr(ap, "worker", worker)
-    timed_out, started = [], []
+    failed, started = [], []
     def run(cmd, **kw):
-        if cmd[:2] == ["git", "ls-remote"] and len(world.prs) > 1 and len(timed_out) < 3:
-            timed_out.append(world.clock)
-            raise subprocess.TimeoutExpired(cmd, 60)
+        if cmd[:2] == ["gh", "api"] and "/compare/" in cmd[2] and len(world.prs) > 1 and len(failed) < 3:
+            failed.append(world.clock)
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 60)
+            raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 404: No commit found for SHA")
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
     def start(job, scratch):
@@ -607,8 +617,9 @@ def test_timeout_reading_mains_tip_in_the_queue_defers_only_its_pr(world, monkey
         return SimpleNamespace(poll=lambda: 0)
     assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
     rows = world.rows()
-    assert len(timed_out) == 3 and (timed_out[0], "pr#21", "review") in started
-    assert sum(r[1] == "pr#20" and r[2] == "wait" and "ran out of time" in r[3] for r in rows) == 3
+    assert len(failed) == 3 and (failed[0], "pr#21", "review") in started
+    assert sum(r[1] == "pr#20" and r[2] == "wait" and f"whether {HEAD} has main's tip failed" in r[3]
+               for r in rows) == 3
     assert not any(r[2] == "failure" for r in rows)
     assert any(r[2] == "merge" and r[3] == f"kept approval of {HEAD}; behind main" for r in rows)
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT

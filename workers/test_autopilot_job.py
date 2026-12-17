@@ -249,6 +249,57 @@ def test_update_process_that_ends_before_its_item_keeps_a_deferred_review_waitin
     assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
+def test_merge_process_that_ends_before_its_item_keeps_the_approval_as_the_check_guard(world, monkeypatch):
+    """Review of PR #103: GitHub skipped the approved head's required check, so the merge stopped. The author pushed
+    beyond the review, and GitHub skipped the required check on the push too, so the kept approval waited. Then main
+    moved, and the process of the next merge try ended before it ran the item. GitHub skipped the required check on
+    the update of the push. Only the owner's rerun lets the review start."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    pushed, ended, updated, reviews = [], [], [], []
+    def required(conclusion):
+        head = pull["headRefOid"]
+        world.checks = [check(head=head, name="lint"), check(head=head, name=REQUIRED, conclusion=conclusion)]
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        pushed.append(world.clock)
+        world.advance_head(SECOND_COMMIT)
+        world.unreviewed = [b"src/extra"]
+        required("skipped")
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    def start(job, scratch):
+        if job.action == "merge" and not ended:
+            ended.append(world.clock)
+            return SimpleNamespace(poll=lambda: 1)  # the process exits before it runs the item
+        return inline_job(job, scratch)
+    def run(cmd, **kw):
+        if pushed and world.clock >= pushed[0] + 2 and MAIN not in world.mains:  # once the queue waited on the push
+            world.mains.append(MAIN)
+            pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        if updated and world.clock >= updated[0] + 30:
+            required("success")  # the owner reruns the required check
+        if cmd[0] == "codex":
+            reviews.append([(c["head_sha"], c["name"], c["conclusion"]) for c in world.checks])
+        result = world.run(cmd, **kw)
+        if not updated and cmd[:3] == ["gh", "pr", "update-branch"] and pull["headRefOid"] == COMMIT:
+            updated.append(world.clock)
+            required("skipped")
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    rows = world.rows()
+    waits = [r for r in rows if r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3]]
+    assert any(f"kept approval of {HEAD}" in r[3] for r in waits)
+    assert ended and updated and ended[0] < updated[0]
+    assert any(r[2] == "unreviewed" and "src/extra" in r[3] for r in rows)
+    assert any("approval does not cover the head" in r[3] for r in waits)
+    assert len(reviews) == 2 and (COMMIT, REQUIRED, "success") in reviews[1]
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
 def test_fallback_review_reads_the_checks_again_once_it_has_a_reviewer_slot(world, monkeypatch):
     """GitHub skipped the approved head's required check, so the merge stopped. The author pushed beyond the review,
     and the required check passed on the push. The owner reran it while the review of the push waited for a reviewer
