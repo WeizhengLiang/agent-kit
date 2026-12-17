@@ -142,12 +142,18 @@ def test_skipped_text_line_count_counts_newlines_without_splitting(monkeypatch, 
         return subprocess.CompletedProcess(cmd, 0, out, b"")
     monkeypatch.setattr(autopilot_review, "run", run)
 
-    tracemalloc.start()
+    # Measure only what review_diff adds, and leave tracing on if -X tracemalloc started it.
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
     try:
         prompt = autopilot_review.review_diff(tmp_path)
-        peak = tracemalloc.get_traced_memory()[1]
+        peak = tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
 
     assert f"File size {len(content):,} bytes, line count {lines:,}." in prompt
     assert as_before == (lines == len(content.splitlines()))
