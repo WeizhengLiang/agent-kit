@@ -1,8 +1,9 @@
 """Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
+import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from autopilot_github import run, tags
+from autopilot_github import remaining, run, tags
 from new_hub import FIX_LABELS
 import run_workers as launcher
 
@@ -65,12 +66,20 @@ class FixSteps:
             fds = slot.enter_context(engine.slot())
             env = launcher.worker_env(scratch / "gh", self.engine)  # the home can change during the wait
             with self.fix_round() as label:
+                output = scratch / "fix.jsonl"
                 try:
-                    done = run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
+                    if engine.json:
+                        # The stream holds every tool output, so it goes to a file that is read line by line.
+                        with output.open("w", encoding="utf-8") as out:
+                            subprocess.run(cmd, cwd=wt, env=env, input=prompt, stdout=out, stderr=subprocess.PIPE,
+                                           text=True, check=True, timeout=min(launcher.TIMEOUT_S, remaining()),
+                                           pass_fds=fds)
+                    else:
+                        run(cmd, cwd=wt, env=env, input=prompt, timeout=launcher.TIMEOUT_S, pass_fds=fds)
                 finally:
                     slot.close()
                 if engine.json:
-                    launcher.claude_report(done.stdout)
+                    launcher.claude_report(output)
                 self.live()
                 branch = self.pr["headRefName"]
                 if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (

@@ -68,8 +68,11 @@ def fake(state: str = "OPEN", bodies: dict[int, str] | None = None):
             out = b"workers/file.py\0" if kw["cwd"].name.startswith("1-") else b"hooks/file.py\0"
         else:
             out = ""
+        if cmd[:3] == ["gh", "pr", "create"]:
+            run.bodies.append(kw["input"] if "--body-file" in cmd else cmd[cmd.index("--body") + 1])
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
+    run.bodies = []  # each PR body, from --body or from stdin
     return run, calls
 
 
@@ -180,6 +183,33 @@ def test_codex_log_and_pr_name_the_model_of_the_run(tmp_path, monkeypatch):
     body = create[create.index("--body") + 1]
     assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
         "Worker usage: 12.5 min, model test-model."]
+
+
+def test_codex_report_reaches_the_pr_unchanged(tmp_path, monkeypatch):
+    """Only Claude reports are shortened to fit, and only Claude bodies go to stdin."""
+    report = "€" * 70_000  # more than GitHub takes, which gh then reports as for any long body
+    run, calls = fake()
+
+    def codex(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            Path(cmd[cmd.index("-o") + 1]).write_text(report, encoding="utf-8")
+        return run(cmd, **kw)
+
+    clock = iter([100.0, 850.0])
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", codex)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 0
+    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
+    assert "--body-file" not in create
+    assert create[create.index("--body") + 1] == f"""Closes #1.
+
+Worker: codex exec.
+
+Worker usage: 12.5 min, model test-model.
+
+## Worker report
+
+{report}"""
 
 
 def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
@@ -678,7 +708,9 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
     assert (tmp_path / "repo-wt/logs/1.jsonl").read_text() == stream(ONE_RESULT)
     assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == "Changed workers/file.py."
     create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
-    body = create[create.index("--body") + 1]
+    # One argument can hold only 128 KiB on Linux, and a body at GitHub's limit can be 256 KiB of UTF-8.
+    assert create[create.index("--body-file") + 1] == "-" and "--body" not in create
+    body = body_of(run)
     assert "Worker: claude -p, pstack poteto-mode." in body and body.endswith("Changed workers/file.py.")
     assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
         "Worker usage: 12.5 min, 42 turns, 351,010 input tokens (300,000 cache reads), 2,020 output tokens, "
@@ -833,9 +865,8 @@ def test_run_with_several_results_keeps_every_report_and_whole_run_usage(tmp_pat
     logs = tmp_path / "repo-wt/logs"
     assert (logs / "1.jsonl").read_text() == stream(PILOT_RUN)
     assert (logs / "1.result.md").read_text() == PILOT_PR_REPORT.removeprefix("## Worker report\n\n")
-    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
     # Turns add up over the results. Tokens, cost and subagents come from the last result, which covers the session.
-    assert create[create.index("--body") + 1] == f"""Closes #1.
+    assert body_of(run) == f"""Closes #1.
 
 Worker: claude -p, pstack poteto-mode.
 
@@ -861,9 +892,7 @@ def test_unicode_line_separators_in_the_stream_do_not_stop_a_run(tmp_path, monke
     monkeypatch.setattr(subprocess, "run", claude_worker(run, SEPARATED_RUN))
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
     assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == f"Changed workers/file.py.{SEPARATORS}Done."
-    assert body_of(calls).endswith(f"Changed workers/file.py.{SEPARATORS}Done.")
-    # Autopilot fix rounds parse the captured output with the same parser.
-    assert run_workers.claude_report(stream(SEPARATED_RUN)) == [SEPARATED_RUN[-1]]
+    assert body_of(run).endswith(f"Changed workers/file.py.{SEPARATORS}Done.")
 
 
 def long_run(lines: int, size: int) -> list[dict]:
@@ -889,13 +918,12 @@ def test_parsing_a_long_stream_holds_one_line_at_a_time(tmp_path):
     # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
     assert peak_bytes(lambda: run_workers.claude_result(raw, result, 60.0)) < 4 * 2 ** 20
     assert result.read_text() == CLAUDE_RESULT["result"]
-    # Autopilot captures the output. Parsing it adds about one line, not another copy of the output.
-    assert peak_bytes(lambda: run_workers.claude_report(text)) < 4 * 2 ** 20
 
 
-def body_of(calls) -> str:
-    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
-    return create[create.index("--body") + 1]
+def body_of(run) -> str:
+    """The body of the one PR that the fake run created."""
+    [body] = run.bodies
+    return body
 
 
 def test_pr_body_shows_the_longest_result_and_the_last_when_all_are_too_long(tmp_path, monkeypatch,
@@ -908,8 +936,8 @@ def test_pr_body_shows_the_longest_result_and_the_last_when_all_are_too_long(tmp
 
     saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
     assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
-    body = body_of(calls)
-    assert len(body.encode()) <= run_workers.PR_BODY_MAX
+    body = body_of(run)
+    assert len(body) <= run_workers.PR_BODY_MAX
     assert body.endswith(f"""## Worker report
 
 ### Result 2 of 3
@@ -925,16 +953,27 @@ SHORTENED = "\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/1
 
 
 @pytest.mark.parametrize(("texts", "start"), [
-    (["€" * 30_000], ""),  # 90,000 UTF-8 bytes in one result
-    (["short report", "€" * 30_000, "reply to a reminder"], "### Result 2 of 3\n\n"),
+    (["€" * 70_000], ""),
+    (["short report", "€" * 70_000, "reply to a reminder"], "### Result 2 of 3\n\n"),
 ], ids=["one-result", "longest-of-three"])
 def test_pr_body_cuts_a_report_that_alone_is_too_long(texts, start):
     head = "Closes #1.\n\n## Worker report\n\n"
     body = run_workers.pr_body(head, texts, "logs/1.result.md")
-    # The cut keeps whole characters: each € is 3 UTF-8 bytes.
-    fits = (run_workers.PR_BODY_MAX - len((head + start + SHORTENED).encode())) // 3
+    fits = run_workers.PR_BODY_MAX - len(head + start + SHORTENED)
     assert body == head + start + "€" * fits + SHORTENED
-    assert run_workers.PR_BODY_MAX - 3 < len(body.encode()) <= run_workers.PR_BODY_MAX
+    assert len(body) == run_workers.PR_BODY_MAX
+
+
+def test_pr_body_counts_characters_not_bytes(tmp_path, monkeypatch, ready_claude_home):
+    """GitHub limits a PR body to 65,536 characters. These results take 75,000 UTF-8 bytes but fit."""
+    texts = ["漢" * 12_000, "字" * 13_000, "That reminder asked for nothing new."]
+    events = [CLAUDE_INIT, *(CLAUDE_RESULT | {"result": text, "result_index": i} for i, text in enumerate(texts))]
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, events))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
+    assert body_of(run).endswith(f"## Worker report\n\n{saved}")
+    assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
 
 
 def test_pr_body_keeps_a_report_that_fits_unchanged():

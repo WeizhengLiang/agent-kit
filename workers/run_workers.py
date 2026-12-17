@@ -60,8 +60,7 @@ Issue #{n}: {title}
 {body}
 """
 TIMEOUT_S = 3 * 60 * 60
-# GitHub refuses a longer PR body. Its UTF-8 bytes are never fewer than the characters GitHub counts.
-PR_BODY_MAX = 65_536
+PR_BODY_MAX = 65_536  # GitHub refuses a PR body of more characters
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 # Instruction files Claude Code loads from every folder above its working directory.
 INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/rules/**")
@@ -165,23 +164,23 @@ def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
     return ENGINES[engine].pstack + text if pstack else text
 
 
-def claude_report(output: str | Iterable[str]) -> list[dict]:
-    """Return the results among the stream-json lines that `claude -p` prints, in order.
+def claude_report(path: Path) -> list[dict]:
+    """Return the results among the stream-json lines that `claude -p` printed to path, in order.
 
-    Take the captured output, or its file opened with newline="\\n". A line ends only at "\\n": a JSON string
-    can hold U+2028, U+0085 and other characters where str.splitlines() also ends one. The other events
-    can hold whole tool outputs, so read one line at a time and keep only the results.
+    The other events can hold whole tool outputs, so read one line at a time and keep only the results.
+    A line ends only at "\\n": a JSON string can hold U+2028, U+0085 and other characters where
+    str.splitlines() also ends one.
 
     Raise ValueError unless there is a result and every result succeeded. Claude can exit 0 with is_error
     set, for example after its turn limit, so the exit status alone does not show success.
     """
-    lines = (line.group() for line in re.finditer(r"[^\n]+", output)) if isinstance(output, str) else output
     results = []
-    for line in lines:
-        if not line.isspace():
-            event = json.loads(line)
-            if isinstance(event, dict) and event.get("type") == "result":
-                results.append(event)
+    with path.open(encoding="utf-8", newline="\n") as lines:
+        for line in lines:
+            if not line.isspace():
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("type") == "result":
+                    results.append(event)
     if not results or any(r.get("is_error") or not isinstance(r.get("result"), str) for r in results):
         raise ValueError("claude returned no successful result")
     return results
@@ -201,13 +200,12 @@ def pr_body(head: str, texts: list[str], saved: str) -> str:
     they still do not fit, and add a note that `saved` holds the whole report.
     """
     report = worker_report(texts, range(len(texts)))
-    if len((head + report).encode()) <= PR_BODY_MAX:
+    if len(head + report) <= PR_BODY_MAX:
         return head + report
     longest = max(range(len(texts)), key=lambda i: len(texts[i].strip()))
     report = worker_report(texts, sorted({longest, len(texts) - 1}))
     note = f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's {saved} holds the whole report.)"
-    room = PR_BODY_MAX - len((head + note).encode())
-    return head + report.encode()[:room].decode(errors="ignore") + note
+    return head + report[:PR_BODY_MAX - len(head + note)] + note
 
 
 def claude_result(raw: Path, result: Path, seconds: float) -> tuple[list[str], str]:
@@ -218,8 +216,7 @@ def claude_result(raw: Path, result: Path, seconds: float) -> tuple[list[str], s
     so the line takes those from the last result, adds up the turns, and takes the run's wall time.
     """
     try:
-        with raw.open(encoding="utf-8", newline="\n") as lines:
-            results = claude_report(lines)
+        results = claude_report(raw)
     except ValueError as exc:
         raise ValueError(f"{exc}, see {raw}") from exc
     texts = [r["result"] for r in results]
@@ -403,7 +400,6 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if spec.json:
         texts, usage = claude_result(raw, result, seconds)
     else:
-        texts = [result.read_text(encoding="utf-8") if result.exists() else "(no report)"]
         usage = f"Worker usage: {seconds / 60:.1f} min, model {model}."
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
@@ -423,9 +419,15 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if allowed:
         _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
-    body = pr_body(f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n", texts, f"logs/{result.name}")
-    pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body", body],
-             cwd=wt, check=True).stdout.strip()
+    head = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n"
+    create = ["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"]]
+    if spec.json:
+        # A body at GitHub's character limit can pass the size limit of one command-line argument.
+        body = pr_body(head, texts, f"logs/{result.name}")
+        pr = run([*create, "--body-file", "-"], input=body, cwd=wt, check=True).stdout.strip()
+    else:
+        report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
+        pr = run([*create, "--body", head + report], cwd=wt, check=True).stdout.strip()
     return f"#{n}: {pr}"
 
 
