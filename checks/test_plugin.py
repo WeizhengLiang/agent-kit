@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -95,7 +96,8 @@ else:
 
 MUTATING = (["repo", "create"], ["repo", "edit"], ["label", "create"], ["plugin", "install"], ["plugin", "add"],
             ["plugin", "marketplace", "add"], ["plugin", "marketplace", "remove"], ["debug", "models"])
-PINS = {row["tool"]: row["version"] for row in tomllib.loads((KIT / "stack.toml").read_text())["row"]}
+ROWS = {row["tool"]: row for row in tomllib.loads((KIT / "stack.toml").read_text())["row"]}
+PINS = {tool: row["version"] for tool, row in ROWS.items()}
 
 
 def test_marketplace_lists_a_plugin_that_holds_only_setup():
@@ -461,6 +463,67 @@ def test_an_https_login_without_the_workflow_scope_is_refreshed_before_setup_cre
     done = setup()
     assert done.returncode == 0, done.stdout + done.stderr
     assert ["repo", "create", "team/product", "--public"] in calls(tmp_path)
+
+
+def gh_scope_probe_answers(tmp_path, code, out="", err=""):
+    """Make `gh auth status --json`, the scope probe, answer with this exit code and output. Every other gh call
+    goes to the offline gh, and `restore()` puts the offline gh back on PATH."""
+    gh, offline = tmp_path / "bin/gh", tmp_path / "offline-gh"
+    gh.rename(offline)
+    gh.write_text(f'''#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:3] == ["auth", "status"] and "--json" in sys.argv:
+    sys.stdout.write({out!r})
+    sys.stderr.write({err!r})
+    sys.exit({code})
+os.execv({str(offline)!r}, sys.argv)
+''')
+    gh.chmod(0o755)
+    return partial(offline.replace, gh)
+
+
+# What gh 2.104.0 prints for a flag it does not know, shortened: the error, then the command's help.
+UNKNOWN_FLAG = "unknown flag: {flag}\n\nDisplay active account and authentication state on each known GitHub host.\n" \
+               "\nUSAGE\n  gh auth status [flags]\n"
+
+
+@pytest.mark.parametrize("flag", ["--json", "--active"])
+def test_a_gh_too_old_for_the_scope_probe_is_updated_before_any_refresh(tmp_path, flag):
+    """No `gh auth refresh` adds a flag to an older gh, so setup asks for the pinned gh first. Then the pinned gh
+    shows the workflow scope missing, and setup asks for the refresh."""
+    home, setup = make_scratch(tmp_path)
+    gh_state(tmp_path, login=True, version="2.40.0", protocol="https", scopes="gist, read:org, repo")
+    restore = gh_scope_probe_answers(tmp_path, 1, err=UNKNOWN_FLAG.format(flag=flag))
+    blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product",
+                    "--visibility", "public")
+    lines = panel(blocked)
+    assert blocked.returncode == 1 and lines["gh login"] == "done"
+    assert lines[f"gh {PINS['gh']}"] == lines["gh workflow scope"] == "missing"
+    assert next_step(blocked) == (f"fix gh workflow scope:\n  this gh cannot check the token's scopes (unknown flag: "
+                                  f"{flag}). Install: install gh {PINS['gh']} from {ROWS['gh']['source']}")
+    assert "gh auth refresh" not in blocked.stdout
+    assert not (home / ".claude-workers").exists() and not any(cmd[:2] == ["repo", "create"] for cmd in calls(tmp_path))
+
+    restore()
+    gh_state(tmp_path, version=PINS["gh"])  # what the person's install of the pinned gh leaves behind
+    refresh = setup()
+    assert panel(refresh)[f"gh {PINS['gh']}"] == "done" and panel(refresh)["gh workflow scope"] == "missing"
+    assert next_step(refresh) == "you run: gh auth refresh --hostname github.com --scopes workflow"
+
+
+@pytest.mark.parametrize(("code", "out", "err", "problem"), [
+    (1, "", "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+     "error connecting to api.github.com\n  check your internet connection or https://githubstatus.com"),
+    (0, '{"hosts": {}}', "", "waiting for a gh login to github.com")])  # logged in to another host only
+def test_a_scope_probe_that_shows_no_scopes_asks_for_no_refresh(tmp_path, code, out, err, problem):
+    """A refresh adds the workflow scope, so setup asks for one only when the probe showed the scope missing."""
+    home, setup = make_scratch(tmp_path)
+    gh_login(tmp_path)
+    gh_scope_probe_answers(tmp_path, code, out, err)
+    blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude")
+    assert blocked.returncode == 1 and panel(blocked)["gh login"] == "done"
+    assert next_step(blocked) == f"fix gh workflow scope:\n  {problem}"
+    assert "gh auth refresh" not in blocked.stdout and not (home / ".claude-workers").exists()
 
 
 @pytest.mark.parametrize(("protocol", "scopes"), [("ssh", "gist, read:org, repo"), ("https", "")])
