@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 import setup_claude_home
-from setup_codex_home import BUILD_JOBS, MODEL_KEYS, check_config, check_pstack, worker_home
+from setup_codex_home import BUILD_JOBS, MODEL_KEYS, MODEL_SLUG, check_config, check_pstack, worker_home
 
 SCHEMA = 1
 # Each worker engine's build row pins its model settings. The keys follow each CLI's own names.
@@ -108,6 +108,8 @@ def check_rows(data: dict) -> list[str]:
                 problems.append(f"{where}: '{field}' must be {ftype.__name__}")
             elif field in MODEL_FIELDS and not row[field].strip():
                 problems.append(f"{where}: '{field}' must be a non-empty string")
+            elif field == "model" and row.get("tool") == "codex" and not MODEL_SLUG.fullmatch(row[field]):
+                problems.append(f"{where}: 'model' must be \"latest\" or an exact model slug")
         for field in sorted(set(row) - set(allowed)):
             problems.append(f"{where}: unknown field '{field}' for kind '{kind}'")
         if kind not in KINDS:

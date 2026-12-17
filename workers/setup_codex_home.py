@@ -20,9 +20,13 @@ LEGACY_WORKER_HOME = Path("/Volumes/DevSSD/dev/production/.codex-workers")
 MARKETPLACE = "cursor-plugins"
 PSTACK = "pstack@" + MARKETPLACE
 MODEL_KEYS = ("model", "model_reasoning_effort")
+# A build model of "latest" is the newest model in the worker home's Codex model cache. Any other model is a slug.
+LATEST = "latest"
+MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+MODELS_CACHE = "models_cache.json"  # Codex writes it from the server's model list
 UNSET_KEYS = ("service_tier",)  # Workers run on the normal tier, so fast mode never spends the Plus limit.
 BUILD_JOBS = ("build", "build-option")  # The build row's tool is the default worker engine.
-ENTRIES = ("config.toml", "auth.json", "rules", f"plugins/cache/{MARKETPLACE}/pstack",
+ENTRIES = ("config.toml", "auth.json", MODELS_CACHE, "rules", f"plugins/cache/{MARKETPLACE}/pstack",
            f".tmp/marketplaces/{MARKETPLACE}")
 PERSONAL_HOMES = (".claude", ".codex")  # the owner's own agent homes, under ~
 WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
@@ -99,11 +103,63 @@ def engine_row(stack: dict, tool: str) -> dict:
     return rows[0]
 
 
-def model_pins(row: dict) -> dict[str, str]:
+def newest_model(home: Path, version: str) -> str:
+    """Return the listed model with the lowest priority in the home's Codex model cache.
+
+    The cache must come from the pinned CLI. A cache that is missing, unreadable, from another version or
+    without a listed model raises ValueError with the commands that refresh it, so no run falls back to an
+    older model. On equal priorities the first in the cache wins, as in Codex's own model list.
+    """
+    cache = home / MODELS_CACHE
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        listed = [(model["priority"], model["slug"]) for model in data["models"] if model.get("visibility") == "list"]
+        if not all(type(priority) is int and isinstance(slug, str) for priority, slug in listed):
+            raise TypeError("a listed model needs an integer priority and a string slug")
+        cached = data.get("client_version")
+    except FileNotFoundError:
+        problem = f"{cache} is missing"
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
+        problem = f"cannot read {cache}: {type(exc).__name__}: {exc}"
+    else:
+        if cached != version.removeprefix("v"):
+            problem = f"{cache} has client_version {cached!r}, but stack.toml pins Codex {version}"
+        elif not listed:
+            problem = f"{cache} lists no model"
+        else:
+            slug = min(listed, key=lambda model: model[0])[1]
+            if MODEL_SLUG.fullmatch(slug):
+                return slug
+            problem = f"{cache} lists the invalid model slug {slug!r}"
+    # The refresh fetches the model list with the worker login.
+    login = [] if (home / "auth.json").is_file() else [login_command(home)]
+    refresh = f"CODEX_HOME={shlex.quote(str(home))} codex debug models >/dev/null"
+    raise ValueError("\n".join([f'cannot resolve model "{LATEST}": {problem}. Refresh the Codex model cache:',
+                                *login, refresh]))
+
+
+def model_pins(row: dict, home: Path) -> dict[str, str]:
+    """The model settings of Codex runs in this home, with "latest" resolved to the newest listed model."""
     for key in MODEL_KEYS:
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise ValueError(f"build {key} must be a non-empty string")
-    return {key: row[key] for key in MODEL_KEYS}
+    if not MODEL_SLUG.fullmatch(row["model"]):
+        raise ValueError(f'build model must be "{LATEST}" or an exact model slug')
+    pins = {key: row[key] for key in MODEL_KEYS}
+    if pins["model"] == LATEST:
+        if not isinstance(row.get("version"), str):
+            raise ValueError(f'build model "{LATEST}" needs the pinned Codex version')
+        pins["model"] = newest_model(home, row["version"])
+    return pins
+
+
+def run_model() -> str:
+    """The model each Codex run passes. Resolved at launch, so a "latest" model follows the home's cache."""
+    try:
+        stack = load_stack()
+        return model_pins(engine_row(stack, "codex"), worker_home(stack))["model"]
+    except (OSError, ValueError) as exc:
+        raise HomeNotReady(f"{exc}\n{setup_command()}") from exc
 
 
 def write_config(config: Path, pins: dict[str, str]) -> None:
@@ -146,8 +202,14 @@ def check_config(home: Path, row: dict) -> list[str]:
         current = {}
     except (OSError, ValueError) as exc:
         return [f"cannot read {config}: {exc}"]
-    return [f"{key}: pinned {value}, configured in {config}: {current.get(key, 'missing')}"
-            for key, value in model_pins(row).items() if current.get(key) != value] + [
+    try:
+        pins = model_pins(row, home)
+    except ValueError as exc:
+        return [str(exc)]
+    # Codex reviews read the model from this config, so it must name the newest listed model.
+    source = {"model": "newest listed"} if row["model"] == LATEST else {}
+    return [f"{key}: {source.get(key, 'pinned')} {value}, configured in {config}: {current.get(key, 'missing')}"
+            for key, value in pins.items() if current.get(key) != value] + [
         f"{key}: workers use the normal tier, remove it from {config}" for key in UNSET_KEYS if key in current]
 
 
@@ -166,8 +228,12 @@ def login_command(home: Path) -> str:
     return f"CODEX_HOME={shlex.quote(str(home))} codex login"
 
 
+def setup_command() -> str:
+    return f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_codex_home.py"
+
+
 def require_ready_home(*, deadline: float = math.inf) -> Path:
-    setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_codex_home.py"
+    setup = setup_command()
     try:
         stack = load_stack()
         home = worker_home(stack)
@@ -192,15 +258,16 @@ def require_ready_home(*, deadline: float = math.inf) -> Path:
 
 def prepare(stack: dict) -> Path:
     home = worker_home(stack)
-    pins = model_pins(engine_row(stack, "codex"))
+    build = engine_row(stack, "codex")
     row = pinned_row(stack, tool="pstack", kind="plugin")
     ref, version = row["marketplace_ref"], row["version"]
     if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{40}", ref):
         raise ValueError("pstack marketplace_ref must be a 40-character commit SHA")
 
+    # Codex refuses a CODEX_HOME that does not exist, so create it before the login or cache refresh.
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.toml"
-    write_config(config, pins)
+    write_config(config, model_pins(build, home))
     # Codex requires removing the previous source before registering a different ref.
     previous = tomllib.loads(config.read_text(encoding="utf-8")).get("marketplaces", {}).get(MARKETPLACE, {})
     if previous.get("source") == row["source"] and previous.get("ref") != ref:
