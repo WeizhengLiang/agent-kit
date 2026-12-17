@@ -85,14 +85,17 @@ INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE
 NO_CLAUDE_FAST = ("--fast needs --engine codex. Claude fast mode is billed as extra usage credits, "
                   "so Claude workers never use it.")
 # Claude Code keeps its temp folder at $CLAUDE_CODE_TMPDIR/claude-<uid>, and its sandboxed commands may write there.
-# By default that is /tmp/claude-<uid>, which every Claude run of the user shares. When the path is too long for a
-# Unix socket, sandboxed commands get another temp folder, so each run's own folder sits directly in /tmp.
+# By default that is /tmp/claude-<uid>, which every Claude run of the user shares. Claude Code also gives its
+# sandboxed commands that folder as TMPDIR when the path of the run's claude-<uid> folder is too long for Unix sockets.
+# Claude Code 2.1.349 gave them /tmp/claude-<uid> for /private/tmp/agent-kit-run-<8 characters>/claude-<uid>, 46 bytes.
+# So each run's folder has a short name directly in /tmp, 35 bytes with claude-501.
 RUN_TMP_ROOT = "/tmp"
 # A process in a session of its own makes a run's temp folder in argv[1] and prints its path. It removes the folder
-# when its stdin ends: when the process that started it closes the pipe or ends, even by SIGKILL. At its deadline,
-# autopilot kills each job's whole process group that way, and the helper is not in it.
+# when its stdin ends: when every process that holds the pipe's other end closes it or ends, even by SIGKILL. Those
+# are the process that started it and the Claude run that it passes the pipe to. At its deadline, autopilot kills each
+# job's whole process group, Claude run included, and the helper is not in it.
 TMP_KEEPER = """import sys, tempfile
-with tempfile.TemporaryDirectory(prefix="agent-kit-run-", dir=sys.argv[1], ignore_cleanup_errors=True) as folder:
+with tempfile.TemporaryDirectory(prefix="ak-", dir=sys.argv[1], ignore_cleanup_errors=True) as folder:
     print(folder, flush=True)
     sys.stdin.buffer.read()
 """
@@ -158,12 +161,16 @@ def claude_environ(home: Path) -> dict[str, str]:
 
 
 @contextmanager
-def claude_tmp() -> Iterator[dict[str, str]]:
-    """Yield the variables that give one Claude run a temp folder of its own, and remove it after the run.
+def claude_scratch() -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
+    """Make a temp folder for one Claude run. Yield the descriptor that keeps it and the variables that give it to the
+    run, and remove it once this context and the run that got the descriptor have both ended.
 
     Only the user can open the folder. Another run's sandbox lets it write only its own folder. TMP_KEEPER holds
-    the folder, so it also goes when this process ends without cleanup. A folder that cannot be removed in full
-    stays, and does not fail a finished run.
+    the folder, so it also goes when this process or the run ends without cleanup, and it stays while the run goes on
+    after this process ends. A folder that cannot be removed in full stays, and does not fail a finished run.
+    Claude Code makes its own folder, claude-<uid>, in the run's folder, and the sandbox lets the run's commands write
+    there. Those commands see CLAUDE_TMPDIR set to their TMPDIR, and the open-source sandbox runtime takes TMPDIR from
+    CLAUDE_TMPDIR, so CLAUDE_TMPDIR names claude-<uid> too.
     """
     keeper = subprocess.Popen([sys.executable, "-I", "-c", TMP_KEEPER, RUN_TMP_ROOT], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True, cwd="/", start_new_session=True)
@@ -173,10 +180,19 @@ def claude_tmp() -> Iterator[dict[str, str]]:
         if not folder:
             raise OSError(f"cannot make a temp folder in {RUN_TMP_ROOT}")
         folder = os.path.realpath(folder)
-        yield {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder}
+        variables = {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder,
+                     "CLAUDE_TMPDIR": os.path.join(folder, f"claude-{os.getuid()}")}
+        yield (keeper.stdin.fileno(),), variables
     finally:
         keeper.stdin.close()
         keeper.wait()
+
+
+@contextmanager
+def claude_tmp() -> Iterator[dict[str, str]]:
+    """Yield only the variables of claude_scratch(), for a process that holds the folder itself and starts no run."""
+    with claude_scratch() as (_, variables):
+        yield variables
 
 
 @dataclass(frozen=True)
@@ -188,7 +204,8 @@ class Engine:
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
     queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
-    scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # variables of a run's own temp folder
+    # (descriptors that keep it, variables) of a run's own temp folder
+    scratch: Callable[[], AbstractContextManager[tuple[tuple[int, ...], dict[str, str]]]]
     # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
     # the run read. The coordinator fetches in the checkout.
     folder_ready: Callable[..., None]
@@ -198,10 +215,10 @@ class Engine:
 
 ENGINES = {
     "claude": Engine("claude-code", "claude -p", claude_environ, "/pstack:poteto-mode\n\n",
-                     claude_home.require_ready_home, claude_home.slot, True, claude_tmp,
+                     claude_home.require_ready_home, claude_home.slot, True, claude_scratch,
                      claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
-                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
+                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext(((), {})),
                     lambda *folders: None, codex_cmd, json=False),
 }
 
@@ -317,7 +334,8 @@ def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
 
 @contextmanager
 def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
-    """Wait for a run slot. Yield its descriptors and the run's environment, with a temp folder of the run's own.
+    """Wait for a run slot. Yield the descriptors to pass to the run and the run's environment, with a temp folder of
+    the run's own. The descriptors keep the slot and the folder while the run goes on after this process ends.
 
     The home can change during the wait, so worker_env() checks it after the wait. At the end the slot is freed
     before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
@@ -326,7 +344,8 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
     with ExitStack() as tmp:
         with spec.slot() as fds:
             env = worker_env(gh_config, engine)
-            yield fds, env | tmp.enter_context(spec.scratch())
+            kept, variables = tmp.enter_context(spec.scratch())
+            yield fds + kept, env | variables
 
 
 class IssueChanged(ValueError):
