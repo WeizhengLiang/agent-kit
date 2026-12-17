@@ -20,7 +20,7 @@ class CheckFailed(RuntimeError):
 
 
 class Moved(RuntimeError):
-    """The PR head changed, or main moved past it, while the merge waited."""
+    """The PR head changed, or main moved past it or into a conflict with it, while the merge waited."""
 
 
 class Unreviewed(RuntimeError):
@@ -29,6 +29,10 @@ class Unreviewed(RuntimeError):
 
 class RulesRefused(RuntimeError):
     """The product rules could not be verified at the selected PR head."""
+
+    def __init__(self, message: str, head: str):
+        super().__init__(message)
+        self.head = head
 
 
 def check_passed(pages: list[dict], head: str, name: str) -> bool:
@@ -64,9 +68,11 @@ def check_rules(rules: Path, head: str, remaining) -> None:
                            check=True, text=True, capture_output=True, timeout=remaining())
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise RulesRefused(f"{rules.name} at {head}: {detail}") from exc
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RulesRefused(f"{rules.name} at {head}: {exc}") from exc
+        raise RulesRefused(f"{rules.name} at {head}: {detail}", head) from exc
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise  # the wait ran out before a verdict on the rules, so nothing merges and a later try checks again
+    except OSError as exc:
+        raise RulesRefused(f"{rules.name} at {head}: {exc}", head) from exc
 
 
 def has_rules(rules: Path, head: str, remaining) -> bool:
@@ -79,8 +85,10 @@ def has_rules(rules: Path, head: str, remaining) -> bool:
         if git("cat-file", "-e", f"{head}^{{commit}}", check=False).returncode:
             git("fetch", "--no-tags", "--no-write-fetch-head", "origin", head)
         return bool(git("ls-tree", "--name-only", head, "--", rules.name).stdout)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise RulesRefused(f"{rules.name} at {head}: {detail(exc)}") from exc
+        raise RulesRefused(f"{rules.name} at {head}: {detail(exc)}", head) from exc
 
 
 def unreviewed_files(checkout: Path, reviewed: str, head: str, tip: str, remaining) -> list[bytes]:
@@ -171,9 +179,11 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         current = read(*view, "headRefOid,mergeStateStatus")
         if current["headRefOid"] != head:
             raise Moved(f"PR head changed from {head} to {current['headRefOid']}")
+        # Only an update of the branch, or a fix of its conflicts, can make it clean. Both move the head.
         if current["mergeStateStatus"] == "BEHIND":
-            # Only an update of the branch can make it clean, and that moves the head.
             raise Moved(f"PR head {head} is behind its base branch")
+        if current["mergeStateStatus"] == "DIRTY":
+            raise Moved(f"PR head {head} conflicts with its base branch")
         seconds = remaining()
         if passed and current["mergeStateStatus"] == "CLEAN":
             break

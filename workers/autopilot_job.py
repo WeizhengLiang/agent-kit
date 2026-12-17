@@ -27,6 +27,8 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     start: str = ""
     engine: str = ""  # the queue always sets it
     merge_wait: float = MERGE_WAIT_S
+    required_check: str = ""  # hub.toml's; the queue sets it for PRs
+    approved: str = ""  # the approved head. Its approval covers a later head that adds only main's content.
 
     @property
     def item(self):
@@ -138,10 +140,16 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         wt = scratch / "worktree"
         self.checkout(wt)
         (scratch / "gh").mkdir()
+        if self.action == "merge":  # the queue kept an approval of an earlier head
+            if self.approval_covers(wt):
+                self.merge(wt)
+                return
+            self.approved, self.action = "", "review"
         if self.action == "review":
             verdict = self.review(wt, scratch)
             if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
-                self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
+                self.approved = self.pr["headRefOid"]
+                self.merge(wt)
                 return
             self.live()
             if self.pr["isCrossRepository"]:
@@ -165,4 +173,7 @@ def worker(job, scratch):
     except ERRORS as exc:
         job.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
         return 1
+    finally:
+        if job.approved:  # the queue keeps it for the PR's next item
+            (scratch / "approval").write_text(job.approved, encoding="utf-8")
     return 0

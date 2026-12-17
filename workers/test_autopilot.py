@@ -47,8 +47,9 @@ def pr(n=20, closes=1, **fields):
                          {"number": closes, "url": f"{URL}/issues/{closes}"}]), **fields)
 
 
-def check(status="completed", conclusion="success", head=HEAD, seconds=None):
-    run = dict(head_sha=head, name="unit", id=456, status=status, conclusion=conclusion,
+def check(status="completed", conclusion="success", head=HEAD, seconds=None, name="ci"):
+    """A check run. The test hub names ci as the required check."""
+    run = dict(head_sha=head, name=name, id=456, status=status, conclusion=conclusion,
                details_url=f"{URL}/actions/runs/123/job/456")
     if seconds is not None:
         run.update(started_at="2026-12-07T10:00:00Z",
@@ -146,8 +147,10 @@ class World:
                     out = "✓ PR branch already up-to-date"  # like gh, which compares the branches itself
             elif cmd[1:3] == ["pr", "merge"]:
                 assert cmd[cmd.index("--match-head-commit") + 1] == self.prs[0]["headRefOid"]
-                self.prs[0]["state"] = "MERGED"
-                self.issues[0]["state"] = "CLOSED"
+                rc = int(self.prs[0]["mergeStateStatus"] == "BEHIND")  # strict branch protection
+                if not rc:
+                    self.prs[0]["state"] = "MERGED"
+                    self.issues[0]["state"] = "CLOSED"
             elif cmd[1:3] == ["run", "view"]:
                 assert "456" in cmd and "--log-failed" in cmd
                 out = "unit: assertion failed in parser"
