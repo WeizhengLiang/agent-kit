@@ -1631,20 +1631,43 @@ def long_run(lines: int, size: int) -> list[dict]:
 
 
 def peak_bytes(parse) -> int:
-    tracemalloc.start()
+    """The most memory that parse() adds at once. Leaves tracing on if python -X tracemalloc started it."""
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
         parse()
-        return tracemalloc.get_traced_memory()[1]
+        return tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
+
+
+def test_peak_bytes_counts_only_its_own_peak_when_tracing_is_already_on():
+    tracing = tracemalloc.is_tracing()  # on under python -X tracemalloc
+    if not tracing:
+        tracemalloc.start()
+    try:
+        held = bytearray(8 * 2 ** 20)  # held throughout, so not part of the peak
+        bytearray(16 * 2 ** 20)  # an earlier peak, freed at once
+        assert 2 ** 20 < peak_bytes(lambda: bytearray(2 * 2 ** 20)) < 3 * 2 ** 20
+        assert tracemalloc.is_tracing()
+        assert len(held) == 8 * 2 ** 20
+    finally:
+        if not tracing:
+            tracemalloc.stop()
 
 
 def test_parsing_a_long_stream_holds_one_line_at_a_time(tmp_path):
     raw, result = tmp_path / "1.jsonl", tmp_path / "1.result.md"
     text = stream(long_run(lines=128, size=64 * 1024))  # 8 MiB of tool output, 32 MiB as Python strings
     raw.write_text(text, encoding="utf-8")
+    tracing = tracemalloc.is_tracing()
     # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
     assert peak_bytes(lambda: run_workers.claude_result(raw, result, 60.0)) < 4 * 2 ** 20
+    assert tracemalloc.is_tracing() == tracing
     assert result.read_text() == CLAUDE_RESULT["result"]
 
 
