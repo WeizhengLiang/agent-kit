@@ -67,6 +67,12 @@ with (Path(os.environ["FAKE_GH"]) / "cli-calls").open("a") as log:
 if args == ["--version"]:
     sys.exit(print("codex-cli " + os.environ["FAKE_CODEX_VERSION"]))
 home = Path(os.environ["CODEX_HOME"])
+if args == ["debug", "models"]:  # the cache refresh, which fetches the model list with the worker login
+    assert (home / "auth.json").is_file(), "refresh before the login"
+    model = {"slug": "fake-model", "visibility": "list", "priority": 1}
+    (home / "models_cache.json").write_text(json.dumps({"client_version": os.environ["FAKE_CODEX_VERSION"],
+                                                        "models": [model]}))
+    sys.exit()
 path = home / "fake-plugins.json"
 state = json.loads(path.read_text()) if path.exists() else {}
 version = os.environ["FAKE_PSTACK"]
@@ -88,7 +94,8 @@ else:
 '''
 
 MUTATING = (["repo", "create"], ["repo", "edit"], ["label", "create"], ["plugin", "install"], ["plugin", "add"],
-            ["plugin", "marketplace", "add"], ["plugin", "marketplace", "remove"])
+            ["plugin", "marketplace", "add"], ["plugin", "marketplace", "remove"], ["debug", "models"])
+PINS = {row["tool"]: row["version"] for row in tomllib.loads((KIT / "stack.toml").read_text())["row"]}
 
 
 def test_marketplace_lists_a_plugin_that_holds_only_setup():
@@ -117,8 +124,11 @@ def test_setup_command_handles_every_next_step():
         assert flag in script and f"`{flag}`" in text
 
 
-def make_scratch(tmp_path):
-    """A scratch home, offline gh, claude and codex, and a kit remote built from this checkout."""
+def make_scratch(tmp_path, missing=(), **overrides):
+    """A scratch home, offline gh, claude and codex, and a kit remote built from this checkout.
+
+    Each tool in `missing` is absent. Then PATH holds only the fakes and Git, so no real tool stands in for it.
+    """
     home, bin_, remote = tmp_path / "home", tmp_path / "bin", tmp_path / "kit remote"
     home.mkdir()
     bin_.mkdir()
@@ -130,20 +140,25 @@ def make_scratch(tmp_path):
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "kit"], check=True)
 
-    rows = tomllib.loads((KIT / "stack.toml").read_text())["row"]
-    pins = {row["tool"]: row["version"] for row in rows}
     fakes = {"gh": FAKE_GH, "ssh": FAKE_SSH, "claude": FAKE_CLAUDE, "codex": FAKE_CODEX,
-             "uv": f"#!/bin/sh\necho 'uv {pins['uv']}'\n", "python3": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'}
+             "uv": f"#!/bin/sh\necho 'uv {PINS['uv']}'\n", "python3": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'}
     for name, script in fakes.items():
-        (bin_ / name).write_text(script)
-        (bin_ / name).chmod(0o755)
+        if name not in missing:
+            (bin_ / name).write_text(script)
+            (bin_ / name).chmod(0o755)
+    path = f"{bin_}{os.pathsep}{os.environ['PATH']}"
+    if missing:
+        system = tmp_path / "system"
+        system.mkdir()
+        (system / "git").symlink_to(shutil.which("git"))
+        path = f"{bin_}{os.pathsep}{system}"
     state = {"exists": False, "login": False, "protection": None, "merge": {}, "form": False,
-             "labels": [], "kit_labels": [], "user": "team", "version": pins["gh"]}
+             "labels": [], "kit_labels": [], "user": "team", "version": PINS["gh"]}
     (tmp_path / "state").write_text(json.dumps(state))
-    env = {"HOME": str(home), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-           "FAKE_GH": str(tmp_path), "FAKE_PSTACK": pins["pstack"], "FAKE_CLAUDE_VERSION": pins["claude-code"],
-           "FAKE_CODEX_VERSION": pins["codex"], "GIT_SSH": str(bin_ / "ssh"), "GIT_SSH_VARIANT": "ssh",
-           "GIT_ALLOW_PROTOCOL": "file:ssh", "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {"HOME": str(home), "PATH": path, "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+           "FAKE_GH": str(tmp_path), "FAKE_PSTACK": PINS["pstack"], "FAKE_CLAUDE_VERSION": PINS["claude-code"],
+           "FAKE_CODEX_VERSION": PINS["codex"], "GIT_SSH": str(bin_ / "ssh"), "GIT_SSH_VARIANT": "ssh",
+           "GIT_ALLOW_PROTOCOL": "file:ssh", "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"} | overrides
 
     def setup(*args):
         done = subprocess.run([sys.executable, str(PLUGIN / "setup.py"), "--kit-url", str(remote), *args],
@@ -163,10 +178,14 @@ def next_step(done):
     return done.stdout.split("Next: ", 1)[1].strip() if "Next: " in done.stdout else None
 
 
+def gh_state(tmp_path, **updates):
+    state = tmp_path / "state"
+    state.write_text(json.dumps(json.loads(state.read_text()) | updates))
+
+
 def gh_login(tmp_path):
     """What the person's `gh auth login` leaves behind for the offline gh."""
-    state = tmp_path / "state"
-    state.write_text(json.dumps(json.loads(state.read_text()) | {"login": True}))
+    gh_state(tmp_path, login=True)
 
 
 def snapshot(*roots):
@@ -208,14 +227,20 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     (claude_home / "fake-login").touch()
 
     if engines == "claude,codex":
+        # A new Codex home takes the login first, then the model cache refresh, then the home's setup.
         codex_login = setup()
         assert next_step(codex_login) == f"you run: CODEX_HOME={codex_home} codex login"
+        assert codex_home.is_dir() and not (codex_home / "config.toml").exists()  # Codex logs in only to a home
+        assert not any(cmd[1:] == ["debug", "models"] for cmd in calls(tmp_path))
         (codex_home / "auth.json").touch()
 
     project = setup()
     assert next_step(project) == ("answer --repo OWNER/NAME (default team/my-project) "
                                   "and --visibility public|private (default public)")
     assert (home / ".claude/skills/new-project").resolve() == kit / "skills/new-project"
+    if engines == "claude,codex":
+        assert panel(project)[f"Codex worker home {codex_home}"] == "done"
+        assert ["codex", "debug", "models"] in calls(tmp_path)
 
     done = setup("--repo", "team/product", "--visibility", "public")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -225,7 +250,7 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     codex = "codex" in engines
     expected = ["kit checkout", "claude-code ", *(["codex "] if codex else []), "gh ", "uv ", "python3 3.11 or later",
                 "git 2.38 or later", "gh login", "Claude worker home", "Claude worker login",
-                *(["Codex worker home", "Codex worker login"] if codex else []),
+                *(["Codex worker login", "Codex worker home"] if codex else []),
                 "/new-project user skill", f"first project hub {hubs / 'product'} (team/product, public)"]
     labels = list(panel(done))
     assert len(labels) == len(expected) and all(map(str.startswith, labels, expected)), labels
@@ -240,13 +265,23 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     assert changes(calls(tmp_path)[count:]) == []
 
 
-def test_rerun_repairs_a_worker_home_that_is_no_longer_ready(tmp_path):
+def finished(tmp_path, engines="claude", visibility="private"):
+    """A finished setup for team/product, with each login done as the person would."""
     home, setup = make_scratch(tmp_path)
     gh_login(tmp_path)
-    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "private")
+    setup("--hubs", str(tmp_path / "dev"), "--engines", engines, "--repo", "team/product", "--visibility", visibility)
+    (home / ".claude-workers/fake-login").touch()
+    if "codex" in engines:
+        setup()
+        (home / ".codex-workers/auth.json").touch()
+    done = setup()
+    assert done.returncode == 0, done.stdout + done.stderr
+    return home, setup
+
+
+def test_rerun_repairs_a_worker_home_that_is_no_longer_ready(tmp_path):
+    home, setup = finished(tmp_path)
     claude_home = home / ".claude-workers"
-    (claude_home / "fake-login").touch()
-    assert setup().returncode == 0
     assert ["repo", "create", "team/product", "--private"] in calls(tmp_path)
 
     settings = claude_home / "settings.json"
@@ -259,9 +294,116 @@ def test_rerun_repairs_a_worker_home_that_is_no_longer_ready(tmp_path):
     assert ["claude", "plugin", "install", "pstack@cursor-plugins", "--json"] in calls(tmp_path)[count:]
 
 
+@pytest.mark.parametrize("fault", ["deleted", "changed"])
+def test_rerun_repairs_the_codex_guard_rules(tmp_path, fault):
+    home, setup = finished(tmp_path, engines="claude,codex")
+    guard = home / ".codex-workers/rules/codex-guard.rules"
+    expected = (KIT / "hooks/codex-guard.rules").read_bytes()
+    assert guard.read_bytes() == expected
+    if fault == "deleted":
+        guard.unlink()
+    else:
+        guard.write_text("# an older guard\n")
+    repaired = setup()
+    assert repaired.returncode == 0, repaired.stdout
+    assert set(panel(repaired).values()) == {"done"} and guard.read_bytes() == expected
+
+
 def test_kit_checkout_copy_runs_the_steps(tmp_path):
     home, setup = make_scratch(tmp_path)
     setup()
     (home / ".agent-kit/agent-kit/plugin/setup.py").write_text("print('kit copy')\nraise SystemExit(7)\n")
     handed = setup()
     assert (handed.returncode, handed.stdout) == (7, "kit copy\n")
+
+
+@pytest.mark.parametrize("fault", ["origin", "branch"])
+def test_a_rejected_kit_checkout_runs_none_of_its_code(tmp_path, fault):
+    home, setup = make_scratch(tmp_path)
+    setup()
+    kit = home / ".agent-kit/agent-kit"
+    if fault == "origin":
+        subprocess.run(["git", "-C", str(kit), "remote", "set-url", "origin", "https://example.org/other.git"], check=True)
+    else:
+        subprocess.run(["git", "-C", str(kit), "switch", "-q", "-c", "other"], check=True)
+    (kit / "plugin/setup.py").write_text("print('kit copy')\nraise SystemExit(7)\n")
+    rejected = setup()
+    assert rejected.returncode == 1 and "kit copy" not in rejected.stdout
+    assert panel(rejected) == {f"kit checkout {kit}": "missing"}
+    assert next_step(rejected).startswith(f"fix kit checkout {kit}:")
+
+
+def version_after(pin, step):
+    *head, last = pin.split(".")
+    return ".".join([*head, str(int(last) + step)])
+
+
+@pytest.mark.parametrize(("step", "state"), [(0, "done"), (10, "done"), (-1, "missing")])
+def test_claude_code_at_or_above_its_pin_is_done(tmp_path, step, state):
+    """Claude Code updates itself, so a newer version is done. The other tools keep exact pins."""
+    pin, installed = PINS["claude-code"], version_after(PINS["claude-code"], step)
+    home, setup = make_scratch(tmp_path, FAKE_CLAUDE_VERSION=installed)
+    gh_state(tmp_path, version=version_after(PINS["gh"], 1))
+    lines = panel(setup("--hubs", str(tmp_path / "dev"), "--engines", "claude"))
+    assert lines[f"claude-code {pin} or later ({installed} installed)"] == state
+    assert lines[f"gh {PINS['gh']}"] == "missing"
+
+
+@pytest.mark.parametrize(("tool", "fault", "problem"), [
+    ("gh", "missing", "not installed. Install: "), ("codex", "missing", "not installed. Install: "),
+    ("codex", "broken", "cannot run codex: env: node: No such file or directory. Install: ")])
+def test_a_missing_or_broken_tool_stops_the_steps_that_need_it(tmp_path, tool, fault, problem):
+    home, setup = make_scratch(tmp_path, missing=(tool,))
+    if fault == "broken":  # on PATH but unable to run, as an npm codex without node
+        script = tmp_path / "bin" / tool
+        script.write_text("#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n")
+        script.chmod(0o755)
+    gh_login(tmp_path)
+    blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude,codex")
+    assert blocked.returncode == 1
+    assert next_step(blocked).startswith(f"fix {tool} {PINS[tool]}:\n  {problem}")
+    assert "you run:" not in blocked.stdout
+    assert not (home / ".claude-workers").exists() and not (home / ".codex-workers").exists()
+
+
+def test_an_existing_hub_for_another_repo_is_a_folder_collision(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    before, count = snapshot(hub), len(calls(tmp_path))
+    collision = setup("--repo", "other/product")
+    assert collision.returncode == 1 and "Setup is complete" not in collision.stdout
+    assert panel(collision)[f"first project hub {hub} (other/product, private)"] == "missing"
+    assert next_step(collision).startswith(f"fix first project hub {hub} (other/product, private):\n"
+                                           f"  {hub} is the hub for team/product, not other/product.")
+    assert snapshot(hub) == before and changes(calls(tmp_path)[count:]) == []
+
+
+def test_a_folder_with_other_files_at_the_hub_path_is_a_folder_collision(tmp_path):
+    home, setup = make_scratch(tmp_path)
+    gh_login(tmp_path)
+    hub = tmp_path / "dev/product"
+    hub.mkdir(parents=True)
+    (hub / "notes.txt").write_text("mine")
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "private")
+    (home / ".claude-workers/fake-login").touch()
+    count = len(calls(tmp_path))
+    collision = setup()
+    assert collision.returncode == 1
+    assert next_step(collision).startswith(f"fix first project hub {hub} (team/product, private):\n"
+                                           f"  {hub} holds other files.")
+    assert [p.name for p in hub.iterdir()] == ["notes.txt"] and changes(calls(tmp_path)[count:]) == []
+
+
+@pytest.mark.parametrize(("actual", "advice"), [
+    ("public", "Answer --visibility public, or change the repo on GitHub."),
+    ("internal", "Answer another --repo, or change the repo on GitHub.")])  # --visibility has no internal
+def test_a_repo_at_another_visibility_is_reported_and_left_unchanged(tmp_path, actual, advice):
+    home, setup = finished(tmp_path, visibility="private")
+    gh_state(tmp_path, visibility=actual)
+    count = len(calls(tmp_path))
+    mismatch = setup()
+    hub = tmp_path / "dev/product"
+    assert mismatch.returncode == 1
+    assert panel(mismatch)[f"first project hub {hub} (team/product, private)"] == "missing"
+    assert f"team/product is {actual}, not private." in next_step(mismatch) and advice in next_step(mismatch)
+    assert changes(calls(tmp_path)[count:]) == []

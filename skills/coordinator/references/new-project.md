@@ -9,13 +9,13 @@ On refresh, the script updates the repository list in a kit-generated guide. Pre
 Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.toml`. Installation refreshes the registered hubs' Claude deny rules and preserves their custom settings. If a project check reports a missing `from:<hub name>` label, run `python3 "$kit/workers/new_hub.py" --hub "$hub" --check --create-labels`.
 
 `--create-repo` requires an unused name. It creates a private repo, or a public one with `--public`. It seeds the task form and CI workflow on `main`, configures squash merges and branch deletion, protects `main`, then adds labels. A public repo runs GitHub-hosted CI for free and gets branch protection on GitHub Free.
-For an existing repo, configure merge settings, open a first PR with the form and workflow, merge on green, protect `main`, then add labels. Report the script's launch step, failures and fix steps.
+For an existing repo, configure merge settings, open a first PR with the form and workflow, merge on green, protect `main`, then add labels. In a public repo's copy of the workflow, set each job's `runs-on` to `ubuntu-latest`. Report the script's launch step, failures and fix steps.
 
-On a kit user's machine, `/agent-kit:setup` keeps the kit at `~/.agent-kit/agent-kit` and makes the first hub. That machine has no kit-owner hub. When you omit `FOLDER`, an occupied start folder puts the hub beside the registered hubs.
+On a kit user's machine, `/agent-kit:setup` keeps the kit at `~/.agent-kit/agent-kit` and makes the first hub. That machine has no kit-owner hub. When you omit `FOLDER`, an occupied start folder puts the hub in the hub folder chosen in setup.
 
 ## Where CI runs
 
-Each CI job reads its runner from the `CI_RUNS_ON` repository variable. Without the variable, the job runs on GitHub-hosted `ubuntu-latest`.
+Each CI job reads its runner from the `CI_RUNS_ON` repository variable. Without the variable, the job runs on GitHub-hosted `ubuntu-latest`. A repo created with `--public` names `ubuntu-latest` in its workflow and ignores the variable, including one set for the organization.
 
 - To move a repo to the desktop runner, run `gh variable set CI_RUNS_ON --repo OWNER/NAME --body '["self-hosted","linux","x64"]'`.
 - To move it back, run `gh variable delete CI_RUNS_ON --repo OWNER/NAME`.

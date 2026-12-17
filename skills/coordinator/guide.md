@@ -12,7 +12,7 @@ The kit-owner hub runs [production](/workers/daily.py) daily or on demand. It up
 
 ## Set up a project
 
-Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` to install and check a hub. Add `--create-repo` to create and seed a new private repository, or a public one with `--public`. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub, or beside the registered hubs on a machine without one. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
+Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` to install and check a hub. Add `--create-repo` to create and seed a new private repository, or a public one with `--public`. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub, or in the hub folder chosen in `/agent-kit:setup` on a machine without one. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
 
 To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions.
 
@@ -21,8 +21,8 @@ To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub 
 A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keeps the kit at `~/.agent-kit/agent-kit` and the hub registry at `~/.agent-kit/hubs.toml`. That machine has product hubs but no kit-owner hub. The coordinator runs workers, reviews and merges in those hubs as usual, with these limits:
 
 - Kit changes, kit PRs, kit merges and the daily production report belong to the kit owner. The [hub setup](/workers/new_hub.py) and [daily report](/workers/daily.py) refuse the owner-only steps with a message.
-- File a kit request as a plain issue in the kit's repository, without a `from:<hub>` label. The hub check skips that label.
-- With Claude only, there is no Codex worker home. The hub check skips it. Run autopilot with `--reviewer claude`.
+- File a kit request as a plain issue in the kit's repository, without a `from:<hub>` label. The hub check skips that label. Each user hub's `CLAUDE.md` states this rule, so the coordinator reads it in every session.
+- The hub check follows the engines chosen in setup. With Claude only, it skips the Codex worker home. Run autopilot with `--reviewer claude`.
 
 | Hub path | Contents |
 | --- | --- |

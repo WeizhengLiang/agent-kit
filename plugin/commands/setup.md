@@ -19,6 +19,6 @@ Show the user the checklist as printed. Then act on its last line and run setup 
   - `--repo`: the first project's `OWNER/NAME`. Offer the printed default. Setup creates the repo when it does not exist.
   - `--visibility`: offer public (default) or private. A public repo gets free GitHub-hosted CI and branch protection on GitHub Free.
 - `Next: you run: COMMAND`: give the user that one command to run in their own terminal. Wait until they say it is done, then run setup again to check it. Never run a login yourself and never copy credentials.
-- `Next: fix ITEM:`: show the indented lines and help the user fix the item. Then run setup again.
+- `Next: fix ITEM:`: show the indented lines and help the user fix the item. When the lines ask for another answer, ask it as above. Then run setup again.
 
 Stop when setup prints `Setup is complete`. Tell the user the folder in which to start `claude`.

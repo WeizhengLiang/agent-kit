@@ -11,9 +11,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-import tomllib
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -21,15 +21,17 @@ from typing import Callable
 
 KIT_URL = "https://github.com/WeizhengLiang/agent-kit.git"
 KIT = Path.home() / ".agent-kit/agent-kit"
-ANSWERS = KIT.parent / "setup.json"
+ANSWERS = KIT.parent / "setup.json"  # workers/new_hub.py reads the engines, and /new-project the hub folder
 ENGINES = ("claude", "claude,codex")
+VISIBILITIES = ("public", "private")
 QUESTIONS = {
     "hubs": "--hubs DIR (default ~/dev)",
     "engines": "--engines claude|claude,codex (default claude)",
     "repo": "--repo OWNER/NAME (default {owner}/my-project)",
     "visibility": "--visibility public|private (default public)",
 }
-MINIMUMS = {"python3": (3, 11), "git": (2, 38)}
+MINIMUMS = {"python3": "3.11", "git": "2.38"}
+SELF_UPDATING = {"claude-code"}  # Claude Code updates itself, so a version at or above its pin is done.
 INSTALL = {
     "claude-code": "claude install {version}",
     "codex": "npm install -g @openai/codex@{version}",
@@ -47,12 +49,12 @@ class Item:
     fix: Callable[[], None] | None = None  # the repair that needs no person
     command: str | None = None  # the one command that only the person may run, such as a login
     ask: str | None = None  # the answers this item waits for
-    blocks: bool = True  # a missing tool is reported but does not stop the steps after it
+    blocks: bool = True  # a tool at another version is reported but does not stop the steps after it
 
 
-def run(*args, cwd=None):
+def run(*args, cwd=None, env=None):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True,
-                          env=os.environ | {"GIT_TERMINAL_PROMPT": "0"}).stdout
+                          env=os.environ | {"GIT_TERMINAL_PROMPT": "0"} | (env or {})).stdout
 
 
 def detail(exc):
@@ -109,29 +111,33 @@ def version_text(*cmd):
     return (done.stdout + done.stderr).strip()
 
 
-def pinned(row):
-    """The same match as `checks/stack_check.py --installed`: the pin is one token of the version output."""
-    want = row["version"].removeprefix("v")
-    hint = INSTALL.get(row["tool"], "install {tool} {version} from {source}").format(
-        tool=row["tool"], version=want, source=row["source"])
-    try:
-        output = version_text(*shlex.split(row["version_cmd"]))
-    except ERRORS:
-        return f"not found. Install: {hint}"
-    if want in {token.removeprefix("v") for token in re.split(r"[\s(),;]+", output) if token}:
-        return None
-    return f"found {output.splitlines()[0] if output else 'no version'}. Install: {hint}"
+def numbers(version):
+    return tuple(map(int, version.split(".")))
 
 
-def at_least(name, minimum):
+def tool_item(name, cmd, want, hint, minimum=False):
+    """One tool line: version `want` exactly, or with `minimum`, `want` or later and the installed version.
+
+    A tool that is not installed, or cannot run, blocks the steps after it, which need it. Another version is
+    reported and does not block. An exact pin matches as in `checks/stack_check.py --installed`: one token of
+    the version output.
+    """
+    label = f"{name} {want}" + (" or later" if minimum else "")
+    if shutil.which(cmd[0]) is None:
+        return Item(label, lambda: f"not installed. Install: {hint}")
     try:
-        output = version_text(name, "--version")
-    except ERRORS:
-        return f"not found. Install: {INSTALL[name]}"
-    found = re.search(r"(\d+)\.(\d+)", output)
-    if found and tuple(map(int, found.groups())) >= minimum:
-        return None
-    return f"found {output.splitlines()[0] if output else 'no version'}. Install: {INSTALL[name]}"
+        output = version_text(*cmd)
+    except ERRORS as exc:
+        problem = f"cannot run {cmd[0]}: {' '.join(detail(exc).splitlines())}. Install: {hint}"
+        return Item(label, lambda: problem)
+    if minimum:
+        found = re.search(r"\d+(?:\.\d+)+", output)
+        done = found is not None and numbers(found[0]) >= numbers(want)
+        label += f" ({found[0]} installed)" if found else ""
+    else:
+        done = want in {token.removeprefix("v") for token in re.split(r"[\s(),;]+", output) if token}
+    problem = None if done else f"found {output.splitlines()[0] if output else 'no version'}. Install: {hint}"
+    return Item(label, lambda: problem, blocks=False)
 
 
 def tool_items(stack, codex):
@@ -139,8 +145,13 @@ def tool_items(stack, codex):
     for row in stack.get("row", []):
         if row.get("kind") == "cli" and (codex or row.get("tool") != "codex"):
             rows.setdefault(row["tool"], row)
-    items = [Item(f"{tool} {row['version']}", partial(pinned, row), blocks=False) for tool, row in rows.items()]
-    return items + [Item(f"{name} {'.'.join(map(str, least))} or later", partial(at_least, name, least), blocks=False)
+    items = []
+    for tool, row in rows.items():
+        want = row["version"].removeprefix("v")
+        hint = INSTALL.get(tool, "install {tool} {version} from {source}").format(
+            tool=tool, version=want, source=row["source"])
+        items.append(tool_item(tool, shlex.split(row["version_cmd"]), want, hint, minimum=tool in SELF_UPDATING))
+    return items + [tool_item(name, [name, "--version"], least, INSTALL[name], minimum=True)
                     for name, least in MINIMUMS.items()]
 
 
@@ -176,20 +187,32 @@ def step_items(answers, new_hub, claude, codex):
         Item("Claude worker login", claude_login, command=claude.login_command(claude_home)),
     ]
     if answers.get("engines") == "claude,codex":
-        codex_home = codex.worker_home(stack)
+        codex_home, build = codex.worker_home(stack), codex.engine_row(stack, "codex")
+        auth = codex_home / "auth.json"
+        guard = codex.KIT / "hooks/codex-guard.rules"  # setup_codex_home.py installs it in the home's rules
+        installed_guard = codex_home / "rules" / guard.name
 
         def codex_home_problem():
-            if not codex_home.is_dir():
-                return f"missing {codex_home}"
-            build = codex.engine_row(stack, "codex")
-            return "\n".join(codex.check_config(codex_home, build) + codex.check_pstack(codex_home, pstack)) or None
+            if not auth.is_file():
+                return "waiting for the Codex worker login"
+            stale = not installed_guard.is_file() or installed_guard.read_bytes() != guard.read_bytes()
+            return "\n".join(codex.check_config(codex_home, build) + codex.check_pstack(codex_home, pstack)
+                             + ([f"{installed_guard} differs from {guard}"] if stale else [])) or None
 
-        auth = codex_home / "auth.json"
+        def prepare_codex_home():
+            try:
+                codex.accepted_models(build, codex_home)
+            except ValueError:  # the model cache is missing or stale. Its refresh needs the login.
+                run("codex", "debug", "models", env={"CODEX_HOME": str(codex_home)})
+            kit_script("workers/setup_codex_home.py")
+
+        # A new Codex home takes the login, then the model cache refresh, then setup_codex_home.py.
+        # Codex logs in only to a home that exists, so setup makes the folder before it asks for the login.
         items += [
-            Item(f"Codex worker home {codex_home}", codex_home_problem,
-                 fix=partial(kit_script, "workers/setup_codex_home.py")),
             Item("Codex worker login", lambda: None if auth.is_file() else f"missing {auth}",
+                 fix=partial(codex_home.mkdir, mode=0o700, parents=True, exist_ok=True),
                  command=codex.login_command(codex_home)),
+            Item(f"Codex worker home {codex_home}", codex_home_problem, fix=prepare_codex_home),
         ]
     link = new_hub.user_skill_link()
     items.append(Item("/new-project user skill", lambda: None if new_hub.links_to(link, new_hub.NEW_PROJECT)
@@ -206,11 +229,38 @@ def hub_item(answers, new_hub):
             owner = "OWNER"
         return Item("first project hub", lambda: "waiting for the first project",
                     ask=" and ".join(QUESTIONS[key].format(owner=owner) for key in missing))
-    repo, public = answers["repo"], answers["visibility"] == "public"
+    repo, want = answers["repo"], answers["visibility"]
     hub = Path(answers["hubs"]) / new_hub.repo_name(repo)
     worker = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub)]
 
+    def confirm():
+        """Check the answers against the hub folder and GitHub. Return the repo's visibility, or None before
+        setup creates the repo.
+
+        Refuse what only the person can settle: setup never takes over another project's hub folder and
+        never changes an existing repo's visibility.
+        """
+        config, elsewhere = hub / "hub.toml", "Answer another --repo, or another --hubs folder."
+        if config.is_file():
+            repos = new_hub.read_hub(config)["repos"]
+            if repo.casefold() not in map(str.casefold, repos):
+                raise ValueError(f"{hub} is the hub for {', '.join(repos)}, not {repo}. {elsewhere}")
+        elif hub.is_dir() and any(hub.iterdir()):
+            raise ValueError(f"{hub} holds other files. {elsewhere}")
+        try:
+            actual = json.loads(run("gh", "api", f"repos/{repo}"))["visibility"]
+        except subprocess.CalledProcessError as exc:
+            if "(HTTP 404)" not in (exc.stderr or ""):
+                raise
+            return None
+        if actual != want:
+            answer = f"--visibility {actual}" if actual in VISIBILITIES else "another --repo"
+            raise ValueError(f"{repo} is {actual}, not {want}. Setup does not change an existing repo. "
+                             f"Answer {answer}, or change the repo on GitHub.")
+        return actual
+
     def problem():
+        confirm()
         if not (hub / "hub.toml").is_file():
             return f"missing {hub / 'hub.toml'}"
         done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
@@ -221,15 +271,21 @@ def hub_item(answers, new_hub):
 
     def create():
         install = [*worker, "--repo", repo]
-        if not new_hub.repo_exists(repo):
-            install += ["--create-repo", "--public"] if public else ["--create-repo"]
+        if confirm() is None:
+            install += ["--create-repo", "--public"] if want == "public" else ["--create-repo"]
         run(*install)
 
-    return Item(f"first project hub {hub} ({repo}, {answers['visibility']})", problem, fix=create)
+    return Item(f"first project hub {hub} ({repo}, {want})", problem, fix=create)
 
 
 def show(label, problem):
     print(f"  {'missing' if problem else 'done':<8} {label}" + (f": {problem.splitlines()[0]}" if problem else ""))
+
+
+def next_fix(label, problem):
+    print(f"Next: fix {label}:")
+    for line in problem.splitlines():
+        print(f"  {line}")
 
 
 def main(argv=None):
@@ -237,17 +293,19 @@ def main(argv=None):
     parser.add_argument("--hubs", metavar="DIR", help="folder for project hubs (default ~/dev)")
     parser.add_argument("--engines", choices=ENGINES, help="workers build with Claude, or with Claude and Codex")
     parser.add_argument("--repo", metavar="OWNER/NAME", help="the first project's GitHub repository")
-    parser.add_argument("--visibility", choices=("public", "private"), help="for a first project repo that setup creates")
+    parser.add_argument("--visibility", choices=VISIBILITIES, help="for a first project repo that setup creates")
     parser.add_argument("--kit-url", default=KIT_URL, help="the kit repository to clone")
     args = parser.parse_args(argv)
 
     kit_problem = attempt(partial(refresh_kit, args.kit_url))
-    hand_over()
+    if kit_problem is None:  # run and import code only from a checkout that setup verified
+        hand_over()
     print("agent-kit setup")
-    kit = Item(f"kit checkout {KIT}", lambda: kit_problem)
-    if not (KIT / "workers/new_hub.py").is_file():
-        show(kit.label, kit_problem or f"missing {KIT}")
-        print(f"Next: fix {kit.label}:\n  {kit_problem or 'clone failed'}")
+    kit = Item(f"kit checkout {KIT}", lambda: None)
+    if kit_problem or not (KIT / "workers/new_hub.py").is_file():
+        kit_problem = kit_problem or f"missing {KIT / 'workers/new_hub.py'}"
+        show(kit.label, kit_problem)
+        next_fix(kit.label, kit_problem)
         return 1
     sys.path.insert(0, str(KIT / "workers"))
     import new_hub
@@ -283,9 +341,7 @@ def main(argv=None):
     elif blocker.command:
         print(f"Next: you run: {blocker.command}")
     else:
-        print(f"Next: fix {blocker.label}:")
-        for line in problems[blocker.label].splitlines():
-            print(f"  {line}")
+        next_fix(blocker.label, problems[blocker.label])
     return 1
 
 

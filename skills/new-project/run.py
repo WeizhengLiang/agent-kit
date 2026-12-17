@@ -1,19 +1,19 @@
 """Set up a project hub from the Claude session's start folder."""
 
 import argparse
+import json
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 
 def hubs_folder(kit):
-    """The kit owner keeps hubs beside the kit-owner hub. A kit user keeps them beside the hubs that setup registered."""
-    registry = kit.parent / "hubs.toml"
-    if not (kit.parent / "hub.toml").is_file() and registry.is_file():
-        hubs = tomllib.loads(registry.read_text(encoding="utf-8")).get("hubs")
+    """The kit owner keeps hubs beside the kit-owner hub. A kit user keeps them in the folder that setup saved."""
+    answers = kit.parent / "setup.json"
+    if not (kit.parent / "hub.toml").is_file() and answers.is_file():
+        hubs = json.loads(answers.read_text(encoding="utf-8")).get("hubs")
         if hubs:
-            return Path(hubs[0]).parent
+            return Path(hubs)
     return kit.parent.parent
 
 

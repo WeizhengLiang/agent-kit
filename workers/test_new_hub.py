@@ -80,7 +80,7 @@ elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
     elif endpoint.count("/") == 2:
         if not state["exists"]:
             sys.exit(state.get("lookup_error", "gh: Not Found (HTTP 404)"))
-        print(json.dumps(state["merge"]))
+        print(json.dumps(state["merge"] | {"visibility": state.get("visibility", "private")}))
     else:
         sys.exit("unexpected endpoint " + endpoint)
 elif args[:2] == ["label", "list"]:
@@ -273,9 +273,16 @@ def test_create_repo_seeds_main_before_protection_and_labels(offline, check, vis
     workflow, = [path for path in files if path.startswith(".github/workflows/")]
     assert set(files) == {form, workflow}
     assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
-    config = yaml.load(remote_git("show", f"main:{workflow}"), Loader=yaml.BaseLoader)
+    text = remote_git("show", f"main:{workflow}").decode()
+    config = yaml.load(text, Loader=yaml.BaseLoader)
     assert {"push", "pull_request"} <= set(config["on"])
     assert set(config["jobs"]) == {check}
+    # A public repo runs every PR branch's code, so no runner variable can send its jobs to a self-hosted runner.
+    if visibility == "public":
+        assert config["jobs"][check]["runs-on"] == "ubuntu-latest" and "CI_RUNS_ON" not in text
+    else:
+        assert "vars.CI_RUNS_ON" in config["jobs"][check]["runs-on"]
+    assert "from:<hub>" not in (offline / "CLAUDE.md").read_text()  # the owner's machine labels kit issues
     steps = config["jobs"][check]["steps"]
     assert any("placeholder" in s["name"].lower() and "test" in s["name"].lower() for s in steps)
     for step in steps:
@@ -371,8 +378,10 @@ def test_new_project_via_symlink(tmp_path, kit, occupied, folder, launch, machin
                       "with (Path(__file__).parent / 'calls').open('a') as f:\n"
                       "    print(json.dumps(sys.argv[1:]), file=f)\n"
                       "print('OK hub.toml' if '--check' in sys.argv else 'create hub.toml')\n")
-    if machine == "user":  # no kit-owner hub, and the first hub that setup made sits in the user's hub folder
-        (kit.parent / "hubs.toml").write_text("hubs = " + json.dumps([str(tmp_path / "dev/first")]) + "\n")
+    if machine == "user":  # no kit-owner hub. Setup saved the hub folder, and a later hub sorts first in the registry.
+        (kit.parent / "setup.json").write_text(json.dumps({"hubs": str(tmp_path / "dev"), "engines": "claude"}))
+        hubs = [str(tmp_path / "archive/old"), str(tmp_path / "dev/first")]
+        (kit.parent / "hubs.toml").write_text("hubs = " + json.dumps(hubs) + "\n")
     start = tmp_path / "session/start"
     start.mkdir(parents=True)
     if occupied:
@@ -466,7 +475,7 @@ def test_install_check_and_reinstall(offline):
     subprocess.run(cli, cwd=hub.parent, check=True)
     assert (hub / "product/.git").is_dir()
     guide = (hub / "CLAUDE.md").read_text()
-    assert len(guide.splitlines()) <= 6
+    assert len(guide.splitlines()) <= 7  # six lines, and one more on a machine without a kit-owner hub
     assert "/coord-" not in guide and "/tidy-memory" not in guide
     for item in ("team/product", str(KIT), "Kit-owner hub: **no**", "coordinator skill"):
         assert item in guide
@@ -704,6 +713,9 @@ def test_user_hub_works_without_a_kit_owner_hub(offline, ready_worker_home, monk
     assert not any("team/agent-kit" in cmd for cmd in calls(offline))
     assert tomllib.loads((KIT.parent / "hubs.toml").read_text())["hubs"] == [str(offline)]
     assert not (KIT.parent / "hub.toml").exists()
+    # The coordinator reads the hub's CLAUDE.md in every session, so kit requests skip the kit-change label steps.
+    guide = (offline / "CLAUDE.md").read_text()
+    assert "plain issue" in guide and "without a `from:<hub>` label" in guide and "Never edit, label or merge" in guide
 
     capsys.readouterr()
     assert run(offline, "--check") == 0
@@ -722,6 +734,22 @@ def test_user_hub_works_without_a_kit_owner_hub(offline, ready_worker_home, monk
         config.write('"team/agent-kit" = "check"\n')
     with pytest.raises(ValueError, match="Only the kit owner changes it"):
         new_hub.owned_repo("team/agent-kit")
+
+
+@pytest.mark.parametrize(("machine", "engines", "codex_checked"), [
+    ("user", "claude", False), ("user", "claude,codex", True), ("owner", "claude", True)])
+def test_check_follows_the_engines_saved_by_setup(offline, ready_worker_home, capsys, machine, engines, codex_checked):
+    """A user's stale Codex home does not fail a Claude-only check. The owner's machine always needs both homes."""
+    if machine == "owner":
+        owner_hub()
+    (ready_worker_home / "auth.json").unlink()
+    (KIT.parent / "setup.json").write_text(json.dumps({"engines": engines}))
+    assert run(offline, "--repo", "team/product") == 0
+    capsys.readouterr()
+    assert run(offline, "--check") == int(codex_checked)
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("FAIL worker Codex home") for line in out) == codex_checked
+    assert any(line.startswith("SKIP worker Codex home") for line in out) != codex_checked
 
 
 def test_public_needs_create_repo(offline):

@@ -30,6 +30,10 @@ KIT = Path(__file__).resolve().parents[1]
 NEW_PROJECT = KIT / "skills/new-project"
 LABELS = ("autopilot", "needs-owner", *FIX_LABELS, *INVALID_REVIEW_LABELS)
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+# The coordinator reads the hub's CLAUDE.md in every session, so this overrides the kit-change reference's labels.
+KIT_USER_GUIDE = ("This machine has no kit-owner hub. To ask for a kit change, file a plain issue in the kit's "
+                  "repository without a `from:<hub>` label, and skip the label steps of the kit-change reference. "
+                  "Never edit, label or merge the kit.\n")
 
 
 def command(*args, cwd=None):
@@ -368,13 +372,17 @@ def protect_main(repo, check):
             "-F", "restrictions=null"]
 
 
-def seed_files(check):
+def seed_files(check, public):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", check):
         raise ValueError(f"--create-repo needs a valid Actions job ID for --required-check, got {check!r}")
     template = KIT / "templates/github"
     form = "ISSUE_TEMPLATE/task.yml"
     workflow = "workflows/ci.yml"
     content = (template / workflow).read_text().replace("  ci:\n", f'  "{check}":\n')
+    if public:
+        # A public repo runs the code of every PR branch. Its jobs name a GitHub-hosted runner, so no repository
+        # or organization CI_RUNS_ON variable can send them to a self-hosted runner.
+        content = re.sub(r"(?m)^(\s+runs-on:) .*$", r"\1 ubuntu-latest", content)
     return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode()}
 
 
@@ -442,7 +450,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
     if create_repo:
         if has_checkout:
             raise ValueError(f"creating {repo} needs a new checkout at {checkout}")
-        files = seed_files(check)
+        files = seed_files(check, public)
         create = ["gh", "repo", "create", repo, "--public" if public else "--private"]
         print(shlex.join(create))
         if not dry:
@@ -498,9 +506,9 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
     if not guide_path.is_symlink() and guide_path.is_file():
         refresh_guide_repos(guide_path, repo_list, dry)
     else:
-        guide = (template / "CLAUDE.md").read_text(encoding="utf-8")
-        write_missing(guide_path, guide.format(product=product, repos=repo_list, kit=KIT,
-                                               kit_owner="yes" if kit_owner else "no"))
+        guide = (template / "CLAUDE.md").read_text(encoding="utf-8").format(
+            product=product, repos=repo_list, kit=KIT, kit_owner="yes" if kit_owner else "no")
+        write_missing(guide_path, guide if kit_owner or has_owner_hub() else guide + KIT_USER_GUIDE)
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
     skill_dir = hub / ".claude/skills"
@@ -677,6 +685,16 @@ def has_codex_home():
         return True
 
 
+def needs_codex_home():
+    """The owner's machine always needs both worker homes. A kit user's machine needs the engines that
+    /agent-kit:setup saved in setup.json beside the kit, or without that file, a Codex home that exists."""
+    if has_owner_hub():
+        return True
+    answers = KIT.parent / "setup.json"
+    engines = json.loads(answers.read_text(encoding="utf-8")).get("engines") if answers.is_file() else None
+    return "codex" in engines.split(",") if engines else has_codex_home()
+
+
 def check_hub(hub, create_labels):
     report = Report()
     with report.item("gh auth status"):
@@ -717,11 +735,10 @@ def check_hub(hub, create_labels):
     # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
     # Codex by default, so both worker homes must be ready. A kit user who builds with Claude only has no Codex home.
     homes = [("worker Claude home", setup_claude_home)]
-    if has_owner_hub() or has_codex_home():
+    if needs_codex_home():
         homes.append(("worker Codex home", setup_codex_home))
     else:
-        print("SKIP worker Codex home: not set up on this machine. Build with Claude and run autopilot "
-              "with --reviewer claude")
+        print("SKIP worker Codex home: this machine builds with Claude only. Run autopilot with --reviewer claude")
     for name, home in homes:
         with report.item(name):
             home.require_ready_home()
