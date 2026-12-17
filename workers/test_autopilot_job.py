@@ -2,7 +2,7 @@
 import pytest
 
 import autopilot as ap
-from test_autopilot import COMMIT, HEAD, check, inline_job, labels, ready_worker_home, runner_hubs, world
+from test_autopilot import COMMIT, HEAD, MAIN, check, inline_job, labels, ready_worker_home, runner_hubs, world
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -44,20 +44,23 @@ def test_cleared_review_limit_allows_review_after_last_fix(world):
     assert pull["state"] == "MERGED" and ap.tags(pull) == {"autopilot-fix-2"}
 
 
-@pytest.mark.parametrize("legacy", [("autopilot-review-1",), ("autopilot-review-1", "autopilot-review-2")])
+@pytest.mark.parametrize("legacy", [(), ("autopilot-review-1",), ("autopilot-review-1", "autopilot-review-2")])
 def test_approved_pr_that_falls_behind_updates_and_merges(world, legacy):
     pull = world.prs[0]
     pull["labels"] = labels(*legacy)
-    def advance_main():
+    world.ci_seconds = 300
+    def advance_main():  # another PR merges while the review runs
         if pull["headRefOid"] == HEAD:
-            pull.update(baseRefOid="e" * 40, mergeStateStatus="BEHIND")
+            pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
     world.after_review = advance_main
     assert world.execute() == 0
-    assert [r[2] for r in world.rows() if r[2] in {"review", "updated", "merge"}] == [
-        "review", "updated", "review", "merge"]
-    assert len(world.prompts) == 2 and COMMIT in world.prompts[1]
+    rows = [r for r in world.rows() if r[2] in {"review", "updated", "wait", "merge"}]
+    assert [r[2] for r in rows] == ["review", "updated", "wait", "merge"]
+    assert rows[-1][3] == f"approved {HEAD}, merged {COMMIT}"
+    # The update added only main's content, so the one review covers the new head.
+    assert len(world.prompts) == 1 and world.compared == [(HEAD, COMMIT, MAIN)]
     assert pull["state"] == "MERGED" and ap.tags(pull) == set(legacy)
-    assert not world.has("git", "push")
+    assert world.clock >= world.ci_seconds and not world.has("git", "push")
 
 
 def test_fork_fix_stays_in_the_fork_owners_hub(world):
