@@ -30,7 +30,8 @@ QUESTIONS = {
     "repo": "--repo OWNER/NAME (default {owner}/my-project)",
     "visibility": "--visibility public|private (default public)",
 }
-MINIMUMS = {"python3": "3.11", "git": "2.38"}
+MINIMUMS = {"python3": "3.11", "git": "2.38"}  # the hub commands run these by name from the person's shell
+SHELL_PATH = os.environ.get("AGENT_KIT_SHELL_PATH")  # the shell's PATH, before `uv run` put its Python first
 SELF_UPDATING = {"claude-code"}  # Claude Code updates itself, so a version at or above its pin is done.
 INSTALL = {
     "claude-code": "claude install {version}",
@@ -106,8 +107,9 @@ def record(args, new_hub):
     return answers
 
 
-def version_text(*cmd):
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True)
+def version_text(*cmd, path=None):
+    env = None if path is None else os.environ | {"PATH": path}
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True, env=env)
     return (done.stdout + done.stderr).strip()
 
 
@@ -115,18 +117,18 @@ def numbers(version):
     return tuple(map(int, version.split(".")))
 
 
-def tool_item(name, cmd, want, hint, minimum=False):
+def tool_item(name, cmd, want, hint, minimum=False, path=None):
     """One tool line: version `want` exactly, or with `minimum`, `want` or later and the installed version.
 
     A tool that is not installed, or cannot run, blocks the steps after it, which need it. Another version is
     reported and does not block. An exact pin matches as in `checks/stack_check.py --installed`: one token of
-    the version output.
+    the version output. `path` is the search path for the tool, by default PATH.
     """
     label = f"{name} {want}" + (" or later" if minimum else "")
-    if shutil.which(cmd[0]) is None:
+    if shutil.which(cmd[0], path=path) is None:
         return Item(label, lambda: f"not installed. Install: {hint}")
     try:
-        output = version_text(*cmd)
+        output = version_text(*cmd, path=path)
     except ERRORS as exc:
         problem = f"cannot run {cmd[0]}: {' '.join(detail(exc).splitlines())}. Install: {hint}"
         return Item(label, lambda: problem)
@@ -151,7 +153,7 @@ def tool_items(stack, codex):
         hint = INSTALL.get(tool, "install {tool} {version} from {source}").format(
             tool=tool, version=want, source=row["source"])
         items.append(tool_item(tool, shlex.split(row["version_cmd"]), want, hint, minimum=tool in SELF_UPDATING))
-    return items + [tool_item(name, [name, "--version"], least, INSTALL[name], minimum=True)
+    return items + [tool_item(name, [name, "--version"], least, INSTALL[name], minimum=True, path=SHELL_PATH)
                     for name, least in MINIMUMS.items()]
 
 
@@ -170,6 +172,18 @@ def step_items(answers, new_hub, claude, codex):
             return detail(exc).splitlines()[0]
         return None
 
+    def gh_workflow_scope():
+        """A new repo's first push adds .github/workflows, which GitHub refuses over HTTPS from a token without
+        the workflow scope. An SSH push does not use the token, and a fine-grained token lists no scopes."""
+        status = json.loads(run("gh", "auth", "status", "--active", "--hostname", "github.com", "--json", "hosts"))
+        account = next(iter(status["hosts"].get("github.com", [])), None)
+        if account is None or account.get("state") != "success":
+            return "waiting for the gh login"
+        scopes = {scope.strip() for scope in account.get("scopes", "").split(",")} - {""}
+        if account.get("gitProtocol") == "https" and scopes and "workflow" not in scopes:
+            return "the gh token lacks the workflow scope, which an HTTPS push of .github/workflows needs"
+        return None
+
     def claude_home_problem():
         if not claude_home.is_dir():
             return f"missing {claude_home}"
@@ -181,7 +195,8 @@ def step_items(answers, new_hub, claude, codex):
         return "\n".join(claude.check_login(claude_home)) or None
 
     items = [
-        Item("gh login", gh_login, command="gh auth login"),
+        Item("gh login", gh_login, command="gh auth login --scopes workflow"),
+        Item("gh workflow scope", gh_workflow_scope, command="gh auth refresh --hostname github.com --scopes workflow"),
         Item(f"Claude worker home {claude_home}", claude_home_problem,
              fix=partial(kit_script, "workers/setup_claude_home.py")),
         Item("Claude worker login", claude_login, command=claude.login_command(claude_home)),

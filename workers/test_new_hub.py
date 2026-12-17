@@ -61,6 +61,11 @@ elif args[:3] == ["api", "--method", "PUT"]:
     state["protection"] = {"strict": "required_status_checks[strict]=true" in args, "contexts": [context]}
 elif args == ["auth", "status"]:
     sys.exit(int(not state["login"]))
+elif args[:2] == ["auth", "status"] and "--json" in args:
+    account = {"state": "success", "active": True, "host": "github.com", "tokenSource": "keyring",
+               "gitProtocol": state.get("protocol", "https"),
+               "scopes": state.get("scopes", "gist, read:org, repo, workflow")}
+    print(json.dumps({"hosts": {"github.com": [account]} if state["login"] else {}}))
 elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
     endpoint = args[1]
     if endpoint.endswith("/branches/main/protection"):

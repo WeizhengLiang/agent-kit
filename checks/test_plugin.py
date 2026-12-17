@@ -117,6 +117,8 @@ def test_setup_command_handles_every_next_step():
     front = yaml.safe_load(re.match(r"\A---\n(.*?)\n---\n", text, re.S)[1])
     assert front["description"].strip() and front["disable-model-invocation"] is True
     assert '"${CLAUDE_PLUGIN_ROOT}/setup.py"' in text and "AskUserQuestion" in text
+    # uv run can put its own Python first on PATH, so setup checks python3 on the shell's PATH.
+    assert 'AGENT_KIT_SHELL_PATH="$PATH" uv run ' in text
     script = (PLUGIN / "setup.py").read_text()
     for line in ("Next: answer", "Next: you run:", "Next: fix", "Setup is complete"):
         assert line in script and line.removesuffix(":") in text
@@ -218,7 +220,7 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     assert panel(first)[f"kit checkout {kit}"] == "done" and not claude_home.exists()
 
     waiting = setup("--hubs", str(hubs), "--engines", engines)
-    assert next_step(waiting) == "you run: gh auth login" and not claude_home.exists()
+    assert next_step(waiting) == "you run: gh auth login --scopes workflow" and not claude_home.exists()
     gh_login(tmp_path)
 
     claude_login = setup()
@@ -249,7 +251,7 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     assert done.stdout.splitlines()[-1] == f"Setup is complete. Start `claude` in {hubs / 'product'}."
     codex = "codex" in engines
     expected = ["kit checkout", "claude-code ", *(["codex "] if codex else []), "gh ", "uv ", "python3 3.11 or later",
-                "git 2.38 or later", "gh login", "Claude worker home", "Claude worker login",
+                "git 2.38 or later", "gh login", "gh workflow scope", "Claude worker home", "Claude worker login",
                 *(["Codex worker login", "Codex worker home"] if codex else []),
                 "/new-project user skill", f"first project hub {hubs / 'product'} (team/product, public)"]
     labels = list(panel(done))
@@ -407,3 +409,64 @@ def test_a_repo_at_another_visibility_is_reported_and_left_unchanged(tmp_path, a
     assert panel(mismatch)[f"first project hub {hub} (team/product, private)"] == "missing"
     assert f"team/product is {actual}, not private." in next_step(mismatch) and advice in next_step(mismatch)
     assert changes(calls(tmp_path)[count:]) == []
+
+
+def test_python_is_checked_on_the_shell_path_from_before_uv_run(tmp_path):
+    """`uv run --python '>=3.11'` can put its own Python first on PATH. The hub commands run the shell's python3."""
+    shell = tmp_path / "shell"
+    shell.mkdir()
+    (shell / "git").symlink_to(shutil.which("git"))
+    (shell / "python3").write_text("#!/bin/sh\necho 'Python 3.9.6'\n")
+    (shell / "python3").chmod(0o755)
+    home, setup = make_scratch(tmp_path, AGENT_KIT_SHELL_PATH=str(shell))
+    gh_login(tmp_path)
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "public")
+    (home / ".claude-workers/fake-login").touch()
+    blocked = setup()
+    line = "python3 3.11 or later (3.9.6 installed)"
+    assert blocked.returncode == 1 and "Setup is complete" not in blocked.stdout
+    assert [label for label, state in panel(blocked).items() if state == "missing"] == [line]
+    assert next_step(blocked) == f"fix {line}:\n  found Python 3.9.6. Install: uv python install --default"
+
+
+@pytest.mark.parametrize("visibility", ["public", "private"])
+def test_steps_for_an_existing_public_repo_keep_its_ci_on_github_hosted_runners(tmp_path, visibility):
+    """A self-hosted runner must never run a public repo's PR code, so the copied workflow names ubuntu-latest."""
+    home, setup = make_scratch(tmp_path)
+    gh_login(tmp_path)
+    gh_state(tmp_path, exists=True, visibility=visibility)  # without the task form, the workflow or protection
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", visibility)
+    (home / ".claude-workers/fake-login").touch()
+    steps = setup()
+    assert steps.returncode == 1
+    assert next_step(steps).startswith(f"fix first project hub {tmp_path / 'dev/product'} (team/product, {visibility}):")
+    copy, = [line.strip() for line in next_step(steps).splitlines() if line.strip().startswith("2. ")]
+    assert "templates/github" in copy and ("ubuntu-latest" in copy) == (visibility == "public")
+
+
+def test_an_https_login_without_the_workflow_scope_is_refreshed_before_setup_creates_the_repo(tmp_path):
+    """The new repo's first push adds .github/workflows/ci.yml, which GitHub refuses over HTTPS from a token
+    without the workflow scope."""
+    home, setup = make_scratch(tmp_path)
+    gh_state(tmp_path, login=True, protocol="https", scopes="gist, read:org, repo")
+    blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product",
+                    "--visibility", "public")
+    assert panel(blocked)["gh login"] == "done" and panel(blocked)["gh workflow scope"] == "missing"
+    assert next_step(blocked) == "you run: gh auth refresh --hostname github.com --scopes workflow"
+    assert not any(cmd[:2] == ["repo", "create"] for cmd in calls(tmp_path))
+
+    gh_state(tmp_path, scopes="gist, read:org, repo, workflow")  # what the person's refresh leaves behind
+    setup()
+    (home / ".claude-workers/fake-login").touch()
+    done = setup()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert ["repo", "create", "team/product", "--public"] in calls(tmp_path)
+
+
+@pytest.mark.parametrize(("protocol", "scopes"), [("ssh", "gist, read:org, repo"), ("https", "")])
+def test_a_login_that_pushes_over_ssh_or_lists_no_scopes_needs_no_refresh(tmp_path, protocol, scopes):
+    """An SSH push does not use the gh token, and a fine-grained token has permissions instead of scopes."""
+    home, setup = make_scratch(tmp_path)
+    gh_state(tmp_path, login=True, protocol=protocol, scopes=scopes)
+    lines = panel(setup("--hubs", str(tmp_path / "dev"), "--engines", "claude"))
+    assert lines["gh login"] == lines["gh workflow scope"] == "done"

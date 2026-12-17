@@ -6,7 +6,7 @@ disable-model-invocation: true
 Run setup from any folder. It clones the shared kit to `~/.agent-kit/agent-kit` or pulls it, prints one checklist line per item, and stops at the first item that needs the user.
 
 ```sh
-uv run --no-project --python '>=3.11' "${CLAUDE_PLUGIN_ROOT}/setup.py"
+AGENT_KIT_SHELL_PATH="$PATH" uv run --no-project --python '>=3.11' "${CLAUDE_PLUGIN_ROOT}/setup.py"
 ```
 
 If `uv` is missing, give the user `curl -LsSf https://astral.sh/uv/install.sh | sh` to run in their terminal. Wait until they say it is done, then run setup again.

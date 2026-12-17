@@ -618,12 +618,15 @@ def kit_label(hub, create):
 
 
 def check_repo(report, hub, repo, check, create_labels):
+    """Report the repo's setup items. Return its visibility, or None when the check could not read it."""
+    visibility = None
     with report.item(f"{repo} clone"):
         check_clone(hub, repo)
     with report.item(f"{repo} main protection ({check}, strict)", setup=(repo, "protection")):
         protection(repo, check)
     with report.item(f"{repo} squash merges only", setup=(repo, "settings")):
         settings = json.loads(command("gh", "api", f"repos/{repo}"))
+        visibility = settings.get("visibility")
         if (settings.get("allow_squash_merge"), settings.get("allow_merge_commit"),
                 settings.get("allow_rebase_merge")) != (True, False, False):
             raise MissingRepoSetup(f"Owner command: {shlex.join(merge_settings(repo))}")
@@ -643,15 +646,20 @@ def check_repo(report, hub, repo, check, create_labels):
         for name in LABELS:
             with report.item(f"{repo} label {name}", setup=(repo, "labels")):
                 ensure_label(repo, name, labels, create_labels)
+    return visibility
 
 
-def print_setup_steps(hub, repo, check, missing):
+def print_setup_steps(hub, repo, check, missing, public):
     print(f"First setup for {repo}")
     if "settings" in missing:
         print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
     if "form" in missing:
+        # A public repo runs the code of every PR branch, so no CI_RUNS_ON variable may send its jobs to a
+        # self-hosted runner.
+        runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
+                  if public else "")
         print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
-              f"Copy missing files from {KIT / 'templates/github'} into .github/. "
+              f"Copy missing files from {KIT / 'templates/github'} into .github/. {runner}"
               "If the repo is empty, initialize main with a README first.")
         print(f"  3. Squash merge the PR when {check!r} is green.")
     if "protection" in missing:
@@ -730,8 +738,10 @@ def check_hub(hub, create_labels):
                 if repo_name(repo).lower() != path.name.lower():
                     raise ValueError(f"expected {repo} at {hub / repo_name(repo)}")
                 raise ValueError(f"declare {repo} in {hub / 'hub.toml'} before running it")
+    public = set()
     for repo, check in repos.items():
-        check_repo(report, hub, repo, check, create_labels)
+        if check_repo(report, hub, repo, check, create_labels) == "public":
+            public.add(repo)
     # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
     # Codex by default, so both worker homes must be ready. A kit user who builds with Claude only has no Codex home.
     homes = [("worker Claude home", setup_claude_home)]
@@ -763,7 +773,7 @@ def check_hub(hub, create_labels):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")
     for repo, missing in sorted(report.needs_setup.items()):
-        print_setup_steps(hub, repo, repos[repo], missing)
+        print_setup_steps(hub, repo, repos[repo], missing, repo in public)
     return int(report.failed)
 
 
