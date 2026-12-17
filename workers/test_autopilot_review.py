@@ -1,0 +1,249 @@
+"""Exercise the review step: the reviewer command, its diff, verdict parsing and the invalid-review budget."""
+import json
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import autopilot as ap
+from autopilot_review import parse_review
+from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
+
+REAL_RUN = subprocess.run
+
+
+def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_home, monkeypatch):
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "diff"]:
+            (ready_worker_home.parent / "claude worker home/settings.json").unlink()
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "claude") == 1
+    assert not world.prompts and not ap.tags(world.prs[0])
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_review_to_merge_on_reviewed_head(world, reviewer):
+    rc = world.execute("--reviewer", reviewer)
+    assert rc == 0 and world.has("gh", "pr", "merge")
+    assert not ap.tags(world.prs[0])
+    assert len(world.prompts) == 1 and "Must work 1" in world.prompts[0]
+    assert world.has(reviewer) and not any("--admin" in cmd for cmd in world.calls)
+    assert all(len(r) == 5 and r[4] for r in world.rows())
+    assert any(r[2] == "merge" and HEAD in " ".join(r) for r in world.rows())
+    if reviewer == "claude":
+        cmd = next(c for c in world.calls if c[0] == "claude")
+        assert cmd[cmd.index("--output-format") + 1] == "json"
+        assert cmd[cmd.index("--setting-sources") + 1] == "user"  # the PR cannot supply hooks or settings
+        schema = json.loads(cmd[cmd.index("--json-schema") + 1])
+        assert set(schema["required"]) == {"verdict", "findings"}
+        assert set(schema["properties"]["verdict"]["enum"]) == {"approve", "changes"}
+        assert schema["properties"]["findings"]["type"] == "array"
+
+
+def test_claude_review_names_binary_and_oversized_files_without_their_bodies(world, monkeypatch, tmp_path):
+    repo = tmp_path / "pr"
+    repo.mkdir()
+
+    def git(*args):
+        REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
+                 capture_output=True)
+
+    def write(path, content):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(content)
+
+    skipped = {
+        "public/assets/tracks/case1.json": (json.dumps([[f / 24] * 16 for f in range(17_000)]).encode(), "1",
+                                            False),
+        "wide.txt": (b"w" * 12_000 + b"\n", "1", False),
+        "tall.txt": ((b"t" * 99 + b"\n") * 3_000, "3,000", False),
+        "latin1.txt": ("café\n".encode("latin-1") * 50_000, "50,000", False),
+        "piece.glb": (b"glTF\x02\x00\x00\x00" + bytes(1_000), "N/A (binary)", False),
+        "manual.pdf": (b"%PDF-1.7\n" + bytes(500), "N/A (binary)", False),
+        "retired.json": (b"[" + b"0," * 150_000 + b"0]", "1", True),
+        "retired.glb": (b"glTF\x02\x00\x00\x00" + bytes(range(256)) * 8, "N/A (binary)", True),
+    }
+    git("init", "-q", "-b", "main")
+    git("config", "color.diff", "always")
+    git("config", "diff.astext.textconv", "head -c 8")
+    git("config", "diff.submodule", "log")
+    git("config", "diff.ignoreSubmodules", "all")
+    write(".gitattributes", b"*.pdf diff=astext\n")
+    write("src/app.py", b"print('old')\n")
+    for path, (content, _, deleted) in skipped.items():
+        if deleted:
+            write(path, content)
+    git("add", "-A")
+    git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+    git("commit", "-qm", "base")
+    git("switch", "-qc", "topic")
+    for path, (content, _, deleted) in skipped.items():
+        if deleted:
+            (repo / path).unlink()
+        else:
+            write(path, content)
+    write("src/app.py", b"print('reviewed')\n")
+    write("notes.txt", "café\n".encode("latin-1"))
+    git("add", "-A")
+    git("update-index", "--add", "--cacheinfo", f"160000,{'2' * 40},vendor/lib")
+    git("commit", "-qm", "topic")
+
+    copies, git_output = {}, []
+
+    def run(cmd, **kw):
+        if cmd[:2] in (["git", "diff"], ["git", "cat-file"]):
+            result = REAL_RUN(cmd, **{**kw, "cwd": repo})
+            git_output.append(result.stdout)
+            return result
+        if cmd[0] == "claude":
+            copies.update((p, Path(p).read_bytes()) for p in re.findall(r" at (/.+?) if you need it", kw["input"]))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "claude") == 0 and world.has("gh", "pr", "merge")
+
+    prompt = world.prompts[0]
+    assert "+print('reviewed')" in prompt and "+caf\ufffd" in prompt and "\x1b[" not in prompt
+    sections = prompt.split("diff --git ")
+    for path, (content, lines, deleted) in skipped.items():
+        section = next(s for s in sections if s.startswith(f"a/{path} b/{path}"))
+        assert f"File size {len(content):,} bytes, line count {lines}." in section
+        assert len(section) < 1_000
+        assert not deleted or copies[re.search(r" at (/.+?) if you need it", section)[1]] == content
+    assert "vendor/lib" in prompt and "2222222" in prompt
+    kept_binaries = [content for content, lines, deleted in skipped.values()
+                     if lines == "N/A (binary)" and not deleted]
+    assert not any(content in out for content in kept_binaries for out in git_output if isinstance(out, bytes))
+
+
+APPROVAL = '{"verdict":"approve","findings":[{"severity":"info","message":"Check CI."}]}'
+FENCED_APPROVAL = "```json\n" + APPROVAL + "\n```\n\n"
+
+@pytest.mark.parametrize("output", [APPROVAL, FENCED_APPROVAL], ids=["bare", "pr-27-fence"])
+def test_text_review_verdict(output):
+    assert parse_review(output, "codex") == json.loads(APPROVAL)
+
+
+# Codex output on 3d_experiment_w_sculta PR #76, recorded as invalid with "Extra data".
+SCULTA_76_REVIEW = """\
+{"verdict":"changes","findings":["Continue opens the wrong case after a caravan reload.","Caravan entry decodes and validates the collapse recording twice.","The proof predates the final clue objects."]}
+
+Full review comments:
+
+- [P1] Make Continue reopen the saved caravan case — …/tests/e2e/case2/caravan-stop.spec.ts:21-25
+"""
+
+
+SCULTA_76_FINDINGS = [
+    "Continue opens the wrong case after a caravan reload.",
+    "Caravan entry decodes and validates the collapse recording twice.",
+    "The proof predates the final clue objects.",
+]
+
+
+def test_codex_full_review_comments_heading():
+    assert parse_review(SCULTA_76_REVIEW, "codex") == {"verdict": "changes", "findings": [
+        *SCULTA_76_FINDINGS,
+        "- [P1] Make Continue reopen the saved caravan case — …/tests/e2e/case2/caravan-stop.spec.ts:21-25",
+    ]}
+
+
+def test_codex_verdict_without_comments_section():
+    verdict = SCULTA_76_REVIEW.split("\n\n")[0]
+    assert parse_review(verdict, "codex") == {"verdict": "changes", "findings": SCULTA_76_FINDINGS}
+
+
+@pytest.mark.parametrize("heading", ["Review comment:", "Review comments:", "Full review comments:"])
+@pytest.mark.parametrize("verdict", [APPROVAL + "\n\n", FENCED_APPROVAL], ids=["bare", "fenced"])
+def test_codex_comments_heading(verdict, heading):
+    review = parse_review(f"{verdict}{heading}\n\n- Fix empty input\n", "codex")
+    assert review == {"verdict": "changes", "findings": [*json.loads(APPROVAL)["findings"], "- Fix empty input"]}
+
+
+@pytest.mark.parametrize("output", [
+    FENCED_APPROVAL + FENCED_APPROVAL, "Review:\n" + FENCED_APPROVAL,
+    APPROVAL + "\nLooks good.", APPROVAL.replace("approve", "maybe"),
+    '{"verdict":"approve","findings":[NaN]}',
+], ids=["two-blocks", "leading-prose", "trailing-prose", "wrong-verdict", "invalid-number"])
+def test_invalid_text_verdict(output):
+    with pytest.raises(ValueError):
+        parse_review(output, "codex")
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"structured_output": {"verdict": "maybe", "findings": []}},
+    {"structured_output": {"verdict": "approve", "findings": "none"}},
+    {"is_error": True, "structured_output": json.loads(APPROVAL)},
+])
+def test_claude_requires_a_valid_structured_field(fields):
+    output = json.dumps({"type": "result", "subtype": "success", "result": APPROVAL, **fields})
+    with pytest.raises(ValueError):
+        parse_review(output, "claude")
+
+
+@pytest.mark.parametrize("reviewer", ["claude", "codex"])
+def test_two_invalid_reviews_pause_the_pr_across_restarts(world, reviewer):
+    world.verdict = {"verdict": "approve"}  # missing required findings
+    world.after_review = lambda: world.advance_head(COMMIT)
+    world.execute("--reviewer", reviewer, "--hours", "0.0002")
+    assert len(world.prompts) == 1 and ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"}
+    assert world.execute("--reviewer", reviewer) == 0
+    assert len(world.prompts) == 2 and "needs-owner" in ap.tags(world.prs[0])
+    assert "autopilot-invalid-review-2" in ap.tags(world.prs[0])
+    assert "needs-owner" not in ap.tags(world.issues[0])
+    assert not world.has("gh", "pr", "merge") and not world.has("git", "push")
+
+
+def test_valid_second_review_can_merge(world):
+    world.verdict = {"verdict": "maybe", "findings": []}
+    world.after_review = lambda: setattr(world, "verdict", json.loads(APPROVAL))
+    assert world.execute("--reviewer", "claude") == 0
+    assert len(world.prompts) == 2 and world.has("gh", "pr", "merge")
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"}
+
+
+@pytest.mark.parametrize("failure", ["nonzero-exit", "missing-output"])
+def test_reviewer_without_output_uses_invalid_verdict_budget(world, monkeypatch, failure):
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if "review" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).unlink()
+            if failure == "nonzero-exit":
+                raise subprocess.CalledProcessError(1, cmd)
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert len(world.prompts) == 2
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1", "autopilot-invalid-review-2", "needs-owner"}
+
+
+def test_reviewer_native_comments_always_start_a_fix(world, monkeypatch, ready_worker_home):
+    monkeypatch.setenv("CODEX_HOME", str(world.repo.parent / "owner"))
+    codex_runs = []
+    def rendered(cmd, **kw):
+        if cmd[0] == "codex":
+            assert Path(kw["env"]["CODEX_HOME"]) == ready_worker_home
+            assert "--ignore-user-config" not in cmd
+            codex_runs.append("review" if "review" in cmd else "fix")
+        result = world.run(cmd, **kw)
+        if "review" in cmd:
+            file = Path(cmd[cmd.index("-o") + 1])
+            file.write_text(file.read_text() + "\n\nReview comment:\n\n- Fix empty input")
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    monkeypatch.setattr(subprocess, "run", rendered)
+    assert world.execute() == 0
+    assert codex_runs == ["review", "fix"]
+    assert world.has("git", "push") and not world.has("gh", "pr", "merge")
+    assert "Fix empty input" in world.prompts[-1]
+
+
+def test_claude_reviewer_holds_a_slot_and_engine_flag_picks_codex(claude_world):
+    claude_world.prs = []
+    assert claude_world.execute("--engine", "codex", "--reviewer", "claude") == 0
+    assert claude_world.has("codex", "exec", "-s", "workspace-write") and claude_world.has("gh", "pr", "merge")
+    reviews = [c for c in claude_world.calls if c[0] == "claude"]
+    assert len(reviews) == 1 and "--json-schema" in reviews[0] and claude_world.slots == [1]

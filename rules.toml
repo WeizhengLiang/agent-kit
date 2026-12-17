@@ -86,27 +86,36 @@ enforced_by = ["checks/rules_check.py", "checks/test_rules_check.py"]
 [[rule]]
 id = "autopilot-approved-queue"
 source = "2026-12-05 #19: Unattended dispatch needs owner opt-in, closed blockers and disjoint worker scopes. 2026-12-09 #57 review: a launch that waited for a run slot did not check the issue again."
-enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
+enforced_by = [
+    "workers/autopilot.py", "workers/autopilot_github.py", "workers/autopilot_job.py", "workers/autopilot_fix.py",
+    "workers/test_autopilot.py", "workers/test_autopilot_fix.py",
+]
 
 [[rule]]
 id = "autopilot-reviewed-head"
 source = "2026-12-05 #19: A push during review can invalidate an approval before the merge helper starts."
-enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
+enforced_by = [
+    "workers/autopilot_merge.py", "workers/autopilot_ci.py", "workers/autopilot_job.py",
+    "workers/test_autopilot_merge.py", "workers/test_autopilot_ci.py",
+]
 
 [[rule]]
 id = "autopilot-fix-round-limit"
 source = "2026-12-05 #19: Failed CI and review findings need a shared two-round budget that survives restarts."
-enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
+enforced_by = [
+    "workers/autopilot_fix.py", "workers/autopilot_job.py", "workers/autopilot.py",
+    "workers/test_autopilot_fix.py", "workers/test_autopilot_job.py",
+]
 
 [[rule]]
 id = "autopilot-run-limits"
 source = "2026-12-05 #19: Overnight runs need a deadline, empty-queue and failure stops, and a read-only preview."
-enforced_by = ["workers/autopilot.py", "workers/test_autopilot.py"]
+enforced_by = ["workers/autopilot.py", "workers/autopilot_github.py", "workers/test_autopilot.py", "workers/test_autopilot_github.py"]
 
 [[rule]]
 id = "product-rules-at-merge"
 source = "2026-12-05 #21: Product CI could not run the private kit's checker, leaving the product rule table unchecked."
-enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_merge_pr.py", "workers/autopilot.py", "workers/test_autopilot.py"]
+enforced_by = ["checks/rules_check.py", "workers/merge_pr.py", "workers/test_merge_pr.py", "workers/autopilot_merge.py", "workers/test_autopilot_merge.py"]
 
 [[rule]]
 id = "worker-codex-home"
@@ -116,7 +125,10 @@ enforced_by = [
     "workers/new_hub.py", "workers/test_new_hub.py",
     "workers/setup_claude_home.py", "workers/test_setup_claude_home.py",
     "workers/run_workers.py", "workers/test_run_workers.py",
-    "workers/autopilot.py", "workers/test_autopilot.py",
+    "workers/autopilot.py", "workers/autopilot_github.py", "workers/autopilot_job.py",
+    "workers/autopilot_review.py", "workers/autopilot_fix.py",
+    "workers/test_autopilot.py", "workers/test_autopilot_github.py", "workers/test_autopilot_job.py",
+    "workers/test_autopilot_review.py",
     "checks/stack_check.py", "checks/test_stack_check.py",
 ]
 

@@ -1,0 +1,160 @@
+"""One queue item: its fields, revalidation, labels, and dispatch to its CI, review, merge and fix steps."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from autopilot_ci import CiSteps
+from autopilot_fix import FixSteps
+from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
+from autopilot_merge import MergeStep
+from autopilot_review import ReviewStep
+from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
+import run_workers as launcher
+
+
+@dataclass
+class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
+    repo: str
+    remote: str
+    repo_url: str
+    reviewer: str
+    log: str
+    issue: dict
+    action: str
+    pr: dict = field(default_factory=dict)
+    checks: list = field(default_factory=list)
+    start: str = ""
+    engine: str = ""  # the queue always sets it
+
+    @property
+    def item(self):
+        return f"pr#{self.pr['number']}" if self.pr else f"issue#{self.issue['number']}"
+
+    def record(self, action, reason, evidence=None):
+        audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
+
+    def live(self, *, escalating=False, check_revisions=True):
+        n = self.issue["number"]
+        issue = gh(self.repo, "issue", "view", str(n), "--repo", self.remote, "--json", ISSUE_FIELDS)
+        if issue["state"] != "OPEN" or "autopilot" not in tags(issue) or (
+                "needs-owner" in tags(issue) and not escalating) or issue["body"] != self.issue["body"]:
+            raise Stale("issue closed, paused or edited")
+        if self.pr:
+            current = gh(self.repo, "pr", "view", str(self.pr["number"]), "--repo", self.remote,
+                         "--json", PR_FIELDS)
+            fields = ("state", "headRefName", "baseRefName", "isCrossRepository",
+                      "isDraft", "closingIssuesReferences")
+            if check_revisions:
+                fields += ("headRefOid", "baseRefOid")
+            for key in fields:
+                if current[key] != self.pr[key]:
+                    raise Stale(f"PR {key} changed")
+            if "needs-owner" in tags(current) and not escalating:
+                raise Stale("PR has needs-owner")
+            return issue, current
+        prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--state", "open",
+                 "--limit", LIST_LIMIT, "--json", "closingIssuesReferences")
+        if any(n in refs(p, self.repo_url) for p in prs):
+            raise Stale("an open PR already closes this issue")
+
+    def label(self, kind, name):
+        require_homes(self.engine, self.reviewer)
+        item = self.pr if kind == "pr" else self.issue
+        run(["gh", kind, "edit", str(item["number"]), "--repo", self.remote, "--add-label", name],
+            cwd=self.repo)
+        self.record("label", f"{kind}#{item['number']} {name}")
+
+    def checkout(self, wt):
+        branch = self.pr["headRefName"]
+        # A private clone gives the reviewer a local main at the fetched base, independent
+        # of the owner's checkout and any worktree already using the PR branch.
+        origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
+        run(["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", self.repo,
+             "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=self.repo)
+        run(["git", "fetch", "--quiet", "origin", f"refs/pull/{self.pr['number']}/head"], cwd=wt)
+        head, base = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
+        if (head, base) != (self.pr["headRefOid"], self.pr["baseRefOid"]):
+            raise Stale("branch moved before checkout")
+        run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
+
+    def escalate(self, rounds):
+        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
+        if rounds[-1] not in tags(pr):
+            raise Stale(f"{rounds[-1]} label changed")
+        if "needs-owner" not in tags(pr):
+            self.label("pr", "needs-owner")
+        if rounds == FIX_LABELS and "needs-owner" not in tags(issue):
+            self.label("issue", "needs-owner")
+
+    def record_attempt(self, rounds):
+        # Invalid verdicts accrue to the PR even if a revision moved during review.
+        _, current = self.live(check_revisions=rounds == FIX_LABELS)
+        labels = tags(current)
+        if rounds[-1] in labels:
+            raise Stale(f"{rounds[-1]} already used")
+        label = rounds[1] if rounds[0] in labels else rounds[0]
+        self.label("pr", label)
+        return label
+
+    def pause_fork(self):
+        self.label("pr", "needs-owner")
+        self.record("needs-owner", "fork branch changes belong to its owner")
+
+    def perform(self, scratch):
+        if self.action == "needs-owner":
+            self.escalate(INVALID_REVIEW_LABELS if INVALID_REVIEW_LABELS[-1] in tags(self.pr) else FIX_LABELS)
+            return
+        self.live()
+        if self.action == "launch":
+            self.launch()
+            return
+        if self.pr["isCrossRepository"] and self.action in {"fork-owner", "update", "fix"}:
+            self.pause_fork()
+            return
+        details = ""
+        if self.action == "update":
+            updated = run(["gh", "pr", "update-branch", str(self.pr["number"]), "--repo", self.remote],
+                          cwd=self.repo, check=False)
+            if not updated.returncode:
+                self.record("updated", "base merged by GitHub")
+                return
+            _, current = self.live()
+            if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
+                    "conflict" not in updated.stderr.lower()):
+                raise RuntimeError(updated.stderr)
+            details = ("Resolve the merge conflicts with origin/main. Stage each resolution "
+                       "with git add or git rm and leave the merge uncommitted.")
+        if self.action == "fix":
+            details += self.failure_logs()
+        wt = scratch / "worktree"
+        self.checkout(wt)
+        (scratch / "gh").mkdir()
+        if self.action == "review":
+            verdict = self.review(wt, scratch)
+            self.live()
+            if verdict["verdict"] == "approve":
+                self.merge(next(c["name"] for c in self.checks if c["conclusion"] == "success"), wt)
+                return
+            if self.pr["isCrossRepository"]:
+                self.pause_fork()
+                return
+            details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
+            self.record("fix", details)
+        self.fix(wt, scratch, details, conflict=self.action == "update")
+
+
+def worker(job, scratch):
+    try:
+        job.perform(scratch)
+    except launcher.HomeNotReady as exc:
+        # The coordinator must stop even if the home is repaired before its next poll.
+        (scratch / "home-refusal").write_text(str(exc), encoding="utf-8")
+        job.record("stop", str(exc))
+        return 1
+    except Stale as exc:
+        job.record("skip", str(exc))
+    except ERRORS as exc:
+        job.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+        return 1
+    return 0

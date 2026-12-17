@@ -31,3 +31,6 @@ log=$(mktemp "$logs/autopilot.XXXXXX")
 nohup python3 "$kit/workers/autopilot.py" --repo "$checkout" --hours "$hours" --reviewer "$reviewer" >"$log" 2>&1 </dev/null &
 echo "$! $log"
 ```
+
+`workers/autopilot.py` holds the command line, the run loop and the queue, and `autopilot_github.py` holds the commands, GitHub reads and audit log that every module shares.
+Each item runs in `autopilot_job.py`, which calls the steps in `autopilot_ci.py`, `autopilot_review.py`, `autopilot_merge.py` and `autopilot_fix.py`.
