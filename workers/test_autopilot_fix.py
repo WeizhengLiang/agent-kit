@@ -13,8 +13,8 @@ import pytest
 import autopilot as ap
 import run_workers
 import setup_claude_home
-from test_autopilot import (COMMIT, SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home,
-                            runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, MAIN, SECOND_COMMIT, check, claude_world, labels, ready_claude_home,
+                            ready_worker_home, runner_hubs, world)
 from test_autopilot import issue as make_issue
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
 from test_setup_claude_home import (WORKERS, held_slots, local_claude_runs, undenied_store_outside_the_root,
@@ -82,6 +82,69 @@ def test_conflict_outside_allowed_paths_never_reaches_worker(world):
     world.conflicts = b"other/file\0"
     assert world.execute() == 1
     assert not world.prompts and not world.has("git", "push")
+
+
+def stop_after_push(world, monkeypatch, run=None):
+    """Run commands with run, or the world's, and stop the queue once a fix round pushed."""
+    run = run or world.run
+    def stop(cmd, **kw):
+        result = run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    monkeypatch.setattr(subprocess, "run", stop)
+
+
+def test_conflict_fix_starts_resolves_and_pushes_while_github_shows_an_old_base(world, monkeypatch):
+    """Autopilot run of 2026-12-17: main moved, and hours later GitHub still showed the older base of the conflicting
+    PRs #103 and #107. gh pr update-branch refused them, and their checkouts stopped with "branch moved before
+    checkout", so no fix round started."""
+    pull = world.prs[0]
+    pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    world.mains.append(MAIN)  # GitHub still shows BASE as the PR's base
+    stop_after_push(world, monkeypatch)
+    world.execute("--hours", "0.01")  # the code before the fix skipped each poll's update until this deadline
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert [r[0] for r in rows] == ["update", "label", "push"], rows
+    assert world.has("gh", "pr", "update-branch") and world.has("git", "merge", "--no-ff", "--no-commit", MAIN)
+    assert len(world.prompts) == 1 and "Resolve the merge conflicts" in world.prompts[0]
+    assert rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT}, Worker model:")
+    assert pull["headRefOid"] == COMMIT and pull["baseRefOid"] == BASE
+
+
+@pytest.mark.parametrize("worker", ["keeps the merge", "merges main again"])
+def test_conflict_fix_publishes_only_its_merge_of_the_main_commit_it_checked_out(world, monkeypatch, worker):
+    """GitHub still shows an older base, and main moves again while the worker resolves the conflicts. The round
+    publishes its merge of the main commit that it checked out. A worker that merges main's new tip instead publishes
+    nothing, as the scope check compares with the round's own merge."""
+    pull = world.prs[0]
+    pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    world.mains.append(MAIN)
+    later = iter(c * 40 for c in "789")
+    merge_heads = []
+    def resolve():
+        world.mains.append(next(later))  # another PR merges
+        if worker == "merges main again":
+            merge_heads.append(world.main_tip())
+    world.after_fix = resolve
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "merge"]:
+            merge_heads.append(world.main_tip())  # the clone's main
+        if cmd[:3] == ["git", "rev-parse", "MERGE_HEAD"]:
+            world.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, merge_heads[-1] + "\n", "")
+        return world.run(cmd, **kw)
+    stop_after_push(world, monkeypatch, run)
+    world.execute("--hours", "0.01")
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert [r for r in rows if r[0] == "skip" and "checkout" in r[1]] == []
+    if worker == "keeps the merge":
+        assert merge_heads == [MAIN] and len(world.prompts) == 1
+        assert world.has("git", "push") and pull["headRefOid"] == COMMIT
+    else:  # both rounds refuse it, and the PR waits for its owner
+        assert [r[1] for r in rows if r[0] == "failure"] == ["merge parent changed"] * 2
+        assert len(world.prompts) == 2 and not world.has("git", "commit") and not world.has("git", "push")
+        assert "needs-owner" in ap.tags(pull)
 
 
 @pytest.mark.parametrize("last_verdict", ["approve", "changes"])

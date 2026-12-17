@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass, field
 
 from autopilot_ci import CiSteps, ci_state
@@ -9,7 +10,7 @@ from autopilot_fix import FixSteps
 from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
-from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
+from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
 import run_workers as launcher
 
 
@@ -78,17 +79,26 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.record("label", f"{kind}#{item['number']} {name}")
 
     def checkout(self, wt):
+        """Check out the PR head in a clone of main, and return the clone's main commit."""
         branch = self.pr["headRefName"]
-        # A private clone gives the reviewer a local main at the fetched base, independent
+        # A private clone gives the reviewer a local main at main's tip, independent
         # of the owner's checkout and any worktree already using the PR branch.
         origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
         run(["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", self.repo,
              "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=self.repo)
         run(["git", "fetch", "--quiet", "origin", f"refs/pull/{self.pr['number']}/head"], cwd=wt)
-        head, base = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
-        if (head, base) != (self.pr["headRefOid"], self.pr["baseRefOid"]):
+        head, main = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
+        if head != self.pr["headRefOid"]:
             raise Stale("branch moved before checkout")
+        # GitHub can show an old base for hours after main moved, as for a conflicting PR. Ask origin.
+        try:
+            tip = self.main_tip()
+        except subprocess.TimeoutExpired as exc:  # the next poll reads it again
+            raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
+        if tip != main:
+            raise Stale(f"main moved to {tip} during checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
+        return main
 
     def escalate(self, rounds):
         issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
@@ -147,7 +157,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if self.action == "fix":
             details += self.failure_logs()
         wt = scratch / "worktree"
-        self.checkout(wt)
+        main = self.checkout(wt)
         (scratch / "gh").mkdir()
         if self.action == "merge":  # the queue kept an approval of an earlier head
             if self.approval_covers(wt, self.pr["headRefOid"]):
@@ -172,7 +182,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)
-        self.fix(wt, scratch, details, conflict=self.action == "update")
+        self.fix(wt, scratch, details, merge=main if self.action == "update" else "")
 
 
 def worker(job, scratch):

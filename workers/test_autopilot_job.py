@@ -8,7 +8,7 @@ import pytest
 
 import autopilot as ap
 import run_workers as launcher
-from test_autopilot import (COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, check, inline_job, labels,
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, check, inline_job, labels,
                             ready_worker_home, runner_hubs, world)
 
 
@@ -385,3 +385,85 @@ def test_kept_approval_of_an_uncovered_head_waits_for_its_update_and_checks(worl
     # The second review reads the update of the pushed head, once its checks pass.
     assert len(world.prompts) == 2 and COMMIT in world.prompts[1]
     assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+@pytest.mark.parametrize(("action", "steps"), [
+    ("review", ["review", "wait", "merge"]),
+    ("fix", ["fix", "label", "push", "review", "wait", "merge"]),
+    ("update", ["update", "label", "push", "review", "wait", "merge"]),
+    ("merge", ["review", "wait", "skip", "merge", "wait", "merge"]),
+])
+def test_every_action_checks_out_a_pr_whose_old_base_github_still_shows(world, monkeypatch, action, steps):
+    """Autopilot run of 2026-12-17: main had moved hours before, and GitHub still showed older bases for the
+    conflicting PRs #103 and #107. Each of their updates stopped with "branch moved before checkout"."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)  # GitHub shows BASE as the PR's base
+    if action == "fix":
+        world.checks = [check(conclusion="failure")]
+    elif action == "update":
+        pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    elif action == "merge":  # GitHub skipped the approved head's required check, so the merge waits for a rerun
+        world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+        first_worker = ap.worker
+        def worker(job, scratch):
+            code = first_worker(job, scratch)
+            monkeypatch.setattr(ap, "worker", first_worker)
+            world.checks[1]["conclusion"] = "success"  # the owner reruns the required check
+            return code
+        monkeypatch.setattr(ap, "worker", worker)
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:  # the fix round resolved the conflicts
+            pull.update(mergeStateStatus="CLEAN", mergeable="MERGEABLE")
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")  # the code before the fix skipped each poll's item until this deadline
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert [r[3] for r in rows if r[2] == "skip" and "checkout" in r[3]] == []
+    assert [r[2] for r in rows] == steps
+    assert pull["state"] == "MERGED" and pull["baseRefOid"] == BASE
+
+
+@pytest.mark.parametrize("moved", ["head", "main"])
+def test_a_move_during_checkout_stops_the_job_while_github_shows_an_old_base(world, monkeypatch, moved):
+    """GitHub still shows an older base than main's tip. While the job checks out the PR, its author pushes, or another
+    PR merges after the job cloned main. The next poll reviews the PR again."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)
+    later = "9" * 40
+    moves = []
+    def run(cmd, **kw):
+        if not moves and cmd[:2] == (["git", "clone"] if moved == "head" else ["git", "ls-remote"]):
+            moves.append(cmd)
+            if moved == "head":
+                world.advance_head(SECOND_COMMIT)
+            else:
+                world.mains.append(later)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    reason = "branch moved before checkout" if moved == "head" else f"main moved to {later} during checkout"
+    assert [r[2:4] for r in rows if r[2] in {"review", "skip"}] == [
+        ["review", "head checks passed"], ["skip", reason], ["review", "head checks passed"]]
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED"
+    assert pull["headRefOid"] == (SECOND_COMMIT if moved == "head" else HEAD)
+
+
+def test_timeout_reading_mains_tip_during_checkout_defers_the_item(world, monkeypatch):
+    """Reading main's tip from origin ran out of time while the job checked out the PR. As after a timeout reading it
+    for a comparison, the next poll tries again."""
+    pull = world.prs[0]
+    world.mains.append(MAIN)
+    timed_out = []
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "ls-remote"] and not timed_out:
+            timed_out.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert [r[2] for r in rows] == ["review", "skip", "review", "wait", "merge"], rows
+    assert rows[1][3].startswith("reading main's tip ran out of time")
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED"

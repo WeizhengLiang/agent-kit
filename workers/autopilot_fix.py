@@ -48,14 +48,15 @@ class FixSteps:
                 self.escalate(FIX_LABELS)
             raise
 
-    def fix(self, wt, scratch, details, conflict=False):
+    def fix(self, wt, scratch, details, merge=""):
+        """Run a fix round. For a conflict fix, merge is the main commit that the job checked out."""
         if FIX_LABELS[-1] in tags(self.pr):
             self.escalate(FIX_LABELS)
             return
         allowed = launcher._allowed_paths(self.issue["body"])
         baseline = head = self.pr["headRefOid"]
-        if conflict:
-            merged = run(["git", "merge", "--no-ff", "--no-commit", "origin/main"], cwd=wt, check=False)
+        if merge:
+            merged = run(["git", "merge", "--no-ff", "--no-commit", merge], cwd=wt, check=False)
             if merged.returncode:
                 conflicts = launcher._changed_paths(wt, run, "--diff-filter=U")
                 if not conflicts:
@@ -100,15 +101,15 @@ class FixSteps:
                 if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
                         run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
                     raise ValueError("worker changed branch or committed")
-                if conflict:
-                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != self.pr["baseRefOid"]:
+                if merge:
+                    if run(["git", "rev-parse", "MERGE_HEAD"], cwd=wt).stdout.strip() != merge:
                         raise ValueError("merge parent changed")
                     if launcher._changed_paths(wt, run, "--diff-filter=U"):
                         raise ValueError("worker left unresolved conflicts in the index")
                 run(["git", "add", "-A"], cwd=wt)
                 staged = launcher._changed_paths(wt, run, "--cached", baseline)
                 launcher._check_changed_paths(staged, allowed)
-                if not staged and not conflict:
+                if not staged and not merge:
                     raise ValueError("fix worker made no changes")
                 run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}\n\n{model}"], cwd=wt)
                 commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
