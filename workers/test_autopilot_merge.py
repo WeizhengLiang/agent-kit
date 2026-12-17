@@ -2,13 +2,14 @@
 while an approved PR waits for its checks."""
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import autopilot as ap
 import merge_pr
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
-                            labels, ready_worker_home, runner_hubs, world)
+                            issue, labels, pr, ready_worker_home, runner_hubs, world)
 
 
 def behind_after_review(world, base=MAIN):
@@ -109,6 +110,31 @@ def test_head_race_inside_merge_helper_refuses_publication(world, monkeypatch):
     assert world.prs[0]["headRefOid"] == COMMIT and not world.has("gh", "pr", "merge")
     assert world.compared == [(HEAD, COMMIT, BASE)] * 2  # merge_pr's comparison, then the merge step's
     assert any(r[2] == "skip" and "src/extra" in r[3] for r in world.rows())
+
+
+def test_push_beyond_the_review_during_the_merge_is_reviewed_once_its_required_check_passes(world, monkeypatch):
+    """The author pushed beyond the review as the merge began, and GitHub skipped the required check on the push."""
+    pull = world.prs[0]
+    pushed, reviews = [], []
+    def run(cmd, **kw):
+        if pushed and world.clock >= pushed[0] + 20:  # the owner reruns the required check
+            world.checks = [check(head=SECOND_COMMIT, name="lint"), check(head=SECOND_COMMIT, name=REQUIRED)]
+        if cmd[:3] == ["gh", "pr", "view"] and cmd[-1].startswith("headRefOid,") and not pushed:
+            pushed.append(world.clock)  # a push that GitHub shows to merge_pr's first read
+            world.advance_head(SECOND_COMMIT)
+            world.unreviewed = [b"src/extra"]
+            world.checks = [check(head=SECOND_COMMIT, name="lint"),
+                            check(head=SECOND_COMMIT, name=REQUIRED, conclusion="skipped")]
+        if cmd[0] == "codex":
+            reviews.append([(c["head_sha"], c["name"], c["conclusion"]) for c in world.checks])
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert len(reviews) == 2 and (SECOND_COMMIT, REQUIRED, "success") in reviews[1]
+    assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
+    assert not any(r[2] == "failure" for r in rows)
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
 
 
 def test_approved_fork_can_merge_into_owned_repo(world):
@@ -378,6 +404,63 @@ def test_fork_refused_after_main_moved_during_review_is_not_a_failure(world, mon
     assert len(world.prompts) == 1 and pull["state"] == "OPEN"
 
 
+@pytest.mark.parametrize("shown", ["BLOCKED", "UNKNOWN"])
+def test_fork_merge_wait_on_a_new_base_that_it_lacks_is_not_a_failure(world, monkeypatch, shown):
+    """Another PR merged while the review ran. GitHub showed main's new tip as the fork's base, but kept the approved
+    head BLOCKED or UNKNOWN, not BEHIND, past several merge waits. Only the fork's owner updates its branch."""
+    pull = world.prs[0]
+    pull["isCrossRepository"] = True
+    def advance_main():
+        if MAIN not in world.mains:
+            world.mains.append(MAIN)
+            pull.update(baseRefOid=MAIN, mergeStateStatus=shown)
+    world.after_review = advance_main
+    def run(cmd, **kw):
+        if world.clock >= 300:  # GitHub shows BEHIND at last
+            pull["mergeStateStatus"] = "BEHIND"
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--merge-wait", "60") == 0
+    rows = world.rows()
+    assert not any(r[2] == "failure" for r in rows)
+    assert sum(r[2] == "skip" and "main moved" in r[3] for r in rows) >= 4
+    assert "needs-owner" in ap.tags(pull) and not world.has("gh", "pr", "update-branch")
+    assert len(world.prompts) == 1 and pull["state"] == "OPEN"
+
+
+@pytest.mark.parametrize("checkout", ["complete", "shallow"])
+def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rerun(world, monkeypatch, checkout):
+    """GitHub skipped the approved head's required check, so the merge stopped. GitHub showed the head BEHIND although
+    it had main's tip, and gh pr update-branch found it up to date. Only the owner's rerun lets the approval merge.
+    Review of PR #103: the owner's checkout can be shallow, with the head as a boundary whose parents it lacks, so
+    Git there finds no main's tip in the head."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    def stale_behind():
+        pull["mergeStateStatus"] = "BEHIND"
+    world.after_review = stale_behind
+    def run(cmd, **kw):
+        if world.clock >= 30 and pull["mergeStateStatus"] == "BEHIND":
+            world.checks = [check(name="lint"), check(name=REQUIRED)]  # the owner reruns the required check
+            pull["mergeStateStatus"] = "CLEAN"  # and GitHub catches up
+        if cmd[:3] == ["gh", "pr", "update-branch"] and pull["mergeStateStatus"] == "BEHIND":
+            world.calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "✓ PR branch already up-to-date", "")
+        if checkout == "shallow" and cmd[1:3] == ["merge-base", "--is-ancestor"] and (
+                Path(kw["cwd"]).resolve() == world.repo.resolve()):
+            world.calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    # The merge try after the review, and the try after the rerun. The polls in between only wait.
+    assert sum(c[-1] == "headRefOid,baseRefName,baseRefOid" for c in world.calls) == 2
+    assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
+    assert not any(r[2] in {"failure", "updated"} for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == HEAD
+
+
 def test_skipped_check_on_a_covered_update_stops_merge_tries_while_github_shows_the_old_base(world, monkeypatch):
     """The approved head fell behind, and its update brought only main's content. GitHub skipped the required check
     on the update and showed main's tip as the PR's base late, so merge_pr found main's changes unreviewed before it
@@ -497,4 +580,46 @@ def test_timeout_reading_mains_tip_for_a_comparison_keeps_the_approval(world, mo
     assert timed_out and timed_out[0] >= world.ci_seconds  # in the queue, once the update's checks passed
     assert not any(r[2] in {"failure", "unreviewed"} for r in rows)
     assert any(r[2] == "skip" and "ran out of time" in r[3] for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+@pytest.mark.parametrize("failure", ["timeout", "refused"])
+def test_failed_comparison_with_main_in_the_queue_defers_only_its_pr(world, monkeypatch, failure):
+    """Review of PR #103: GitHub skipped the approved head's required check, so the merge stopped. Then main moved,
+    and on three polls the queue's question whether the head has main's tip ran out of time, or GitHub refused it.
+    Another PR was ready for review."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.mains.append(MAIN)
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        world.issues.append(issue(2, "docs/**"))
+        world.prs.append(pr(21, 2))
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    failed, started = [], []
+    def run(cmd, **kw):
+        if cmd[:2] == ["gh", "api"] and "/compare/" in cmd[2] and len(world.prs) > 1 and len(failed) < 3:
+            failed.append(world.clock)
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 60)
+            raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 404: No commit found for SHA")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    def start(job, scratch):
+        started.append((world.clock, job.item, job.action))
+        if job.item != "pr#21":
+            return inline_job(job, scratch)
+        world.prs[1]["state"] = world.issues[1]["state"] = "CLOSED"  # the other PR's item ends it
+        return SimpleNamespace(poll=lambda: 0)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    rows = world.rows()
+    assert len(failed) == 3 and (failed[0], "pr#21", "review") in started
+    assert sum(r[1] == "pr#20" and r[2] == "wait" and f"whether {HEAD} has main's tip failed" in r[3]
+               for r in rows) == 3
+    assert not any(r[2] == "failure" for r in rows)
+    assert any(r[2] == "merge" and r[3] == f"kept approval of {HEAD}; behind main" for r in rows)
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT

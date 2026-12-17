@@ -178,6 +178,11 @@ class World:
                 pending = self.clock < self.ci_done
                 out = [{"check_runs": [dict(c, status="in_progress", conclusion=None) if pending else c
                                        for c in self.checks]}]
+            elif cmd[1] == "api" and "/compare/" in cmd[2]:  # GitHub's comparison of main with a head
+                base, head = cmd[2].removeprefix(f"repos/{REPO}/compare/").split("...")
+                assert base == "main" and cmd[3:] == ["--jq", ".behind_by"]
+                self.main_tip()
+                out = str(len(self.mains) - 1 - self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1:3] == ["pr", "create"]:
                 self.prs.append(pr())
                 out = self.prs[-1]["url"]
