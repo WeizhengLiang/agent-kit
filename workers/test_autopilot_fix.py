@@ -130,7 +130,7 @@ def test_fix_round_names_its_model_in_the_log_the_push_row_and_the_commit(reques
     w.after_fix = lambda: printed.append(capsys.readouterr().out)  # the item log while the engine runs
     assert w.execute() == 0
     printed.append(capsys.readouterr().out)
-    fix = next(c for c in w.calls if c[:4] == ["codex", "exec", "-s", "workspace-write"] or (
+    fix = next(c for c in w.calls if (c[:2] == ["codex", "exec"] and "review" not in c) or (
         c[:2] == ["claude", "-p"] and "--json-schema" not in c))
     assert run_workers.passed_model(fix) == model
     # As for the first build, the log names the model before the engine starts, so a failed round names it too.
@@ -148,13 +148,13 @@ def test_claude_engine_launches_from_the_stack_and_holds_a_slot(claude_world):
     workers = [c for c in claude_world.calls if c[:2] == ["claude", "-p"] and "--json-schema" not in c]
     assert len(workers) == 1 and claude_world.has("gh", "pr", "create") and claude_world.has("gh", "pr", "merge")
     assert "Issue #1: Task 1" in claude_world.prompts[0] and claude_world.slots == [1]
-    assert not claude_world.has("codex", "exec", "-s", "workspace-write")
+    assert not any(c[:2] == ["codex", "exec"] and "review" not in c for c in claude_world.calls)
 
 
 def test_claude_fix_round_uses_the_same_engine(claude_world):
     claude_world.checks = [check(conclusion="failure")]
     assert claude_world.execute() == 0
-    assert claude_world.has("claude", "-p") and not claude_world.has("codex", "exec", "-s", "workspace-write")
+    assert claude_world.has("claude", "-p") and not any(c[:2] == ["codex", "exec"] and "review" not in c for c in claude_world.calls)
     assert "Fix PR #20" in claude_world.prompts[0] and claude_world.slots == [1]
     assert "one Codex usage-limit reset per task" in claude_world.prompts[0]
     assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
