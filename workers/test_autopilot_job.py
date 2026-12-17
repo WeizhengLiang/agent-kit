@@ -1,5 +1,8 @@
 """Exercise one queue item: revalidation, escalation labels, fork pauses, branch updates and a lost home."""
 import dataclasses
+import math
+import os
+import re
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -9,8 +12,10 @@ import pytest
 import autopilot as ap
 import merge_pr
 import run_workers as launcher
-from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
-                            labels, ready_worker_home, runner_hubs, world)
+import setup_claude_home
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
+                            inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
+from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN, synthetic_store
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -69,6 +74,49 @@ def test_approved_pr_that_falls_behind_updates_and_merges(world, legacy):
     assert len(world.prompts) == 1 and world.compared == [(HEAD, COMMIT, MAIN)]
     assert pull["state"] == "MERGED" and ap.tags(pull) == set(legacy)
     assert world.clock >= world.ci_seconds and not world.has("git", "push")
+
+
+@pytest.mark.parametrize(("action", "options"), [("review", ("--reviewer", "claude")), ("fix", ())])
+def test_checkout_checks_the_clones_git_settings_before_it_fetches_the_pr(claude_world, monkeypatch, tmp_path, action,
+                                                                         options):
+    """The private clone has main checked out when it fetches the PR head, so an includeIf "onbranch:main" in git's
+    settings can name a store for that fetch. The review and the fix check the clone once it is on the PR branch, where
+    git no longer names it. The owner's checkout is on another branch, so only the clone's check can find the store.
+    A fix round's engine counts as well as the reviewer: the job can go on to a fix."""
+    if action == "fix":
+        claude_world.checks = [check(conclusion="failure")]
+    store = synthetic_store(tmp_path / "stores/main")
+    home, include = tmp_path / "home", tmp_path / "main.gitconfig"
+    home.mkdir()
+    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", f"store --file {store}"], check=True)
+    REAL_RUN(["git", "config", "--file", str(home / ".gitconfig"), "includeIf.onbranch:main.path", str(include)],
+             check=True)
+    REAL_RUN(["git", "symbolic-ref", "HEAD", "refs/heads/owner-topic"], cwd=claude_world.repo, check=True)
+    isolated = {"HOME": str(home), "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
+    # Real git, with neither the machine's settings nor a deadline from the world's clock.
+    monkeypatch.setattr(setup_claude_home, "git_config",
+                        lambda folder="/", env=None, deadline=math.inf: REAL_GIT_CONFIG(folder, isolated))
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "config"]:  # the kit's reads of git's settings
+            return REAL_RUN(cmd, **kw)
+        if cmd[:2] == ["git", "clone"]:  # a clone of main, with main checked out
+            REAL_RUN(["git", "init", "-q", "-b", "main", cmd[-1]], check=True)
+        elif cmd[:2] == ["git", "checkout"] and "-b" in cmd:  # the switch to the PR branch
+            REAL_RUN(["git", "symbolic-ref", "HEAD", f"refs/heads/{cmd[cmd.index('-b') + 1]}"], cwd=kw["cwd"],
+                     check=True)
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert setup_claude_home.credential_stores() == []  # outside a repository git does not name the store
+    assert setup_claude_home.require_denied_stores(claude_world.repo) is None
+    assert claude_world.execute(*options) == 1
+    stops = [r[3] for r in claude_world.rows() if r[2] == "stop"]
+    assert stops and all(re.search(r"git in \S.*/item-[^/]+/worktree names credential stores that the worker Claude "
+                                   "home does not deny: ", stop) and f"['{store}']" in stop for stop in stops)
+    assert claude_world.has("git", "clone") and not claude_world.has("git", "fetch")
+    assert not claude_world.prompts and claude_world.slots == []
+    assert not any(label.startswith(("autopilot-fix", "autopilot-invalid-review"))
+                   for label in ap.tags(claude_world.prs[0]))
 
 
 def test_fork_fix_stays_in_the_fork_owners_hub(world):

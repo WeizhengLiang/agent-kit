@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -37,8 +38,17 @@ def write_toml(path, config):
     path.write_text("".join(setup.toml_lines(config)))
 
 
+def no_git_settings(folder="/", env=None, deadline=math.inf):
+    """git's settings as test homes read them: none. A developer's own settings, such as a credential helper that
+    readiness refuses, then never break a test. A test that needs git's settings arranges them itself."""
+    return []
+
+
 def write_test_stack(directory, default="codex"):
-    """Write a stack with ready Codex and Claude worker homes. Return the Codex home."""
+    """Write a stack with ready Codex and Claude worker homes. Return the Codex home.
+
+    The Claude home's settings come from no git settings, as use_test_stack() gives readiness.
+    """
     home = directory / "worker home"
     home.mkdir()
     (home / "auth.json").touch()
@@ -72,7 +82,9 @@ version = "1.2.3"
 source = "https://example.org/cursor-plugins.git"
 marketplace_ref = "{'a' * 40}"
 ''')
-    policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(setup_claude_home, "git_config", no_git_settings)
+        policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))
     write_toml(home / "config.toml", {"model": "test-model", "model_reasoning_effort": "high"}
                | setup.worker_permissions(tomllib.loads(stack.read_text()), home))
@@ -99,9 +111,11 @@ def selected_profile(cmd):
 
 
 def use_test_stack(directory, monkeypatch):
-    """Point both setup modules at the test stack. Fake each CLI's view of a ready home."""
+    """Point both setup modules at the test stack. Fake each CLI's view of a ready home, and give the kit no git
+    settings."""
     codex_home, claude_home = directory / "worker home", directory / "claude worker home"
     monkeypatch.setattr(setup, "STACK_PATH", directory / "stack.toml")
+    monkeypatch.setattr(setup_claude_home, "git_config", no_git_settings)
 
     def plugins(home, *args, deadline=math.inf):
         assert home == codex_home and args == ("list", "--marketplace", "cursor-plugins")
@@ -125,6 +139,23 @@ def ready_worker_home(tmp_path_factory, monkeypatch):
     home = write_test_stack(directory)
     use_test_stack(directory, monkeypatch)
     return home
+
+
+@pytest.mark.parametrize("default", ["codex", "claude"])
+def test_test_homes_never_read_the_machines_git_settings(tmp_path, monkeypatch, default):
+    """A developer's git settings can name a helper that readiness refuses, such as a store under $HOME. The homes
+    that write_test_stack() writes for ready_worker_home, ready_claude_home and the launcher, hub and autopilot tests
+    must still be ready."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for key, value in {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper",
+                       "GIT_CONFIG_VALUE_0": "store --file $HOME/custom-credentials"}.items():
+        monkeypatch.setenv(key, value)  # the developer's settings
+    with pytest.raises(ValueError, match=re.escape("credential.helper (command line): ")):
+        setup_claude_home.credential_stores()
+    home = write_test_stack(tmp_path, default)
+    use_test_stack(tmp_path, monkeypatch)
+    assert setup.require_ready_home() == home
+    assert setup_claude_home.require_ready_home() == tmp_path / "claude worker home"
 
 
 def break_worker_home(home, fault, monkeypatch):
@@ -415,6 +446,8 @@ def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypa
     (tmp_path / "xdg/git/credentials").touch()
     codex, claude = tmp_path / ".codex-workers", tmp_path / ".claude-workers"
     stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
+    # The stores that git's settings name are the Claude home's alone, so the machine's settings stay out.
+    monkeypatch.setattr(setup_claude_home, "git_config", no_git_settings)
     # A Claude rule is Read(<path>) or Read(<folder>/**). A leading // marks an absolute path.
     claude_denied = {rule[len("Read("):-1].removesuffix("/**").replace("//", "/", 1)
                      for rule in setup_claude_home.read_denies(stack)}
