@@ -405,7 +405,8 @@ def test_installed_compares_both_build_settings(tmp_path, capsys, model, effort)
 
 @pytest.mark.parametrize(("configured", "cache_version", "problem"), [
     ("gpt-new", "1.2.3", None),
-    ("gpt-old", "1.2.3", "model: newest listed gpt-new, configured in"),
+    ("gpt-old", "1.2.3", None),  # an older listed model stays accepted until setup moves the home
+    ("gpt-reserve", "1.2.3", "model: newest listed gpt-new, configured in"),
     ("gpt-new", "1.2.2", "client_version '1.2.2', but stack.toml pins Codex 1.2.3"),
     ("gpt-new", None, "models_cache.json is missing"),
 ])

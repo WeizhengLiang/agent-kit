@@ -158,13 +158,32 @@ def test_unusable_cache_names_no_model(tmp_path, cache, problem):
     assert not any(model["slug"] in message for model in TEST_MODELS)
 
 
-def test_readiness_accepts_only_the_newest_listed_model(ready_worker_home):
+def configure_model(home, model):
+    """Set or, for None, remove the model in the home's config.toml."""
+    path = home / "config.toml"
+    config = {k: v for k, v in tomllib.loads(path.read_text()).items() if k != "model"}
+    config |= {} if model is None else {"model": model}
+    path.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in config.items()))
+
+
+def test_readiness_accepts_an_older_listed_model(ready_worker_home):
+    """Codex refreshes its model cache during runs, so a model release must not stop running work."""
     assert setup.require_ready_home() == ready_worker_home
-    write_models_cache(ready_worker_home, [*TEST_MODELS, NEXT_MODEL])
+    write_models_cache(ready_worker_home, [*TEST_MODELS, NEXT_MODEL])  # a model ships after setup
+    assert setup.require_ready_home() == ready_worker_home
+    assert setup.run_model() == "test-next"  # each launch still passes the newest
+    configure_model(ready_worker_home, "test-older")
+    assert setup.require_ready_home() == ready_worker_home
+
+
+@pytest.mark.parametrize("model", [None, "test-hidden", "test-gone"])
+def test_readiness_refuses_a_missing_or_unlisted_model(ready_worker_home, model):
+    configure_model(ready_worker_home, model)
     with pytest.raises(setup.HomeNotReady) as error:
         setup.require_ready_home()
     message = str(error.value)
-    assert f"model: newest listed test-next, configured in {ready_worker_home / 'config.toml'}: test-model" in message
+    configured = f"{model}, which is not listed" if model else "missing"
+    assert f"model: newest listed test-model, configured in {ready_worker_home / 'config.toml'}: {configured}" in message
     assert "uv run python workers/setup_codex_home.py" in message
 
 

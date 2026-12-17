@@ -103,8 +103,8 @@ def engine_row(stack: dict, tool: str) -> dict:
     return rows[0]
 
 
-def newest_model(home: Path, version: str) -> str:
-    """Return the listed model with the lowest priority in the home's Codex model cache.
+def listed_models(home: Path, version: str) -> list[str]:
+    """Return the listed models in the home's Codex model cache, newest (lowest priority) first.
 
     The cache must come from the pinned CLI. A cache that is missing, unreadable, from another version or
     without a listed model raises ValueError with the commands that refresh it, so no run falls back to an
@@ -127,10 +127,10 @@ def newest_model(home: Path, version: str) -> str:
         elif not listed:
             problem = f"{cache} lists no model"
         else:
-            slug = min(listed, key=lambda model: model[0])[1]
-            if MODEL_SLUG.fullmatch(slug):
-                return slug
-            problem = f"{cache} lists the invalid model slug {slug!r}"
+            slugs = [slug for _, slug in sorted(listed, key=lambda model: model[0])]
+            if MODEL_SLUG.fullmatch(slugs[0]):
+                return slugs
+            problem = f"{cache} lists the invalid model slug {slugs[0]!r}"
     # The refresh fetches the model list with the worker login.
     login = [] if (home / "auth.json").is_file() else [login_command(home)]
     refresh = f"CODEX_HOME={shlex.quote(str(home))} codex debug models >/dev/null"
@@ -138,19 +138,31 @@ def newest_model(home: Path, version: str) -> str:
                                 *login, refresh]))
 
 
-def model_pins(row: dict, home: Path) -> dict[str, str]:
-    """The model settings of Codex runs in this home, with "latest" resolved to the newest listed model."""
+def newest_model(home: Path, version: str) -> str:
+    return listed_models(home, version)[0]
+
+
+def accepted_models(row: dict, home: Path) -> list[str]:
+    """The models a Codex home may configure, with the one each run passes first.
+
+    A pinned slug is the only one. For "latest" they are the listed models, newest first.
+    """
     for key in MODEL_KEYS:
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise ValueError(f"build {key} must be a non-empty string")
     if not MODEL_SLUG.fullmatch(row["model"]):
         raise ValueError(f'build model must be "{LATEST}" or an exact model slug')
-    pins = {key: row[key] for key in MODEL_KEYS}
-    if pins["model"] == LATEST:
-        if not isinstance(row.get("version"), str):
-            raise ValueError(f'build model "{LATEST}" needs the pinned Codex version')
-        pins["model"] = newest_model(home, row["version"])
-    return pins
+    if row["model"] != LATEST:
+        return [row["model"]]
+    if not isinstance(row.get("version"), str):
+        raise ValueError(f'build model "{LATEST}" needs the pinned Codex version')
+    return listed_models(home, row["version"])
+
+
+def model_pins(row: dict, home: Path) -> dict[str, str]:
+    """The model settings of Codex runs in this home, with "latest" resolved to the newest listed model."""
+    newest = accepted_models(row, home)[0]  # validates the row's model keys first
+    return {key: row[key] for key in MODEL_KEYS} | {"model": newest}
 
 
 def run_model() -> str:
@@ -203,13 +215,19 @@ def check_config(home: Path, row: dict) -> list[str]:
     except (OSError, ValueError) as exc:
         return [f"cannot read {config}: {exc}"]
     try:
-        pins = model_pins(row, home)
+        models = accepted_models(row, home)
     except ValueError as exc:
         return [str(exc)]
-    # Codex reviews read the model from this config, so it must name the newest listed model.
-    source = {"model": "newest listed"} if row["model"] == LATEST else {}
-    return [f"{key}: {source.get(key, 'pinned')} {value}, configured in {config}: {current.get(key, 'missing')}"
-            for key, value in pins.items() if current.get(key) != value] + [
+    # Codex reviews read the model from this config. Codex refreshes its model cache during runs, so an older
+    # model stays accepted while it is listed: a model release must not stop running work. Setup moves the
+    # home to the newest, and each launch passes the newest with -c model=.
+    problems = []
+    if current.get("model") not in models:
+        source, note = ("newest listed", ", which is not listed") if row["model"] == LATEST else ("pinned", "")
+        configured = f"{current['model']}{note}" if "model" in current else "missing"
+        problems.append(f"model: {source} {models[0]}, configured in {config}: {configured}")
+    return problems + [f"{key}: pinned {row[key]}, configured in {config}: {current.get(key, 'missing')}"
+                       for key in MODEL_KEYS if key != "model" and current.get(key) != row[key]] + [
         f"{key}: workers use the normal tier, remove it from {config}" for key in UNSET_KEYS if key in current]
 
 
