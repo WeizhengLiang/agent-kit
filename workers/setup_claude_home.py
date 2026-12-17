@@ -44,9 +44,17 @@ REAL_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}
 # Variables that would replace that login with other credentials or another provider.
 AUTH_OVERRIDES = re.compile(r"ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE\w*(TOKEN|KEY|OAUTH|AUTH|CREDS)")
+# The only launcher variables that a worker run gets. Any other one can carry a credential: Git settings such as
+# an http.extraHeader in GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> or in GIT_CONFIG_PARAMETERS,
+# the SSH agent's socket, a token, or another login or provider for Claude Code.
+PASSED = re.compile(r"HOME|USER|LOGNAME|SHELL|PATH|TMPDIR|TERM|LANG|LC_[A-Z]+|TZ"
+                    r"|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|UV_CACHE_DIR")
+HOME_VARS = ("CLAUDE_CONFIG_DIR", "CMUX_CLAUDE_HOOKS_DISABLED")  # what environ() sets
 # Credential stores under ~ that a worker must not read. The login keychain holds the gh token.
 SECRET_DIRS = (".ssh", ".config/gh", "Library/Keychains", *stack_home.PERSONAL_HOMES)
 SECRET_FILES = (".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
+# A credential helper value that the shell would change, other than a leading ~, or split other than at spaces.
+SHELL_SYNTAX = re.compile(r"""['"\\$`;|&<>(){}\[\]*?#\n]""")
 SANDBOX = {
     "enabled": True,
     "failIfUnavailable": True,
@@ -68,13 +76,77 @@ def max_workers(stack: dict) -> int:
 
 
 def environ(home: Path) -> dict[str, str]:
-    """The environment of a claude command in the worker home. Only the home's own login applies.
+    """The environment of a setup or readiness claude command in the worker home. Only the home's own login applies.
 
+    These commands keep the rest of the launcher's environment, which fetching the marketplace can need.
     The cmux terminal's claude wrapper would otherwise merge its notification hooks into the run's settings.
     """
     env = {key: value for key, value in os.environ.items() if not AUTH_OVERRIDES.match(key)}
-    env |= {"CLAUDE_CONFIG_DIR": str(home), "CMUX_CLAUDE_HOOKS_DISABLED": "1"}
-    return env
+    return env | {"CLAUDE_CONFIG_DIR": str(home), "CMUX_CLAUDE_HOOKS_DISABLED": "1"}
+
+
+def run_environ(home: Path) -> dict[str, str]:
+    """The environment of a worker run in the home: only the PASSED launcher variables and those environ() sets."""
+    return {key: value for key, value in environ(home).items() if PASSED.fullmatch(key) or key in HOME_VARS}
+
+
+def git_config(deadline: float = math.inf) -> str:
+    """git's settings outside any repository, as `git config --null --list` prints them.
+
+    They come from the system and global files, the files those include, and the launcher's environment.
+    """
+    try:
+        listing = subprocess.run(["git", "config", "--null", "--list"], cwd="/", capture_output=True, check=True,
+                                 timeout=stack_home.budget(deadline))
+    except (OSError, subprocess.SubprocessError) as exc:
+        stderr = os.fsdecode(getattr(exc, "stderr", None) or b"").strip()
+        raise ValueError(f"cannot read git's settings: {stderr or exc}") from exc
+    return os.fsdecode(listing.stdout)
+
+
+def store_file(helper: str) -> str | None:
+    """The absolute path of the file that this credential helper value keeps logins in.
+
+    None for a helper other than git's store, and for a store without --file, which uses the default files.
+    git runs `git credential-<helper>`, the helper itself when it is an absolute path, or the command after a "!",
+    through the shell, which expands a ~ that starts a word. Raise ValueError when the file cannot be told.
+    """
+    command = helper[1:] if helper.startswith("!") else helper if helper.startswith("/") else f"git credential-{helper}"
+    words = command.split()
+    if not any(word == "credential-store" or Path(word).name == "git-credential-store" for word in words):
+        return None
+    unclear = ValueError(f"credential helper {helper!r}: cannot tell which file it stores logins in. "
+                         "Name the file as store --file <absolute path>, without quotes or other shell syntax")
+    if SHELL_SYNTAX.search(command):
+        raise unclear
+    if Path(words[0]).name == "git-credential-store":
+        args = words[1:]
+    elif Path(words[0]).name == "git" and words[1:2] == ["credential-store"]:
+        args = words[2:]
+    else:
+        raise unclear
+    path = None
+    while args:
+        arg = args.pop(0)
+        if arg == "--file" and args:
+            path = os.path.expanduser(args.pop(0))
+        elif arg.startswith("--file="):  # the shell leaves a ~ after = as it is
+            path = arg.removeprefix("--file=")
+        else:
+            raise unclear
+    if path is not None and not os.path.isabs(path):  # relative to the repository that git runs in
+        raise unclear
+    return path
+
+
+def credential_stores(deadline: float = math.inf) -> list[str]:
+    """The files of the stores that git's credential helpers name, for github.com or any other host."""
+    files = []
+    for entry in git_config(deadline).split("\0"):
+        key, _, value = entry.partition("\n")
+        if key.startswith("credential.") and key.endswith(".helper") and (path := store_file(value)):
+            files.append(path)
+    return list(dict.fromkeys(files))
 
 
 def guard_denies() -> list[str]:
@@ -85,11 +157,12 @@ def guard_denies() -> list[str]:
             for rule in (f"Bash({prefix})", f"Bash({prefix} *)")]
 
 
-def read_denies(stack: dict) -> list[str]:
+def read_denies(stack: dict, deadline: float = math.inf) -> list[str]:
     """Read rules cover Claude's file tools and the Bash sandbox alike. A `//` rule is an absolute path.
 
-    git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them,
-    so a home set up under other values fails the readiness check.
+    git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them, and
+    git's store helper keeps logins in the file that its --file names. So a home set up under other values or
+    other git settings fails the readiness check.
     """
     folders = [f"~/{name}" for name in SECRET_DIRS]
     files = [f"~/{name}" for name in SECRET_FILES]
@@ -102,10 +175,11 @@ def read_denies(stack: dict) -> list[str]:
         folders.append(rooted(gh))
     if "worker_codex_home" in stack:
         folders.append(f"/{stack_home.worker_home(stack)}")
+    files += [rooted(store) for store in credential_stores(deadline)]
     return [f"Read({folder}/**)" for folder in folders] + [f"Read({name})" for name in files]
 
 
-def policy(stack: dict) -> dict:
+def policy(stack: dict, deadline: float = math.inf) -> dict:
     """The worker home's whole settings.json. Workers run Bash in the sandbox without prompts.
 
     The run adds the worktree and the uv cache at launch, so the home grants no other directory.
@@ -116,7 +190,7 @@ def policy(stack: dict) -> dict:
     return {
         "sandbox": SANDBOX,
         "permissions": {"defaultMode": "acceptEdits", "allow": ["Bash"],
-                        "deny": guard_denies() + read_denies(stack)},
+                        "deny": guard_denies() + read_denies(stack, deadline)},
         "autoMemoryEnabled": False,
         "syncClaudeAiSkills": False,
         "syncClaudeAiPlugins": False,
@@ -184,15 +258,21 @@ def check_skills(home: Path, home_fd: int, remove: tuple[str, ...] = ()) -> list
     return [f"{home / 'skills'} holds user skills {loaded}; the worker home holds only pstack"] if loaded else []
 
 
-def check_files(home: Path, stack: dict) -> list[str]:
-    problems, expected = [], policy(stack)
+def check_files(home: Path, stack: dict, deadline: float = math.inf) -> list[str]:
+    problems, expected = [], policy(stack, deadline)
     try:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
         # Compare as JSON text. In Python 0 == False and 1 == True, but Claude Code reads the JSON types.
         if json.dumps(settings, sort_keys=True) != json.dumps(expected, sort_keys=True):
             extra = sorted(set(settings) - set(expected)) if isinstance(settings, dict) else []
+            try:
+                denied = set(settings["permissions"]["deny"])
+            except (TypeError, KeyError):
+                denied = set()
+            missing = [rule for rule in expected["permissions"]["deny"] if rule not in denied]
             problems.append(f"{home / 'settings.json'}: differs from the kit's settings"
-                            + (f", unexpected keys {extra}" if extra else ""))
+                            + (f", unexpected keys {extra}" if extra else "")
+                            + (f", lacks deny rules {missing}" if missing else ""))
     except (OSError, ValueError) as exc:
         problems.append(f"cannot read {home / 'settings.json'}: {exc}")
     try:
@@ -232,7 +312,8 @@ def require_ready_home(*, deadline: float = math.inf) -> Path:
         if not home.is_dir():
             raise ValueError(f"missing {home}")
         version = stack_home.pinned_row(stack, tool="pstack", kind="plugin")["version"]
-        problems = check_files(home, stack) + check_plugins(home, version, deadline) + check_login(home, deadline)
+        problems = (check_files(home, stack, deadline) + check_plugins(home, version, deadline)
+                    + check_login(home, deadline))
         if problems:
             raise ValueError("\n".join(problems))
     except (OSError, KeyError, ValueError) as exc:

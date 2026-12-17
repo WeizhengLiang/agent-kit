@@ -9,10 +9,18 @@ import pytest
 
 import autopilot as ap
 import autopilot_review
+import run_workers
 from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
+from test_setup_claude_home import held_slots, local_claude_runs
 
 REAL_RUN = subprocess.run
+
+
+@pytest.fixture(autouse=True)
+def local_claude_reviews(monkeypatch, tmp_path_factory):
+    """Claude reviews also run in the world whose stack builds with Codex."""
+    local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
 
 
 def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_home, monkeypatch):
@@ -289,3 +297,44 @@ def test_claude_reviewer_holds_a_slot_and_engine_flag_picks_codex(claude_world):
     assert claude_world.has("codex", "exec", "-s", "workspace-write") and claude_world.has("gh", "pr", "merge")
     reviews = [c for c in claude_world.calls if c[0] == "claude"]
     assert len(reviews) == 1 and "--json-schema" in reviews[0] and claude_world.slots == [1]
+
+
+@pytest.mark.parametrize("failure", ["invalid-verdict", "nonzero-exit"])
+def test_claude_review_frees_its_slot_before_it_reads_or_records_the_verdict(claude_world, monkeypatch, failure):
+    """Recording an invalid review makes GitHub requests and checks the homes again. Other hubs share the slots."""
+    parsed = []
+
+    def parse(raw, reviewer):
+        parsed.append(held_slots(claude_world.claude_home))
+        return parse_review(raw, reviewer)
+    monkeypatch.setattr(autopilot_review, "parse_review", parse)
+    if failure == "invalid-verdict":
+        claude_world.verdict = {"verdict": "maybe", "findings": []}
+    else:
+        def run(cmd, **kw):
+            result = claude_world.run(cmd, **kw)
+            if "--json-schema" in cmd:
+                raise subprocess.CalledProcessError(1, cmd, stderr="claude review failed")
+            return result
+        monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute("--reviewer", "claude") == 0
+    assert claude_world.slots == [1, 1]  # each review held a slot while it ran
+    assert ap.tags(claude_world.prs[0]) == {"autopilot-invalid-review-1", "autopilot-invalid-review-2", "needs-owner"}
+    assert claude_world.label_slots == [0, 0, 0]
+    assert parsed == ([0, 0] if failure == "invalid-verdict" else [])
+
+
+def test_claude_review_runs_in_a_temp_folder_of_its_own(world, monkeypatch):
+    folders = []
+
+    def run(cmd, **kw):
+        if "--json-schema" in cmd:
+            env = kw["env"]
+            folder = Path(env["CLAUDE_CODE_TMPDIR"])
+            assert env["TMPDIR"] == str(folder) and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
+            assert folder.is_dir()
+            folders.append(folder)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", "claude") == 0 and world.has("gh", "pr", "merge")
+    assert len(folders) == 1 and not folders[0].exists()

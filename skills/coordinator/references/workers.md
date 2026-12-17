@@ -14,7 +14,9 @@ A `--dry-run` line shows the model as `-c model="…"`, and each run's log and i
    The launcher gives each worker a worktree, an empty `GH_CONFIG_DIR`, and the worker home of its engine.
    It refuses to start a worker when that home is not ready. It then prints the setup and login commands.
    At most `claude_max_workers` kit-started Claude runs go at once across all hubs. Other Claude runs wait for a slot.
-   A Claude launch takes its slot before it creates the worktree, and checks the home again after the wait.
+   A Claude launch takes its slot before it creates the worktree. After the wait it checks the home and reads the issue again.
+   When the issue's state or body changed during the wait, the launch stops with a message and creates no worktree.
+   Launch it again to work from the current issue.
    Never copy credentials. The launcher publishes the PR using the coordinator's access.
 4. Record the PID and log path. Read each worker report and the `Worker usage` line in its PR before deciding the outcome.
    A Claude run prints stream-json events to `logs/<n>.jsonl`. A background subagent or a scheduled reminder that wakes
@@ -58,10 +60,22 @@ The settings also set `syncClaudeAiPlugins` to `false`, which turns off claude.a
 The model rule comes from `templates/claude-workers/pstack-models.md`.
 Setup writes the whole `settings.json`. The readiness check refuses any other key, such as `env` or `hooks`.
 Setup also refuses a home whose plugin folders link out of it.
-The home must use its own claude.ai login. The kit removes API keys and other login overrides from every Claude run.
+The home must use its own claude.ai login. The kit removes API keys and other login overrides from every claude command.
+A worker run gets only these launcher variables: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`, `TERM`, `LANG`, `LC_*`, `TZ`,
+the `XDG_*_HOME` folders and `UV_CACHE_DIR`. Any other variable can carry a credential, for example Git settings such as
+an `http.extraHeader` in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`, `SSH_AUTH_SOCK` or a token.
+A build tool that needs another variable gets no value for it. Setup and readiness commands keep the launcher's other variables.
 Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks to worker runs.
 The settings run Bash in the sandbox with network access and without permission prompts.
-Sandboxed commands can write only to the worktree and the uv cache.
+Sandboxed commands can write only to the worktree, the uv cache and the run's own temp folder.
+Each Claude run (a launch, an autopilot fix round or a Claude review) sets `TMPDIR` and `CLAUDE_CODE_TMPDIR` to a new folder
+`/tmp/agent-kit-run-*` that only the user can open. The run's commands use the `claude-<uid>` folder inside it, and the folder goes when the run ends.
+Without it every Claude session of the user shares `/tmp/claude-<uid>`, where one run could change another run's files.
+The folder sits directly in `/tmp`, because Claude Code gives sandboxed commands another temp folder when the path is too long for a Unix socket.
+The sandbox also lets every run write `/tmp/claude`. No kit run keeps its temp files there.
+The live probe runs one real worker with the launcher's command and environment. It tries to change synthetic files in another run's
+temp folder, writes in its own and runs pytest there. It spends the worker Claude login's limit:
+`AGENT_KIT_CLAUDE_TMP_PROBE=1 uv run pytest workers/test_setup_claude_home.py -k live -s`.
 The run adds the worktree with `--add-dir` and grants the uv cache as a sandbox write path.
 The cache is not an added directory, so a `CLAUDE.md` that one build leaves there never reaches the next build.
 The home settings grant no other directory.
@@ -70,6 +84,12 @@ They also deny reads of credential stores to Bash and to Claude's file tools:
 `~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, the login keychain
 (`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
 When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
+They also cover each file that a git `store` credential helper names with `--file`, for any host.
+Setup and the readiness check read git's settings outside any repository: the system and global files, the files they include and the launcher's environment.
+A repository's own `.git/config` is not read.
+The readiness check refuses a home set up before git named another store, and lists the missing deny rules.
+It also refuses a store whose file it cannot tell, such as a relative path, `--file=~/…`, quotes or other shell syntax.
+Write such a helper as `store --file <absolute path>`.
 Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
 The keychain rule matters because `gh` keeps its token there.
 Each Claude run loads only the home's settings (`--setting-sources user`).

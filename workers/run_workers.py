@@ -10,8 +10,9 @@ Use *, ?, and bracket classes within a name, and ** for recursive directory matc
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
 engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
-only), with at most claude_max_workers runs at once across all hubs. A launch takes its run slot before it
-creates the worktree. Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
+only, a temp folder of its own), with at most claude_max_workers runs at once across all hubs. A launch takes its
+run slot before it creates the worktree, and stops if the issue's state or body changed during that wait.
+Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
 launch resolves: the newest listed model in the worker home's model cache when the build row says "latest".
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
@@ -28,8 +29,8 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -64,6 +65,10 @@ PR_BODY_MAX = 65_536  # GitHub refuses a PR body of more characters
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 # Instruction files Claude Code loads from every folder above its working directory.
 INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/rules/**")
+# Claude Code keeps its temp folder at $CLAUDE_CODE_TMPDIR/claude-<uid>, and its sandboxed commands may write there.
+# By default that is /tmp/claude-<uid>, which every Claude run of the user shares. When the path is too long for a
+# Unix socket, sandboxed commands get another temp folder, so each run's own folder sits directly in /tmp.
+RUN_TMP_ROOT = "/tmp"
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -118,7 +123,19 @@ def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
 
 
 def claude_environ(home: Path) -> dict[str, str]:
-    return dict(claude_home.environ(home), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="1")
+    return dict(claude_home.run_environ(home), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="1")
+
+
+@contextmanager
+def claude_tmp() -> Iterator[dict[str, str]]:
+    """Yield the variables that give one Claude run a temp folder of its own, and remove it after the run.
+
+    Only the user can open the folder. Another run's sandbox lets it write only its own folder.
+    A folder that cannot be removed in full stays, and does not fail a finished run.
+    """
+    with TemporaryDirectory(prefix="agent-kit-run-", dir=RUN_TMP_ROOT, ignore_cleanup_errors=True) as folder:
+        folder = os.path.realpath(folder)
+        yield {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder}
 
 
 @dataclass(frozen=True)
@@ -129,15 +146,18 @@ class Engine:
     pstack: str  # starts a brief in poteto-mode
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
+    queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
+    scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # variables of a run's own temp folder
     command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
     json: bool  # prints stream-json events on stdout
 
 
 ENGINES = {
     "claude": Engine("claude-code", "claude -p", claude_environ, "/pstack:poteto-mode\n\n",
-                     claude_home.require_ready_home, claude_home.slot, claude_cmd, json=True),
+                     claude_home.require_ready_home, claude_home.slot, True, claude_tmp, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
-                    codex_home.require_ready_home, lambda: nullcontext(()), codex_cmd, json=False),
+                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
+                    codex_cmd, json=False),
 }
 
 
@@ -250,9 +270,29 @@ def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
     return env
 
 
+@contextmanager
+def run_env(gh_config: str | Path, engine: str) -> Iterator[dict[str, str]]:
+    """Yield worker_env with the engine's own temp folder for the run, which goes when the context ends."""
+    env = worker_env(gh_config, engine)
+    with ENGINES[engine].scratch() as tmp:
+        yield env | tmp
+
+
+class IssueChanged(ValueError):
+    """The issue changed while its launch waited for a run slot."""
+
+
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
     cmd = ["gh", "issue", "view", str(n), "--json", "title,body,state"]
     return json.loads(run(cmd, cwd=repo, check=True).stdout)
+
+
+def _check_unchanged(n: int, issue: dict[str, str], repo: Path, run: Run) -> None:
+    current = _read_issue(n, repo, run)
+    changed = [key for key in ("state", "body") if current[key] != issue[key]]
+    if changed:
+        raise IssueChanged(f"issue #{n}'s {' and '.join(changed)} changed while this launch waited for a run slot. "
+                           "It created no worktree. Launch it again to work from the current issue")
 
 
 def _allowed_paths(body: str) -> list[str]:
@@ -379,9 +419,10 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
     # Wait for a run slot before creating the branch and worktree, so a launch that ends in the queue
-    # leaves nothing behind. Check the home again after the wait: it can change while this launch waits.
-    with TemporaryDirectory(prefix="worker-gh-") as gh_config, spec.slot() as fds:
-        env = worker_env(gh_config, engine)
+    # leaves nothing behind. Check the home and the issue again after the wait: they can change while this launch waits.
+    with TemporaryDirectory(prefix="worker-gh-") as gh_config, spec.slot() as fds, run_env(gh_config, engine) as env:
+        if spec.queued:
+            _check_unchanged(n, issue, repo, run)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
         text = brief(n, issue["title"], issue["body"], pstack, engine)

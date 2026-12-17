@@ -3,25 +3,35 @@ import subprocess
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from autopilot_github import remaining, run, tags
+from autopilot_github import Stale, blockers, gh, remaining, run, tags
 from new_hub import FIX_LABELS
 import run_workers as launcher
 
 
 class FixSteps:
+    def require_unblocked(self):
+        for dep in blockers(self.issue["body"]):
+            if gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"] != "CLOSED":
+                raise Stale(f"blocked by {dep}")
+
     def launch(self):
         def guarded(cmd, **kw):
-            # The launcher adds the worktree after it gets a run slot, and the owner can pause or edit
-            # the issue during that wait.
+            # The launcher adds the worktree after it gets a run slot. During that wait the owner can pause
+            # or edit the issue, and a blocker can reopen.
             if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] in (
                     ["gh", "pr", "create"], ["git", "worktree", "add"]):
                 self.live()
+            if cmd[:3] == ["git", "worktree", "add"]:
+                self.require_unblocked()
             if cmd[0] == "gh":
                 cmd = [*cmd, "--repo", self.remote]
             return run(cmd, **kw)
 
-        report = launcher.work(self.issue["number"], Path(self.repo), False, False, guarded,
-                               start_point=self.start, engine=self.engine, issue=self.issue)
+        try:
+            report = launcher.work(self.issue["number"], Path(self.repo), False, False, guarded,
+                                   start_point=self.start, engine=self.engine, issue=self.issue)
+        except launcher.IssueChanged as exc:
+            raise Stale(str(exc)) from exc
         evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
         if f": {self.engine} " in report:  # the engine failed or made no changes
             raise RuntimeError(report)
@@ -61,10 +71,11 @@ class FixSteps:
         prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
         cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
         # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
-        # Free it when the engine exits: publication needs no engine, and other hubs share the slots.
+        # Free it and the run's temp folder when the engine exits: publication needs no engine, and other hubs
+        # share the slots.
         with ExitStack() as slot:
             fds = slot.enter_context(engine.slot())
-            env = launcher.worker_env(scratch / "gh", self.engine)  # the home can change during the wait
+            env = slot.enter_context(launcher.run_env(scratch / "gh", self.engine))  # the home can change meanwhile
             with self.fix_round() as label:
                 output = scratch / "fix.jsonl"
                 try:
