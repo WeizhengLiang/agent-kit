@@ -30,6 +30,10 @@ KIT = Path(__file__).resolve().parents[1]
 NEW_PROJECT = KIT / "skills/new-project"
 LABELS = ("autopilot", "needs-owner", *FIX_LABELS, *INVALID_REVIEW_LABELS)
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+# The coordinator reads the hub's CLAUDE.md in every session, so this overrides the kit-change reference's labels.
+KIT_USER_GUIDE = ("This machine has no kit-owner hub. To ask for a kit change, file a plain issue in the kit's "
+                  "repository without a `from:<hub>` label, and skip the label steps of the kit-change reference. "
+                  "Never edit, label or merge the kit.\n")
 
 
 def command(*args, cwd=None):
@@ -167,9 +171,17 @@ def other_repositories(hub, hubs):
     return owners
 
 
+def has_owner_hub():
+    """A kit user's machine has product hubs but no kit-owner hub. Its hubs cannot label kit issues."""
+    return (KIT.parent / "hub.toml").is_file()
+
+
 def require_owner(hub, config):
     kit = Path(config["kit"])
     if not config["kit_owner"] or kit != KIT or hub != KIT.parent:
+        if not has_owner_hub():
+            raise ValueError(f"only the kit owner can do this. This machine uses the shared kit at {KIT} "
+                             "without a kit-owner hub")
         raise ValueError(f"only the kit-owner hub at {KIT.parent} can do this")
     return kit
 
@@ -206,7 +218,8 @@ def owned_repo(target):
     if config["kit_owner"] and checkout != require_owner(hub, config):
         raise ValueError(f"production runs only the kit at {kit}")
     if not config["kit_owner"] and checkout.name == kit.name and slug.casefold() == checkout_repo(kit).casefold():
-        raise ValueError(f"{slug} belongs to hub {kit.parent}")
+        raise ValueError(f"{slug} belongs to hub {kit.parent}" if has_owner_hub()
+                         else f"{slug} is the shared kit. Only the kit owner changes it")
     check_clone(hub, slug)
     check_push_targets(checkout, slug, owners)
     return slug, checkout
@@ -359,13 +372,17 @@ def protect_main(repo, check):
             "-F", "restrictions=null"]
 
 
-def seed_files(check):
+def seed_files(check, public):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", check):
         raise ValueError(f"--create-repo needs a valid Actions job ID for --required-check, got {check!r}")
     template = KIT / "templates/github"
     form = "ISSUE_TEMPLATE/task.yml"
     workflow = "workflows/ci.yml"
     content = (template / workflow).read_text().replace("  ci:\n", f'  "{check}":\n')
+    if public:
+        # A public repo runs the code of every PR branch. Its jobs name a GitHub-hosted runner, so no repository
+        # or organization CI_RUNS_ON variable can send them to a self-hosted runner.
+        content = re.sub(r"(?m)^(\s+runs-on:) .*$", r"\1 ubuntu-latest", content)
     return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode()}
 
 
@@ -386,7 +403,7 @@ def seed_main(checkout, files):
             "push", "--set-upstream", "origin", "refs/heads/main", cwd=checkout)
 
 
-def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False):
+def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False, public=False):
     if kit_owner != (KIT.parent == hub):
         raise ValueError(f"the kit-owner hub is {KIT.parent}")
     product = repo_name(repo)
@@ -433,8 +450,8 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
     if create_repo:
         if has_checkout:
             raise ValueError(f"creating {repo} needs a new checkout at {checkout}")
-        files = seed_files(check)
-        create = ["gh", "repo", "create", repo, "--private"]
+        files = seed_files(check, public)
+        create = ["gh", "repo", "create", repo, "--public" if public else "--private"]
         print(shlex.join(create))
         if not dry:
             command(*create)
@@ -480,7 +497,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
             labels = repo_labels(repo)
             for name in LABELS:
                 ensure_label(repo, name, labels, create=True)
-            if not kit_owner:
+            if not kit_owner and has_owner_hub():
                 kit_label(hub, create=True)
 
     template = KIT / "templates/hub"
@@ -489,9 +506,9 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False)
     if not guide_path.is_symlink() and guide_path.is_file():
         refresh_guide_repos(guide_path, repo_list, dry)
     else:
-        guide = (template / "CLAUDE.md").read_text(encoding="utf-8")
-        write_missing(guide_path, guide.format(product=product, repos=repo_list, kit=KIT,
-                                               kit_owner="yes" if kit_owner else "no"))
+        guide = (template / "CLAUDE.md").read_text(encoding="utf-8").format(
+            product=product, repos=repo_list, kit=KIT, kit_owner="yes" if kit_owner else "no")
+        write_missing(guide_path, guide if kit_owner or has_owner_hub() else guide + KIT_USER_GUIDE)
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
     skill_dir = hub / ".claude/skills"
@@ -601,12 +618,15 @@ def kit_label(hub, create):
 
 
 def check_repo(report, hub, repo, check, create_labels):
+    """Report the repo's setup items. Return its visibility, or None when the check could not read it."""
+    visibility = None
     with report.item(f"{repo} clone"):
         check_clone(hub, repo)
     with report.item(f"{repo} main protection ({check}, strict)", setup=(repo, "protection")):
         protection(repo, check)
     with report.item(f"{repo} squash merges only", setup=(repo, "settings")):
         settings = json.loads(command("gh", "api", f"repos/{repo}"))
+        visibility = settings.get("visibility")
         if (settings.get("allow_squash_merge"), settings.get("allow_merge_commit"),
                 settings.get("allow_rebase_merge")) != (True, False, False):
             raise MissingRepoSetup(f"Owner command: {shlex.join(merge_settings(repo))}")
@@ -626,15 +646,20 @@ def check_repo(report, hub, repo, check, create_labels):
         for name in LABELS:
             with report.item(f"{repo} label {name}", setup=(repo, "labels")):
                 ensure_label(repo, name, labels, create_labels)
+    return visibility
 
 
-def print_setup_steps(hub, repo, check, missing):
+def print_setup_steps(hub, repo, check, missing, public):
     print(f"First setup for {repo}")
     if "settings" in missing:
         print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
     if "form" in missing:
+        # A public repo runs the code of every PR branch, so no CI_RUNS_ON variable may send its jobs to a
+        # self-hosted runner.
+        runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
+                  if public else "")
         print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
-              f"Copy missing files from {KIT / 'templates/github'} into .github/. "
+              f"Copy missing files from {KIT / 'templates/github'} into .github/. {runner}"
               "If the repo is empty, initialize main with a README first.")
         print(f"  3. Squash merge the PR when {check!r} is green.")
     if "protection" in missing:
@@ -660,6 +685,24 @@ def check_claude_pstack(hub):
         print(f"WARN Claude Code: could not check pstack: {detail(exc)}")
 
 
+def has_codex_home():
+    """A bad worker_codex_home setting counts as present, so the readiness check reports it."""
+    try:
+        return os.path.lexists(setup_codex_home.worker_home())
+    except ERRORS:
+        return True
+
+
+def needs_codex_home():
+    """The owner's machine always needs both worker homes. A kit user's machine needs the engines that
+    /agent-kit:setup saved in setup.json beside the kit, or without that file, a Codex home that exists."""
+    if has_owner_hub():
+        return True
+    answers = KIT.parent / "setup.json"
+    engines = json.loads(answers.read_text(encoding="utf-8")).get("engines") if answers.is_file() else None
+    return "codex" in engines.split(",") if engines else has_codex_home()
+
+
 def check_hub(hub, create_labels):
     report = Report()
     with report.item("gh auth status"):
@@ -680,8 +723,12 @@ def check_hub(hub, create_labels):
     with report.item("Claude permissions"):
         permission_rules(hub, KIT, registered_hubs(KIT), check=True)
     if hub != KIT.parent:
-        with report.item(f"kit issue label from:{hub.name}"):
-            kit_label(hub, create_labels)
+        if has_owner_hub():
+            with report.item(f"kit issue label from:{hub.name}"):
+                kit_label(hub, create_labels)
+        else:
+            print("SKIP kit issue label: this machine has no kit-owner hub. File kit issues without a label, "
+                  "and leave kit changes and merges to the kit owner")
     # Report undeclared clones without managing their remote settings.
     declared = {repo_name(repo).lower() for repo in repos}
     for path in checkouts(hub):
@@ -691,11 +738,18 @@ def check_hub(hub, create_labels):
                 if repo_name(repo).lower() != path.name.lower():
                     raise ValueError(f"expected {repo} at {hub / repo_name(repo)}")
                 raise ValueError(f"declare {repo} in {hub / 'hub.toml'} before running it")
+    public = set()
     for repo, check in repos.items():
-        check_repo(report, hub, repo, check, create_labels)
+        if check_repo(report, hub, repo, check, create_labels) == "public":
+            public.add(repo)
     # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
-    # Codex by default, so both worker homes must be ready.
-    for name, home in (("worker Claude home", setup_claude_home), ("worker Codex home", setup_codex_home)):
+    # Codex by default, so both worker homes must be ready. A kit user who builds with Claude only has no Codex home.
+    homes = [("worker Claude home", setup_claude_home)]
+    if needs_codex_home():
+        homes.append(("worker Codex home", setup_codex_home))
+    else:
+        print("SKIP worker Codex home: this machine builds with Claude only. Run autopilot with --reviewer claude")
+    for name, home in homes:
         with report.item(name):
             home.require_ready_home()
     check_claude_pstack(hub)
@@ -719,7 +773,7 @@ def check_hub(hub, create_labels):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")
     for repo, missing in sorted(report.needs_setup.items()):
-        print_setup_steps(hub, repo, repos[repo], missing)
+        print_setup_steps(hub, repo, repos[repo], missing, repo in public)
     return int(report.failed)
 
 
@@ -730,6 +784,7 @@ def main(argv=None):
     target.add_argument("--install-user-skills", action="store_true", help="install /new-project for this user")
     parser.add_argument("--repo", metavar="OWNER/NAME")
     parser.add_argument("--create-repo", action="store_true", help="create and seed a new private repo")
+    parser.add_argument("--public", action="store_true", help="make the --create-repo repo public")
     parser.add_argument("--kit-owner", action="store_true")
     parser.add_argument("--adopt", action="store_true", help="add missing items to an existing hub")
     parser.add_argument("--dry-run", action="store_true")
@@ -740,7 +795,8 @@ def main(argv=None):
     daily.add_argument("--install-daily", metavar="HH:MM")
     daily.add_argument("--uninstall-daily", action="store_true")
     args = parser.parse_args(argv)
-    install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo))
+    install_options = any((args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo,
+                           args.public))
     if args.install_daily is not None or args.uninstall_daily:
         if args.install_user_skills or install_options or args.check or args.create_labels:
             parser.error("use the daily schedule options with --hub")
@@ -762,6 +818,8 @@ def main(argv=None):
         parser.error("use --check with --hub and optionally --create-labels")
     if args.hub and not args.check and (not args.repo or args.create_labels):
         parser.error("installation requires --repo, and --create-labels requires --check")
+    if args.public and not args.create_repo:
+        parser.error("--public requires --create-repo")
     try:
         if args.install_user_skills:
             install_user_skills()
@@ -770,7 +828,8 @@ def main(argv=None):
         if args.check:
             return check_hub(hub, args.create_labels)
         with registry_lock():
-            install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo)
+            install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo,
+                    args.public)
     except ERRORS as exc:
         print(f"new_hub: {detail(exc)}", file=sys.stderr)
         return 1
