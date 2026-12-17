@@ -94,11 +94,21 @@ class World:
         self.ci_done = 0.
         self.unreviewed = []  # merge_pr's answer for files beyond the review and main
         self.compared = []
+        self.mains = [BASE]  # main's tips on GitHub, oldest first
+        self.merged = {}  # the tip of main in each head that a branch update made
+        self.base_lag = 0.  # seconds before the PR data shows the base that a branch update merged
+        self.base_due = None
         monkeypatch.setattr(subprocess, "run", self.run)
 
     def advance_head(self, head):
         self.prs[0]["headRefOid"] = head
         self.checks = [check(head=head, name=REQUIRED)]
+
+    def main_tip(self):
+        """Main's tip on GitHub. The PR data can show an older base. A newer one means main moved."""
+        if self.prs and self.prs[0]["baseRefOid"] not in self.mains:
+            self.mains.append(self.prs[0]["baseRefOid"])
+        return self.mains[-1]
 
     def shown(self, pull):
         # Required checks still running keep a PR from a clean merge state.
@@ -108,11 +118,16 @@ class World:
 
     def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
         self.compared.append((reviewed, head, tip))
+        self.main_tip()
+        if self.mains.index(tip) < self.mains.index(self.merged.get(head, BASE)):
+            return [b"from-main"]  # against an older tip, main's changes in the head look unreviewed
         return self.unreviewed
 
     def run(self, cmd, **kw):
         cmd = list(map(str, cmd))
         self.calls.append(cmd)
+        if self.base_due and self.clock >= self.base_due[0]:
+            self.prs[0]["baseRefOid"], self.base_due = self.base_due[1], None
         out = ""
         rc = 0
         if cmd[0] == "gh":
@@ -142,7 +157,10 @@ class World:
                 rc = int(self.prs[0]["mergeable"] == "CONFLICTING")
                 if not rc and self.prs[0]["mergeStateStatus"] == "BEHIND":
                     self.prs[0]["mergeStateStatus"] = "CLEAN"
-                    self.advance_head(self.update_heads.pop(0))
+                    head = self.update_heads.pop(0)
+                    self.advance_head(head)
+                    self.merged[head] = self.main_tip()
+                    self.base_due = (self.clock + self.base_lag, self.merged[head])
                     self.ci_done = self.clock + self.ci_seconds
                 elif not rc:
                     out = "✓ PR branch already up-to-date"  # like gh, which compares the branches itself
@@ -174,6 +192,13 @@ class World:
                 Path(cmd[-2]).mkdir(parents=True)
             elif "get-url" in cmd:
                 out = URL + ".git"
+            elif cmd[1] == "ls-remote":
+                assert cmd[-2:] == ["origin", "refs/heads/main"]
+                out = f"{self.main_tip()}\trefs/heads/main\n"
+            elif cmd[1:3] == ["merge-base", "--is-ancestor"]:
+                tip, head = cmd[3:5]
+                self.main_tip()
+                rc = int(self.mains.index(tip) > self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
             elif cmd[1] == "ls-tree":
@@ -183,7 +208,7 @@ class World:
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):
                     if ref.startswith(("main", "origin/main", "MERGE_HEAD")):
-                        return self.prs[0]["baseRefOid"] if self.prs else BASE
+                        return self.main_tip()
                     head = self.prs[0]["headRefOid"] if self.prs else HEAD
                     return self.local_commits.get(kw["cwd"], head)
                 out = "\n".join(map(resolve, refs)) + "\n"
@@ -426,6 +451,8 @@ if tool == "git":
         (Path(args[-1]) / ".git").mkdir(parents=True)
     elif args[0] == "rev-parse":
         print("a" * 40 + "\\n" + "b" * 40)
+    elif args[0] == "ls-remote":
+        print("b" * 40 + "\\trefs/heads/main")
     else:
         assert args[0] in {"worktree", "fetch", "checkout", "ls-tree", "cat-file"}
 elif tool == "gh":
