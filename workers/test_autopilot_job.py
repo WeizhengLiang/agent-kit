@@ -1,8 +1,11 @@
 """Exercise one queue item: revalidation, escalation labels, fork pauses, branch updates and a lost home."""
+import subprocess
+
 import pytest
 
 import autopilot as ap
-from test_autopilot import COMMIT, HEAD, MAIN, check, inline_job, labels, ready_worker_home, runner_hubs, world
+from test_autopilot import (COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, check, inline_job, labels,
+                            ready_worker_home, runner_hubs, world)
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -69,3 +72,93 @@ def test_fork_fix_stays_in_the_fork_owners_hub(world):
     assert world.execute() == 0
     assert not world.has("git", "push") and not world.has("gh", "pr", "update-branch")
     assert any("fork" in row[3] for row in world.rows())
+
+
+def test_kept_approval_waits_for_a_skipped_required_check(world, monkeypatch):
+    """merge_pr refuses a required check that GitHub skipped, so only the owner's rerun lets the approval merge."""
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    def run(cmd, **kw):
+        if world.clock >= 20:
+            world.checks[1]["conclusion"] = "success"  # the owner reruns the required check
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
+    # The review's merge try and the try after the rerun. The polls in between only wait.
+    assert sum(c[:2] == ["git", "clone"] for c in world.calls) == 2
+    assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
+
+
+def test_kept_approval_of_a_behind_head_with_a_skipped_and_a_pending_required_check_updates_it(world, monkeypatch):
+    """Two workflows report the required check. GitHub skipped one on the approved head, so the merge stopped.
+    Then main moved while the other still ran."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.mains.append(MAIN)
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        world.checks.append(check(name=REQUIRED, status="in_progress", conclusion=None))
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert any(r[2] == "merge" and r[3] == f"kept approval of {HEAD}; behind main" for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+@pytest.mark.parametrize("change", ["rerun", "late-report"])
+def test_kept_approval_reviews_an_uncovered_head_only_once_its_required_check_passes(world, monkeypatch, change):
+    """GitHub skipped the approved head's required check, so the merge stopped. Then the author pushed beyond the
+    review. The required check on the pushed head was rerun while the job compared it with the approved head, or
+    reported after an optional check had passed."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    lint, passed = check(head=SECOND_COMMIT, name="lint"), check(head=SECOND_COMMIT, name=REQUIRED)
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.advance_head(SECOND_COMMIT)
+        world.unreviewed = [b"src/extra"]
+        world.checks = [lint, passed] if change == "rerun" else [lint]
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    reruns, reviews = [], []
+    def run(cmd, **kw):
+        if world.clock >= 30 and pull["headRefOid"] == SECOND_COMMIT:
+            world.checks = [lint, passed]
+        if change == "rerun" and cmd[:2] == ["git", "clone"] and pull["headRefOid"] == SECOND_COMMIT and not reruns:
+            reruns.append(world.clock)  # the queue saw the check pass, and the owner reran it
+            world.checks = [lint, dict(passed, status="in_progress", conclusion=None)]
+        if cmd[0] == "codex":
+            reviews.append((world.clock, [dict(c) for c in world.checks]))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert len(reviews) == 2 and reviews[1][0] >= 30 and passed in reviews[1][1]
+    assert any(r[2] == "unreviewed" and "src/extra" in r[3] for r in rows)
+    assert any(r[2] == "wait" and f"{REQUIRED} has not reported" in r[3] for r in rows) == (change == "late-report")
+    assert not any(r[2] == "failure" for r in rows)
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
+
+
+def test_kept_approval_of_an_uncovered_head_waits_for_its_update_and_checks(world):
+    """After the review, the author pushed beyond it and main moved. The pushed head's checks failed."""
+    pull = world.prs[0]
+    def push_and_move_main():
+        if pull["headRefOid"] == HEAD:
+            world.advance_head(SECOND_COMMIT)
+            world.checks = [check(head=SECOND_COMMIT, conclusion="failure", name=REQUIRED)]
+            world.unreviewed = [b"src/extra"]
+            pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+    world.after_review = push_and_move_main
+    assert world.execute() == 0
+    assert any(r[2] == "unreviewed" and "src/extra" in r[3] for r in world.rows())
+    # The second review reads the update of the pushed head, once its checks pass.
+    assert len(world.prompts) == 2 and COMMIT in world.prompts[1]
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
