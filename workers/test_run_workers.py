@@ -27,7 +27,7 @@ from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claud
                                     local_claude_runs, ready_claude_home, synthetic_git_only,
                                     undenied_store_outside_the_root, watch_temp_folders)
 from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, ready_worker_home, refresh_command,
-                                   write_models_cache)
+                                   selected_profile, write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
@@ -135,15 +135,28 @@ def codex_config(cmd):
     return config
 
 
-def test_codex_cmd_uses_sandbox_stdin_and_the_newest_model_on_the_normal_tier():
+def test_codex_cmd_uses_the_worker_profile_stdin_and_the_newest_model_on_the_normal_tier():
     cmd = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
-    assert cmd[:2] == ["codex", "exec"] and "workspace-write" in cmd
-    # -c values outrank a trusted checkout's .codex/config.toml, so the checkout cannot select fast mode
-    # or another model.
-    assert codex_config(cmd) == {"service_tier": "default", "sandbox_workspace_write": {"network_access": True},
+    assert cmd[:2] == ["codex", "exec"]
+    # No -s: it would make Codex ignore the worker profile, which denies the credential stores.
+    assert selected_profile(cmd) == setup_codex_home.PROFILE == "agent-kit-worker"
+    # -c values outrank a trusted checkout's .codex/config.toml, so the checkout cannot select fast mode,
+    # another model or another permission profile.
+    assert codex_config(cmd) == {"default_permissions": "agent-kit-worker", "service_tier": "default",
                                  "model": "test-model"}
+    # The profile writes the run's folder and each added folder: the worktree and the uv cache.
+    assert cmd[cmd.index("--add-dir") + 1] == "/c"
     assert cmd[cmd.index("-C") + 1] == "/w" and cmd[cmd.index("-o") + 1] == "/r.md"
     assert cmd[-1] == "-"
+
+
+def test_codex_dry_run_shows_the_worker_profile(tmp_path, capsys):
+    run, _ = fake()
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"], run=run) == 0
+    line = capsys.readouterr().out
+    assert """ codex exec -c 'default_permissions="agent-kit-worker"' """ in line
+    assert " --add-dir /tmp/uv-cache " in line
+    assert " -s " not in line and "workspace-write" not in line and "sandbox_" not in line
 
 
 def test_codex_cmd_selects_fast_mode_only_on_request():

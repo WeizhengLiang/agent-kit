@@ -118,27 +118,28 @@ The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as acti
 The Codex home must not set `service_tier`, so a launch without `--fast` never uses fast mode. Setup removes the key.
 Each Codex run also passes `-c service_tier="default"`, or `"fast"` with `--fast`, which outranks a trusted checkout's `.codex/config.toml`.
 
-Setup writes the `agent-kit-worker` permission profile to the Codex home and selects it with `default_permissions`.
-The profile extends Codex's `:workspace` profile. It writes to the worktree, the uv cache and the temp folders, keeps `.git`, `.agents`, `.codex` and `.aws` read-only in them, and has network.
-It denies reads of the same credential stores as the Claude settings, with the worker Claude home in place of the worker Codex home.
-It also denies the Codex home's `auth.json`. Workers keep reading the rest of that home, which holds pstack.
-Setup removes `sandbox_mode` from the home, because it makes Codex ignore the profile.
-Setup keeps `[sandbox_workspace_write]`, whose settings restrict the older sandbox that the launcher still selects.
-The readiness check refuses `sandbox_mode`, a missing profile and a profile with a missing deny.
+Setup writes two permission profiles to the Codex home and selects `agent-kit-worker` with `default_permissions`.
+Each Codex worker run, a launch or an autopilot fix round, also passes `-c default_permissions="agent-kit-worker"`, which outranks a trusted checkout's `.codex/config.toml`.
+That profile extends Codex's `:workspace` profile. It writes to the worktree, the uv cache (`--add-dir`) and the temp folders, keeps `.git`, `.agents`, `.codex` and `.aws` read-only in them, and has network.
+Each Codex review passes `-c default_permissions="agent-kit-reviewer"`. That profile extends `:read-only` without network: the reviewer reads the PR checkout and writes nothing.
+A review reads PR content that workers wrote. If it could read a credential, it could quote it in the review that autopilot posts on the PR.
+Both profiles deny reads of the same credential stores as the Claude settings, with the worker Claude home in place of the worker Codex home.
+They also deny the Codex home's `auth.json`. Runs keep reading the rest of that home, which holds pstack.
+No Codex run passes `-s`/`--sandbox`. That flag, or `sandbox_mode` in any loaded config, makes Codex ignore every permission profile and use its older sandbox, which reads every file.
+A `--dry-run` line shows the profile as `-c 'default_permissions="agent-kit-worker"'`.
+Setup removes `sandbox_mode` from the home. It keeps `[sandbox_workspace_write]`, which only the older sandbox reads.
+Setup also removes `developer_instructions`, where an earlier setup wrote a warning while workers ran in the older sandbox. Workers take their instructions from the brief.
+Setup ends with the readiness check that each launch runs, so it fails on a home that a launch would refuse, for example before the worker login.
+The readiness check refuses `sandbox_mode`, `developer_instructions`, a missing profile, a profile with a missing deny and a profile that setup does not write.
 
-Remaining exposure, inferred from Codex's sandbox policy because the live probe below has not run yet: Codex workers can still read the credential stores and look up keychain items.
-`workers/run_workers.py` starts each Codex worker with `-s workspace-write`. That flag, or `sandbox_mode` in any loaded config, makes Codex ignore every permission profile and use its older sandbox, which reads every file.
-With network on, that sandbox can also reach the keychain service. Codex's `config.toml` has no read deny for that sandbox.
-Removing `-s workspace-write` from the launcher applies the profile. The owner decides that change.
-Until then, setup writes a warning to the home's `developer_instructions`, which every Codex worker run gets as a developer message.
-It names the stores and tells the worker never to read them or look up keychain items. The readiness check refuses a home without it.
-A test fails once the launcher stops overriding the profile, so the warning and this paragraph go with the flag.
-Codex reviews pass `-s read-only` and their own `developer_instructions`, so they can read every file too, without network or the warning.
-The live probe measures each read in a real `codex exec` worker run, with the launcher's command and with it minus `-s`.
+The live probe measures each read in a real `codex exec` run: one with the launcher's command and one under the profile that the review command selects.
+A review reviews a diff, so the probe runs `codex exec` under the review profile instead of the review command itself.
+Each run swaps its profile for a probe profile that extends it, denies a test folder and lets the probe write its results.
 It uses only synthetic files, synthetic keychains and folder listings. The same synthetic items in a readable folder are controls that the run must read.
+The worker run must also write the worktree and the uv cache and reach `pypi.org`. The review run must fail to write its checkout.
 A read counts when the synthetic secret reaches stdout. A denial counts only with `Operation not permitted` on stderr. Any other result is inconclusive and fails the probe.
 The keychain lookup and the read of the keychain file are separate items, so a lookup counts as denied only on its own denial.
-It spends the worker Codex login's limit. The launcher's command fails it until the launcher drops `-s`:
+It spends the worker Codex login's limit:
 `AGENT_KIT_CODEX_READ_PROBE=1 uv run pytest workers/test_setup_codex_home.py -k live -s`.
 `stack_check.py` requires `worker_claude_home` and `claude_max_workers` when a build row uses Claude Code.
 It also requires the `build` and `build-option` rows to name different engines.
