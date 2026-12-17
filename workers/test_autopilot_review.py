@@ -2,11 +2,13 @@
 import json
 import re
 import subprocess
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
 import autopilot as ap
+import autopilot_review
 from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
 
@@ -116,6 +118,46 @@ def test_claude_review_names_binary_and_oversized_files_without_their_bodies(wor
     kept_binaries = [content for content, lines, deleted in skipped.values()
                      if lines == "N/A (binary)" and not deleted]
     assert not any(content in out for content in kept_binaries for out in git_output if isinstance(out, bytes))
+
+
+# Only "\n" ends a line, as in git diff and the REVIEW_DIFF_MAX_LINE check. Counts match the old
+# len(data.splitlines()) for "\n" and "\r\n" files; a lone "\r" no longer ends a line.
+ROWS = 1_000_000
+@pytest.mark.parametrize("content, lines, as_before", [
+    (b"0,0\n" * ROWS, ROWS, True),
+    (b"0,0\n" * (ROWS - 1) + b"0,0", ROWS, True),
+    (b"0,0\r\n" * ROWS, ROWS, True),
+    (b"0,0\r\n" * (ROWS - 1) + b"0,0", ROWS, True),
+    (b"0\v0\f0\x1c0\n" * ROWS, ROWS, True),
+    (b"0,0\r" * ROWS, 1, False),
+], ids=["lf", "lf-unterminated", "crlf", "crlf-unterminated", "other-separators", "lone-cr"])
+def test_skipped_text_line_count_counts_newlines_without_splitting(monkeypatch, tmp_path, content, lines,
+                                                                   as_before):
+    diff = (b"diff --git a/rows.csv b/rows.csv\nnew file mode 100644\nindex 0000000..1234567\n"
+            b"--- /dev/null\n+++ b/rows.csv\n@@ -0,0 +1 @@\n+" + b"x" * 10_001 + b"\n")
+
+    def run(cmd, **kw):
+        out = diff if cmd[:2] == ["git", "diff"] else content
+        assert cmd[:2] == ["git", "diff"] or cmd == ["git", "cat-file", "blob", "1234567"]
+        return subprocess.CompletedProcess(cmd, 0, out, b"")
+    monkeypatch.setattr(autopilot_review, "run", run)
+
+    # Measure only what review_diff adds, and leave tracing on if -X tracemalloc started it.
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
+    try:
+        prompt = autopilot_review.review_diff(tmp_path)
+        peak = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    assert f"File size {len(content):,} bytes, line count {lines:,}." in prompt
+    assert as_before == (lines == len(content.splitlines()))
+    assert peak < len(content) // 10
 
 
 APPROVAL = '{"verdict":"approve","findings":[{"severity":"info","message":"Check CI."}]}'
