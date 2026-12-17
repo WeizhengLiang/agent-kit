@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import issue_check
 import run_workers
 
 SCRIPT = Path(__file__).with_name("issue_check.py")
@@ -126,6 +127,26 @@ def test_warns_for_a_closed_issue_that_is_still_active(check, tmp_path, readable
                                              "(#8 has a running worker)" if readable else
                                              "warning: #8 cannot be read, so it reserves every path "
                                              "(#8 has a running worker)")
+
+
+def test_a_launchs_open_pr_keeps_the_body_its_worker_started_from_until_it_closes():
+    """GitHub links PR #21 to #1, and the owner edits #1's Allowed paths, while the PR is open (Codex review of
+    PR #107). #1 reserves both bodies until the PR closes, and the hold then ends."""
+    started, edited = "Allowed paths: workers/**", "Allowed paths: docs/**"
+    github = {"pr": [{"number": 21, "closingIssuesReferences": [
+        {"number": 1, "url": "https://github.com/org/project/issues/1"}]}], "issue": [{"number": 1, "body": edited}]}
+
+    def run(cmd, check):
+        if cmd[0] == "ps":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert cmd[2] == "list" or cmd[:4] == ["gh", "pr", "view", "21"], cmd
+        out = github[cmd[1]] if cmd[2] == "list" else {"state": "MERGED"}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+
+    held = [(1, "new PR #21", started, 21)]
+    assert issue_check.active_work("org/project", run, held) == ({1}, {1: ("open PR #21", [edited, started])}, set())
+    github["pr"] = []  # the PR merged
+    assert issue_check.active_work("org/project", run, held) == ({1}, {}, {21})
 
 
 def test_warns_for_a_running_claude_build(check, tmp_path):

@@ -15,15 +15,17 @@ closed, or of another issue in the launch. An active issue reserves the paths of
 its launch started from. One that cannot be read or names no readable Allowed paths reserves every path.
 --allow-overlap skips only the Allowed paths checks. A launch reads its issues, checks them and claims them under one
 lock per repo, and keeps its claim until it ends, so of two launches started at once only one can pass the check for
-an overlapping issue. A PR that a launch opens holds its issue after the launch ends, until GitHub lists the PR as
-closing the issue or the PR closes. A dry run only reads these reservations: it creates and removes no file.
+an overlapping issue. A PR that a launch opens holds its issue, with the body its worker started from, after the
+launch ends and until the PR closes. A dry run only reads these reservations: it creates and removes no file.
+A blocker whose state cannot be read refuses its issue, and the launch still names every other refusal.
 
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
 engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
-only, a temp folder of its own), with at most claude_max_workers runs at once across all hubs. A launch takes its
-run slot before it creates the worktree. It stops if the issue's state or body changed during that wait, or if the
-active work and blockers, checked again, now refuse it.
+only, a temp folder of its own), with at most claude_max_workers runs at once across all hubs. A Claude launch
+takes its run slot before it creates the worktree. After the fetch and that wait, and right before it creates the
+worktree, each launch stops if its issue's state or body changed, or if the active work and blockers, checked again,
+now refuse it.
 Codex runs `codex exec` under the worker home's agent-kit-worker permission profile (writes to the worktree and
 the uv cache, network on, no reads of credential stores) with the model that the launch resolves: the newest
 listed model in the worker home's model cache when the build row says "latest".
@@ -101,6 +103,8 @@ with tempfile.TemporaryDirectory(prefix="ak-", dir=sys.argv[1], ignore_cleanup_e
 """
 
 Run = Callable[..., subprocess.CompletedProcess]
+# What a failed command, a file that cannot be read, or output of an unexpected form raises.
+FAILURES = (subprocess.SubprocessError, OSError, KeyError, ValueError)
 
 
 def slug(title: str) -> str:
@@ -203,7 +207,7 @@ class Engine:
     pstack: str  # starts a brief in poteto-mode
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
-    queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
+    queued: bool  # a launch can wait for its slot, so work() with no recheck reads the issue again after the wait
     # (descriptors that keep it, variables) of a run's own temp folder
     scratch: Callable[[], AbstractContextManager[tuple[tuple[int, ...], dict[str, str]]]]
     # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
@@ -349,7 +353,7 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
 
 
 class IssueChanged(ValueError):
-    """The issue changed while its launch waited for a run slot."""
+    """The issue changed after its launch read it, before the launch created its worktree."""
 
 
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
@@ -357,11 +361,12 @@ def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
     return json.loads(run(cmd, cwd=repo, check=True).stdout)
 
 
-def _check_unchanged(n: int, issue: dict[str, str], repo: Path, run: Run) -> None:
+def _check_unchanged(n: int, issue: dict[str, str], repo: Path, run: Run,
+                     waited: str = "waited for a run slot") -> None:
     current = _read_issue(n, repo, run)
     changed = [key for key in ("state", "body") if current[key] != issue[key]]
     if changed:
-        raise IssueChanged(f"issue #{n}'s {' and '.join(changed)} changed while this launch waited for a run slot. "
+        raise IssueChanged(f"issue #{n}'s {' and '.join(changed)} changed while this launch {waited}. "
                            "It created no worktree. Launch it again to work from the current issue")
 
 
@@ -498,15 +503,22 @@ def _refusals(n: int, body: str, open_issues: Collection[int], active: Active, s
               previous: list[tuple[int, str]] | None, *, allow_overlap: bool) -> list[str]:
     """Why issue n must not start: an open blocker, its own active work, or Allowed paths that overlap those of
     an active issue or of the launch's earlier issues. previous holds the latter, or is None for a single issue.
-    state(ref) returns the state of an issue that open_issues does not list.
+    state(ref) returns the state of an issue that open_issues does not list. A blocker whose state it cannot read
+    refuses the issue too, and the other blockers and checks still count.
     """
     blockers = _checks()[1].blockers
     reasons = []
     try:
-        reasons += [f"blocked by {'#' * ref.isdigit()}{ref}, which is still open" for ref in blockers(body)
-                    if (ref.isdigit() and int(ref) in open_issues) or state(ref) != "CLOSED"]
+        refs = blockers(body)
     except ValueError as exc:
-        reasons.append(str(exc))
+        refs, reasons = [], [str(exc)]
+    for ref in refs:
+        label = f"{'#' * ref.isdigit()}{ref}"
+        try:
+            if (ref.isdigit() and int(ref) in open_issues) or state(ref) != "CLOSED":
+                reasons.append(f"blocked by {label}, which is still open")
+        except FAILURES as exc:
+            reasons.append(f"cannot read the state of blocker {label}: {_why(exc)}")
     if n in active:
         reasons.append(f"#{n} already has {active[n][0]}")
     if not allow_overlap:
@@ -575,8 +587,8 @@ def claim(folder: Path, bodies: dict[int, str]) -> Iterator[Path]:
 def hold_new_pr(folder: Path, n: int, pr: int, body: str) -> None:
     """Hold issue n, with the body its worker started from, for its new PR after the launch ends. Hold the lock.
 
-    GitHub can list a new PR, or link it to its issue, some time after it opens. The next checks of active work
-    drop the hold once GitHub lists the PR as closing the issue or the PR closes.
+    GitHub can list a new PR, or link it to its issue, some time after it opens, and the owner can edit the issue's
+    Allowed paths while the PR is open. The checks of active work drop the hold once the PR is no longer open.
     """
     fd, staged = mkstemp(prefix=".opened-", dir=folder)
     with open(fd, "w", encoding="utf-8") as file:
@@ -587,9 +599,9 @@ def hold_new_pr(folder: Path, n: int, pr: int, body: str) -> None:
 def reservations(folder: Path, own: Path | None, clean: bool) -> list[tuple[int, str, str, int | None]]:
     """What other launches hold, as (issue, why, the body its worker starts from, PR). Hold the launch lock.
 
-    A launch in progress claims its issues, with no PR. A new PR holds its issue after its launch ended. A claim
-    file that no launch holds locked is left from a launch that ended without cleanup: it holds nothing, and a
-    clean check removes it.
+    A launch in progress claims its issues, with no PR. A new PR holds its issue after its launch ended, until it
+    is no longer open. A claim file that no launch holds locked is left from a launch that ended without cleanup: it
+    holds nothing, and a clean check removes it.
     """
     held = []
     for path in sorted(folder.glob("claim-*.json")):
@@ -635,8 +647,9 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
          recheck: Callable[[], None] | None = None) -> str:
     """Run one worker from issue to PR. Returns one summary line.
 
-    A launch that can wait for its run slot reads the issue again after the wait, or calls recheck in its place,
-    which raises if the launch must no longer start.
+    Once it has its run slot, and before it creates the worktree, a launch calls recheck, which raises if the
+    launch must no longer start. Without recheck, a launch that can wait for its run slot reads the issue again
+    after the wait.
     """
     spec = ENGINES[engine]
     if issue is None:
@@ -656,9 +669,10 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
     # Wait for a run slot before creating the branch and worktree, so a launch that ends in the queue leaves nothing
-    # behind. Check the home, the issue and the active work again after the wait: they can change while it waits.
+    # behind. Check the home, the issue and the active work again after the wait, and after the fetch for an engine
+    # with no queue: they can change meanwhile.
     with TemporaryDirectory(prefix="worker-gh-") as gh_config, run_slot(gh_config, engine) as (fds, env):
-        if spec.queued and recheck:
+        if recheck:
             recheck()
         elif spec.queued:
             _check_unchanged(n, issue, repo, run)
@@ -762,7 +776,6 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
             return 1
 
     issues: dict[int, dict[str, str]] = {}
-    failures = (subprocess.SubprocessError, OSError, KeyError, ValueError)
     issue_check = _checks()[0]
 
     def state(ref: str) -> str:
@@ -778,14 +791,14 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
             if not args.dry_run:
                 for pr in ended:
                     (folder / f"opened-{pr}.json").unlink(missing_ok=True)
-        except failures as exc:
+        except FAILURES as exc:
             return {n: [_why(exc)] for n in numbers}
         found = {}
         for n in numbers:
             try:
                 found[n] = _refusals(n, issues[n]["body"], open_issues, active, state, previous,
                                      allow_overlap=args.allow_overlap) if issues[n]["state"] == "OPEN" else []
-            except failures as exc:
+            except FAILURES as exc:
                 found[n] = [_why(exc)]
         return found
 
@@ -798,7 +811,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
                 for n in args.issues:
                     try:
                         issues[n] = _read_issue(n, repo, run)
-                    except failures as exc:
+                    except FAILURES as exc:
                         print(_failure(n, exc))
                         return 1
                 found = refusals(args.issues, None, [] if len(args.issues) > 1 else None)
@@ -812,12 +825,15 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
                 print(_failure(n, exc))
             return 1
 
+        # A launch checks again after the fetch, and after the wait for a run slot of an engine that queues.
+        waited = f"fetched origin/{args.base}" + (" and waited for a run slot" if ENGINES[engine].queued else "")
+
         def recheck(n: int) -> None:
             with launch_lock(folder):
-                _check_unchanged(n, issues[n], repo, run)
+                _check_unchanged(n, issues[n], repo, run, waited)
                 reasons = refusals([n], own, None)[n]
             if reasons:
-                raise ValueError("active work or blockers changed while this launch waited for a run slot: "
+                raise ValueError(f"active work or blockers changed while this launch {waited}: "
                                  f"{'; '.join(reasons)}. It created no worktree")
 
         start_point = args.base
@@ -835,15 +851,16 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
             try:
                 line = work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
                             engine=engine, issue=issues.get(n), fast=args.fast, recheck=lambda: recheck(n))
-            except failures as exc:
+            except FAILURES as exc:
                 return _failure(n, exc)
-            # Before the claim ends, so the issue stays held until GitHub lists its PR.
+            # Before the claim ends, so the issue stays held, with the body its worker started from, until its PR
+            # closes.
             if opened := re.search(r"/pull/(\d+)$", line):
                 try:
                     with launch_lock(folder):
                         hold_new_pr(folder, n, int(opened[1]), issues[n]["body"])
                 except OSError as exc:
-                    return f"{line}\n#{n}: failed: cannot hold its paths until GitHub lists the PR: {exc}"
+                    return f"{line}\n#{n}: failed: cannot hold its paths while the PR is open: {exc}"
             return line
 
         with ThreadPoolExecutor(max_workers=len(args.issues)) as pool:
