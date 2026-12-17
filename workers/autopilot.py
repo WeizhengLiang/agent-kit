@@ -20,11 +20,34 @@ from time import monotonic, sleep
 from autopilot_ci import ci_state
 from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
                               remaining, require_homes, run, tags)
-from autopilot_job import Job, worker
+import autopilot_job
+from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
+
+
+def worker(job, scratch):
+    """Run one item. A launch that opens a PR leaves an "opened" file, which keeps the issue reserved."""
+    record = job.record
+
+    def noted(action, *details, **options):
+        if action == "opened":
+            (scratch / "opened").touch()
+        record(action, *details, **options)
+
+    job.record = noted
+    return autopilot_job.worker(job, scratch)
+
+
+def reserved(n, body):
+    """The paths that issue n's work can change: its Allowed paths, or every path if it names none."""
+    try:
+        paths = launcher._allowed_paths(body)
+    except ValueError:
+        paths = []
+    return [(n, p) for p in paths or ["**"]]
 
 
 def start_job(job, scratch):
@@ -58,6 +81,7 @@ class Queue:
         self.args, self.log, self.start = args, log, start
         self.running = {}
         self.approvals = {}  # PR number: approved head, issue number and issue body at the review
+        self.opened = {}  # issue number: issue body, for a launch's PR that no listing has shown yet
         self.failed_launches = set()
         self.failures = 0
         self.identity = None
@@ -77,6 +101,8 @@ class Queue:
                     raise launcher.HomeNotReady(refusal.read_text(encoding="utf-8"))
                 if result and job.action == "launch":
                     self.failed_launches.add(n)
+                if (Path(scratch.name) / "opened").is_file():
+                    self.opened[n] = job.issue["body"]
                 approval = Path(scratch.name) / "approval"
                 if approval.is_file():
                     self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
@@ -119,18 +145,14 @@ class Queue:
         issues = {i["number"]: i for i in listed("issue", ISSUE_FIELDS)}
         prs = listed("pr", PR_FIELDS)
         linked = {n for p in prs for n in refs(p, url)}
+        # GitHub can list a new PR, or its closing issue, some time after the launch that opened it ends.
+        self.opened = {n: body for n, body in self.opened.items() if n in issues and n not in linked}
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
         existing = {int(n) for n in re.findall(r"(?m)^branch refs/heads/(\d+)-", worktrees)}
         retained = existing & self.failed_launches
-        occupied = set(self.running) | ((existing & issues.keys()) - linked - retained)
-        paths = []
-        for n in occupied:
-            body = self.running[n][0].issue["body"] if n in self.running else issues[n]["body"]
-            try:
-                reserved = launcher._allowed_paths(body)
-            except ValueError:
-                reserved = []
-            paths.extend((n, p) for p in reserved or ["**"])
+        bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()} | self.opened
+        occupied = set(bodies) | ((existing & issues.keys()) - linked - retained)
+        paths = [p for n in occupied for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
         active = bool(self.running)
         start_point = ""
 
@@ -220,6 +242,9 @@ class Queue:
                 job.action, reason = "fork-owner", "fork branch belongs to another repository"
             schedule(job, reason)
 
+        # An open PR keeps its issue's paths from launches, also while it waits for checks or the owner.
+        paths.extend(p for pr in prs for n in refs(pr, url) if n in issues and "autopilot" in tags(issues[n])
+                     for p in reserved(n, issues[n]["body"]))
         states = {str(n): i["state"] for n, i in issues.items()}
         for n, issue in sorted(issues.items()):
             if "autopilot" not in tags(issue):
