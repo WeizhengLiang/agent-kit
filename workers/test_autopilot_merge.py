@@ -6,8 +6,8 @@ import pytest
 
 import autopilot as ap
 import merge_pr
-from test_autopilot import (BASE, COMMIT, HEAD, MAIN, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job, labels,
-                            ready_worker_home, runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
+                            labels, ready_worker_home, runner_hubs, world)
 
 
 def behind_after_review(world, base=MAIN):
@@ -169,11 +169,11 @@ def test_main_moving_at_the_merge_command_updates_the_branch_again(world, monkey
 
 def test_merge_waits_for_the_required_check_that_hub_toml_names(world):
     """An optional check of the reviewed head need not run on the head that an update makes."""
-    world.checks = [check(name="lint"), check()]
+    world.checks = [check(name="lint"), check(name=REQUIRED)]
     behind_after_review(world)
     assert world.execute("--hours", "0.5") == 0
     waits = [r[3] for r in world.rows() if r[2] == "wait"]
-    assert len(waits) == 1 and " for ci to pass" in waits[0]
+    assert len(waits) == 1 and f" for {REQUIRED} to pass" in waits[0]
     assert world.prs[0]["state"] == "MERGED" and len(world.prompts) == 1
 
 
@@ -215,12 +215,12 @@ def test_update_that_changes_reviewed_paths_gets_a_second_review(world):
 @pytest.mark.parametrize(("options", "wait"), [([], 1200), (["--merge-wait", "1500"], 1500)],
                          ids=["three-check-runs", "configured"])
 def test_merge_wait_covers_the_checks_on_the_updated_head(world, options, wait):
-    world.checks = [check(seconds=400)]  # three runs take longer than the 900 s default
+    world.checks = [check(seconds=400, name=REQUIRED)]  # three runs take longer than the 900 s default
     world.ci_seconds = 1000
     behind_after_review(world)
     assert world.execute(*options) == 0
     waits = [r[3] for r in world.rows() if r[2] == "wait"]
-    assert len(waits) == 1 and waits[0].startswith(f"up to {wait} s for ci")
+    assert len(waits) == 1 and waits[0].startswith(f"up to {wait} s for {REQUIRED}")
     assert world.prs[0]["state"] == "MERGED" and len(world.prompts) == 1
 
 

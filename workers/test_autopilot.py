@@ -27,6 +27,7 @@ MAIN = "e" * 40  # main after another PR merged
 UPDATED_AGAIN = "f" * 40  # the head a second branch update makes
 REPO = "octo/project"
 URL = "https://github.com/" + REPO
+REQUIRED = "ci"  # the required check that the test hub's hub.toml names
 
 
 def labels(*names):
@@ -47,8 +48,8 @@ def pr(n=20, closes=1, **fields):
                          {"number": closes, "url": f"{URL}/issues/{closes}"}]), **fields)
 
 
-def check(status="completed", conclusion="success", head=HEAD, seconds=None, name="ci"):
-    """A check run. The test hub names ci as the required check."""
+def check(status="completed", conclusion="success", head=HEAD, seconds=None, name="unit"):
+    """A check run. Pass name=REQUIRED for the check that the merge waits for."""
     run = dict(head_sha=head, name=name, id=456, status=status, conclusion=conclusion,
                details_url=f"{URL}/actions/runs/123/job/456")
     if seconds is not None:
@@ -68,7 +69,7 @@ class World:
         self.repo.mkdir(exist_ok=True)
         self.issues = [issue()]
         self.prs = [pr()]
-        self.checks = [check()]
+        self.checks = [check(name=REQUIRED)]
         self.worktrees = ""
         self.rules_revisions = set()
         self.calls = []
@@ -97,7 +98,7 @@ class World:
 
     def advance_head(self, head):
         self.prs[0]["headRefOid"] = head
-        self.checks = [check(head=head)]
+        self.checks = [check(head=head, name=REQUIRED)]
 
     def shown(self, pull):
         # Required checks still running keep a PR from a clean merge state.
@@ -403,7 +404,7 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check()]}]}.items():
+    for name, value in {"issue": issue(), "pr": pr(), "checks": [{"check_runs": [check(name=REQUIRED)]}]}.items():
         (tmp_path / name).write_text(json.dumps(value))
     fake = bin_dir / "command"
     fake.write_text(f"#!{sys.executable}\n" + '''
