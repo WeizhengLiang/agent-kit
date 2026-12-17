@@ -12,6 +12,10 @@
    Restrict kit runs to the kit-owner hub because autopilot can launch workers and merge PRs.
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
    Preview the queue and read the reasons for skipped issues before dispatch.
+   An open autopilot PR keeps its issue's Allowed paths from new launches, also while it waits or is paused.
+   Open PRs whose issues' Allowed paths overlap take their steps in the order of their numbers, lowest first.
+   The later PR logs `wait` with `PR #<n> goes first: ...` until PR #n merges or closes.
+   A PR that waits for the owner keeps no other PR waiting: one paused with `needs-owner`, one handed to the owner this tick, or one skipped for its branch, its scope or its Allowed paths.
 3. Start the approved run in the background. Record its PID and console log so the next session can locate it.
 4. Read the run's `<repo>-wt/logs/autopilot-*.tsv` through its final row. Follow its evidence paths for failures and skips.
    List issues **and** PRs with `--state all --label needs-owner --limit 1000000`.

@@ -167,22 +167,56 @@ class Queue:
         bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
         # Workers take capacity: running jobs, and worktrees of launches that have opened no PR.
         occupied = set(bodies) | ((existing & issues.keys()) - linked - retained - self.opened.keys())
-        # An open PR keeps its issue's paths whatever it does this tick, also before GitHub lists it.
+        # An open PR keeps its issue's paths from launches whatever it does this tick, also before GitHub lists it.
         held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])}
-        paths = [p for n in sorted(occupied | held)
-                 for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
+
+        def reservations(numbers):
+            return [p for n in sorted(numbers) for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
+
+        # Open PRs take their steps in the order of their numbers. A PR waits for each PR before it in line whose
+        # issue's Allowed paths overlap its own, until that PR merges, closes or waits for the owner. A PR that is
+        # paused, skipped or escalated to the owner is not in line, so it keeps no other PR waiting.
+        line = []  # (PR number, issue number), lowest PR number first
+        paths = reservations(occupied)
         active = bool(self.running)
         start_point = ""
+
+        def queue_up(job):
+            """Put job's PR in line. Return why it waits for a PR before it, or "" if it does not."""
+            n, body = job.issue["number"], job.issue["body"]
+            try:
+                launcher._check_paths(n, body, [])
+            except ValueError:
+                return ""  # the path check skips its issue until the owner gives it usable Allowed paths
+            ahead = [(number, other) for number, other in line if other != n]
+            line.append((job.pr["number"], n))
+            for number, other in ahead:
+                try:
+                    launcher._check_paths(n, body, reserved(other, issues[other]["body"]))
+                except ValueError as exc:
+                    return f"PR #{number} goes first: {exc}"
+            return ""
+
+        def wait(job, reason):
+            nonlocal active
+            job.record("wait", queue_up(job) or reason)
+            active = True
 
         def schedule(job, reason):
             nonlocal active, start_point
             n = job.issue["number"]
+            # A step that hands the PR to its owner changes no paths. A wait for another PR leaves the run active
+            # only if that PR is.
+            changes = job.action not in {"needs-owner", "fork-owner"}
+            if job.pr and changes and (first := queue_up(job)):
+                job.record("wait", first)
+                return
             if n in occupied or len(occupied) >= self.args.max_workers:
                 active = True
                 job.record("wait", "worker active or at capacity")
                 return
             try:
-                if job.action != "needs-owner":
+                if changes:
                     others = [p for p in paths if p[0] != n]  # an item's own issue never blocks it
                     launcher._check_paths(n, job.issue["body"], others)
                     paths[:] = others
@@ -230,6 +264,7 @@ class Queue:
                 job.record("skip", f"unsupported branch {pr['headRefName']} into {pr['baseRefName']}")
                 continue
             if job.issue["number"] in self.running:
+                queue_up(job)  # its worker keeps its paths anyway, and a later PR names it
                 continue
             kept = self.approvals.get(pr["number"])
             if kept and kept[1:] != (job.issue["number"], job.issue["body"]):
@@ -260,8 +295,7 @@ class Queue:
                         behind = gh(self.repo, "api", f"repos/{remote}/compare/main...{pr['headRefOid']}",
                                     "--jq", ".behind_by") != 0
                     except ERRORS as exc:  # a later poll asks again, and the other items go on
-                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
-                        active = True
+                        wait(job, f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
                         continue
                 # A head that an approval does not cover is reviewed only once that check passed, even after the
                 # merge step dropped the approval.
@@ -276,13 +310,13 @@ class Queue:
                 if job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
-                    job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")
-                    active = True
+                    wait(job, f"{reason}, merge state {pr['mergeStateStatus']}")
                     continue
             if pr["isCrossRepository"] and job.action in {"update", "fix"}:
                 job.action, reason = "fork-owner", "fork branch belongs to another repository"
             schedule(job, reason)
 
+        paths[:] = reservations(occupied | held)  # also the PRs that are not in line or listed yet
         states = {str(n): i["state"] for n, i in issues.items()}
         for n, issue in sorted(issues.items()):
             if "autopilot" not in tags(issue):

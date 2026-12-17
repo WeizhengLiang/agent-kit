@@ -630,18 +630,108 @@ def test_open_pr_keeps_its_issue_paths_from_launches(world, capsys, paused):
     assert ["issue#81", "launch", "open, approved and unblocked"] in rows  # the PR takes no worker slot
 
 
+CHECKS_PENDING = "waiting for completed head checks and a successful check run"
+SECOND = ["pr#108", "wait",
+          "PR #107 goes first: allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"]
+
+
 @pytest.mark.parametrize("waiting", [20, 22])
-def test_open_pr_keeps_its_issue_paths_from_other_pr_jobs(world, capsys, waiting):
-    """Review of PR #102: an update of one PR started over the paths of another PR that waited for its checks."""
+def test_open_pr_keeps_its_issue_paths_from_later_pr_jobs(world, capsys, waiting):
+    """Review of PR #102: an update of one PR started over the paths of another PR that waited for its checks.
+    Since #109 the PR with the lower number goes first, also when the other one waits for its checks."""
     world.issues = [issue(1, "src/**"), issue(2, "src/file.py"), issue(3, "docs/**")]
     updating = 42 - waiting
     world.prs = [pr(waiting, 1), pr(updating, 2, mergeStateStatus="BEHIND"), pr(21, 3, mergeStateStatus="BEHIND")]
     world.checks = [check(status="in_progress", conclusion=None)]
     assert world.dry() == 0
     rows = [line.split("\t")[1:4] for line in capsys.readouterr().out.splitlines()]
-    assert [f"pr#{waiting}", "wait"] in [r[:2] for r in rows]
-    assert [f"pr#{updating}", "skip", "allowed path src/file.py overlaps #1's src/**"] in rows
+    if waiting == 20:
+        assert ["pr#20", "wait", f"{CHECKS_PENDING}, merge state CLEAN"] in rows
+        assert ["pr#22", "wait", "PR #20 goes first: allowed path src/file.py overlaps #1's src/**"] in rows
+    else:
+        assert ["pr#20", "update", "behind or conflicting with main"] in rows
+        assert ["pr#22", "wait", "PR #20 goes first: allowed path src/** overlaps #2's src/file.py"] in rows
     assert ["pr#21", "update", "behind or conflicting with main"] in rows  # its own issue's paths never block it
+
+
+def overlapping_prs(world, **state):
+    """PR #107 and PR #108 of 2026-12-17 close #76 and #89, which both name workers/run_workers.py.
+    GitHub lists the newer PR first. Issue #110 asks for a launch on a file that only #76 also names."""
+    world.issues = [issue(76, "workers/run_workers.py workers/test_run_workers.py"),
+                    issue(89, "workers/run_workers.py"), issue(110, "workers/test_run_workers.py")]
+    world.prs = [pr(108, 89, **state), pr(107, 76, **state)]
+
+
+def dry_rows(world, capsys, *options):
+    assert world.dry(*options) == 0
+    return [line.split("\t")[1:4] for line in capsys.readouterr().out.splitlines()]
+
+
+@pytest.mark.parametrize("workers", ["1", "3"])
+@pytest.mark.parametrize(("step", "reason"), [("update", "behind or conflicting with main"),
+                                              ("fix", "failed checks on head"), ("review", "head checks passed")])
+def test_overlapping_open_prs_take_steps_in_order_of_their_numbers(world, capsys, step, reason, workers):
+    """Dry run of 2026-12-17: pr#107 and pr#108 each skipped for the other's paths, so neither PR could move."""
+    overlapping_prs(world, **{"mergeStateStatus": "BEHIND"} if step == "update" else {})
+    if step == "fix":
+        world.checks = [check(conclusion="failure")]
+    rows = dry_rows(world, capsys, "--max-workers", workers)
+    assert [r for r in rows if r[0].startswith("pr#")] == [["pr#107", step, reason], SECOND]
+    # An open PR still keeps its paths from launches (#99).
+    assert ["issue#110", "skip",
+            "allowed path workers/test_run_workers.py overlaps #76's workers/test_run_workers.py"] in rows or (
+        workers == "1" and ["issue#110", "wait", "worker active or at capacity"] in rows)
+
+
+def test_pr_that_waits_for_its_checks_still_goes_first(world, capsys):
+    overlapping_prs(world)
+    world.checks = [check(status="in_progress", conclusion=None)]
+    rows = dry_rows(world, capsys)
+    assert [r for r in rows if r[0].startswith("pr#")] == [["pr#107", "wait", f"{CHECKS_PENDING}, merge state CLEAN"],
+                                                           SECOND]
+
+
+@pytest.mark.parametrize("first", ["merged", "closed", "pr-paused", "issue-paused", "escalated", "fork",
+                                   "multiple-issues"])
+def test_next_pr_moves_when_the_first_merges_closes_or_waits_for_the_owner(world, capsys, first):
+    """A PR that cannot move until the owner acts keeps no other PR waiting. It still keeps its paths from launches."""
+    overlapping_prs(world)
+    first_pr, first_issue = world.prs[1], world.issues[0]
+    if first == "merged":
+        first_pr["state"], first_issue["state"] = "MERGED", "CLOSED"
+    elif first == "closed":
+        first_pr["state"] = "CLOSED"
+    elif first == "pr-paused":
+        first_pr["labels"] = labels("needs-owner")
+    elif first == "issue-paused":
+        first_issue["labels"] = labels("autopilot", "needs-owner")
+    elif first == "escalated":
+        first_pr["labels"] = labels("autopilot-invalid-review-2")
+    elif first == "fork":
+        first_pr.update(isCrossRepository=True, mergeStateStatus="BEHIND")
+    else:
+        first_pr["closingIssuesReferences"].append({"number": 90, "url": f"{URL}/issues/90"})
+    rows = dry_rows(world, capsys)
+    assert ["pr#108", "review", "head checks passed"] in rows
+    if first in {"merged", "closed"}:  # #110 overlaps no open PR's paths
+        assert ["issue#110", "launch", "open, approved and unblocked"] in rows
+    else:
+        assert ["issue#110", "skip",
+                "allowed path workers/test_run_workers.py overlaps #76's workers/test_run_workers.py"] in rows
+
+
+def test_later_pr_names_the_pr_whose_step_still_runs(world):
+    """Two ticks. PR #107's review starts in the first one and still runs in the second."""
+    overlapping_prs(world)
+    started = []
+
+    def start(job, scratch):
+        started.append(job.item)
+        polls = iter([None])
+        return SimpleNamespace(poll=lambda: next(polls, 0))
+    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0004"], start_job=start) == 0
+    assert started == ["pr#107"]
+    assert [r[1:4] for r in world.rows() if r[1] == "pr#108"] == [SECOND] * 2
 
 
 def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):
