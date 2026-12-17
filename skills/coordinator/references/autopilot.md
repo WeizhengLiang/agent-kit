@@ -13,9 +13,12 @@
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
    Preview the queue and read the reasons for skipped issues before dispatch.
    An open autopilot PR keeps its issue's Allowed paths from new launches, also while it waits or is paused.
-   Open PRs whose issues' Allowed paths overlap take their steps in the order of their numbers, lowest first.
-   The later PR logs `wait` with `PR #<n> goes first: ...` until PR #n merges or closes.
-   A PR that waits for the owner keeps no other PR waiting: one paused with `needs-owner`, one handed to the owner this tick, or one skipped for its branch, its scope or its Allowed paths.
+   Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
+   A step that runs goes first, then the PR with the lowest number among those that can take a step this tick.
+   The other PR logs `wait` with `PR #<n> goes first: ...` while PR #n has a step to take.
+   A PR that cannot take a step keeps no other PR waiting: a draft, one that waits for its checks or for the owner's rerun of a skipped required check, one paused with `needs-owner`, or one skipped for its branch, its scope or its Allowed paths.
+   A step that hands a PR to the owner gets a worker slot only after the PRs' own steps.
+   A launch pushes its branch once its worker has ended. After the PR closes, such a worktree takes no slot and keeps no paths. Its issue logs `skip` with `finished launch left a worktree` until `workers/cleanup_worktrees.py` or the owner removes the worktree.
 3. Start the approved run in the background. Record its PID and console log so the next session can locate it.
 4. Read the run's `<repo>-wt/logs/autopilot-*.tsv` through its final row. Follow its evidence paths for failures and skips.
    List issues **and** PRs with `--state all --label needs-owner --limit 1000000`.

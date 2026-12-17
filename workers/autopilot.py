@@ -27,6 +27,8 @@ from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub,
                      worktree_root)
 import run_workers as launcher
 
+HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
+
 
 def worker(job, scratch):
     """Run one item. A launch that opens a PR names it in an "opened" file, which keeps the issue reserved."""
@@ -162,53 +164,53 @@ class Queue:
             number in shown or gh(self.repo, "pr", "view", str(number), "--repo", remote,
                                   "--json", "state")["state"] == "OPEN")}
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
-        existing = {int(n) for n in re.findall(r"(?m)^branch refs/heads/(\d+)-", worktrees)}
+        branches = re.findall(r"(?m)^branch refs/heads/((\d+)-.*)$", worktrees)
+        existing = {int(n) for _, n in branches}
+        # A launch pushes its branch, which gives it an upstream, once its worker has ended. A worktree on a pushed
+        # branch therefore holds no worker, also after its PR closed without merging.
+        upstreams = run(["git", "for-each-ref", "--format=%(refname:lstrip=2) %(upstream)", "refs/heads/"],
+                        cwd=self.repo).stdout if branches else ""
+        pushed = set(re.findall(r"(?m)^(\S+) \S", upstreams))
+        working = {int(n) for branch, n in branches if branch not in pushed}
         retained = existing & self.failed_launches
         bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
         # Workers take capacity: running jobs, and worktrees of launches that have opened no PR.
-        occupied = set(bodies) | ((existing & issues.keys()) - linked - retained - self.opened.keys())
+        occupied = set(bodies) | ((working & issues.keys()) - linked - retained - self.opened.keys())
         # An open PR keeps its issue's paths from launches whatever it does this tick, also before GitHub lists it.
         held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])}
 
         def reservations(numbers):
             return [p for n in sorted(numbers) for p in reserved(n, bodies[n] if n in bodies else issues[n]["body"])]
 
-        # Open PRs take their steps in the order of their numbers. A PR waits for each PR before it in line whose
-        # issue's Allowed paths overlap its own, until that PR merges, closes or waits for the owner. A PR that is
-        # paused, skipped or escalated to the owner is not in line, so it keeps no other PR waiting.
-        line = []  # (PR number, issue number), lowest PR number first
+        # Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
+        # A step that runs goes first, then the PRs that can take a step this tick, lowest number first. A PR that
+        # waits, is paused or skipped, or goes to the owner is not in line, so it keeps no other PR waiting.
+        line = sorted((job.pr["number"], n, job.issue["body"]) for n, (job, _, _) in self.running.items()
+                      if job.pr and job.action not in HANDOFFS)  # (PR number, issue number, issue body)
         paths = reservations(occupied)
         active = bool(self.running)
         start_point = ""
 
-        def queue_up(job):
-            """Put job's PR in line. Return why it waits for a PR before it, or "" if it does not."""
+        def ahead(job):
+            """Why job's PR waits for a PR in line, or "" if it does not."""
             n, body = job.issue["number"], job.issue["body"]
             try:
                 launcher._check_paths(n, body, [])
             except ValueError:
                 return ""  # the path check skips its issue until the owner gives it usable Allowed paths
-            ahead = [(number, other) for number, other in line if other != n]
-            line.append((job.pr["number"], n))
-            for number, other in ahead:
+            for number, other, reserved_body in line:
                 try:
-                    launcher._check_paths(n, body, reserved(other, issues[other]["body"]))
+                    launcher._check_paths(n, body, reserved(other, reserved_body))
                 except ValueError as exc:
                     return f"PR #{number} goes first: {exc}"
             return ""
 
-        def wait(job, reason):
-            nonlocal active
-            job.record("wait", queue_up(job) or reason)
-            active = True
-
         def schedule(job, reason):
             nonlocal active, start_point
             n = job.issue["number"]
-            # A step that hands the PR to its owner changes no paths. A wait for another PR leaves the run active
-            # only if that PR is.
-            changes = job.action not in {"needs-owner", "fork-owner"}
-            if job.pr and changes and (first := queue_up(job)):
+            # A wait for a PR in line leaves the run active, as that PR is.
+            changes = job.action not in HANDOFFS
+            if job.pr and changes and (first := ahead(job)):
                 job.record("wait", first)
                 return
             if n in occupied or len(occupied) >= self.args.max_workers:
@@ -226,6 +228,8 @@ class Queue:
             job.record(job.action, reason)
             active = True
             occupied.add(n)
+            if job.pr and changes:
+                line.append((job.pr["number"], n, job.issue["body"]))
             if self.args.dry_run:
                 return
             if job.action == "launch":
@@ -243,6 +247,8 @@ class Queue:
                 raise
             self.running[n] = job, proc, scratch
 
+        stepping = {job.pr["number"] for job, _, _ in self.running.values() if job.pr}
+        handoffs = []  # they take a worker slot only after the PRs' own steps
         for pr in sorted(prs, key=lambda p: p["number"]):
             numbers = refs(pr, url)
             fixes_exhausted = FIX_LABELS[-1] in tags(pr)
@@ -263,9 +269,8 @@ class Queue:
             if pr["baseRefName"] != "main" or pr["headRefName"] == "main" or pr["headRefName"].startswith("-"):
                 job.record("skip", f"unsupported branch {pr['headRefName']} into {pr['baseRefName']}")
                 continue
-            if job.issue["number"] in self.running:
-                queue_up(job)  # its worker keeps its paths anyway, and a later PR names it
-                continue
+            if pr["number"] in stepping:
+                continue  # its step runs, and keeps its place in line
             kept = self.approvals.get(pr["number"])
             if kept and kept[1:] != (job.issue["number"], job.issue["body"]):
                 del self.approvals[pr["number"]]  # the review judged another scope
@@ -295,7 +300,8 @@ class Queue:
                         behind = gh(self.repo, "api", f"repos/{remote}/compare/main...{pr['headRefOid']}",
                                     "--jq", ".behind_by") != 0
                     except ERRORS as exc:  # a later poll asks again, and the other items go on
-                        wait(job, f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
+                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
+                        active = True
                         continue
                 # A head that an approval does not cover is reviewed only once that check passed, even after the
                 # merge step dropped the approval.
@@ -310,10 +316,16 @@ class Queue:
                 if job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
-                    wait(job, f"{reason}, merge state {pr['mergeStateStatus']}")
+                    job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")
+                    active = True
                     continue
             if pr["isCrossRepository"] and job.action in {"update", "fix"}:
                 job.action, reason = "fork-owner", "fork branch belongs to another repository"
+            if job.action in HANDOFFS:
+                handoffs.append((job, reason))
+            else:
+                schedule(job, reason)
+        for job, reason in handoffs:
             schedule(job, reason)
 
         paths[:] = reservations(occupied | held)  # also the PRs that are not in line or listed yet
@@ -336,6 +348,9 @@ class Queue:
             if n in occupied:
                 active = True
                 job.record("wait", "worker already running")
+                continue
+            if n in existing:  # its branch would collide with the one that the worktree keeps
+                job.record("skip", "finished launch left a worktree")
                 continue
             try:
                 dependencies = blockers(issue["body"])
