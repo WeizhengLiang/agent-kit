@@ -34,16 +34,31 @@ _No response_
 """
 
 
+# `gh issue list` and `gh pr list` print the file named after their kind. `gh issue view N` prints view-N, and
+# fails as GitHub does when that file is missing.
+GH = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+kind, action = sys.argv[1:3]
+assert '--repo' in sys.argv
+if action == 'view':
+    saved = Path('view-' + sys.argv[3])
+    if not saved.exists():
+        sys.exit('GraphQL: Could not resolve to an issue with the number of ' + sys.argv[3])
+    print(saved.read_text())
+else:
+    assert action == 'list' and '--limit' in sys.argv
+    print(Path(kind).read_text())
+"""
+
+
 @pytest.fixture
 def check(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for name in ("gh", "ps"):
         exe = tmp_path / name
-        exe.write_text("#!/usr/bin/env python3\n" + (
-            "import json,sys\nfrom pathlib import Path\n"
-            "assert sys.argv[2] == 'list' and '--repo' in sys.argv and '--limit' in sys.argv\n"
-            "print(Path(sys.argv[1]).read_text())\n" if name == "gh" else
-            "from pathlib import Path\nprint(Path('processes').read_text())\n"))
+        exe.write_text(GH if name == "gh" else
+                       "#!/usr/bin/env python3\nfrom pathlib import Path\nprint(Path('processes').read_text())\n")
         exe.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     for name in ("issue", "pr"):
@@ -93,6 +108,24 @@ def test_warns_only_for_overlapping_active_work(check, tmp_path):
     assert "#6" in out and "#8" in out and "warn" in out.lower()
     assert "#6 has open PR #26" in out and "#8 has a running worker" in out
     assert not any(f"#{n}" in out for n in [5, 7, 9])
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_warns_for_a_closed_issue_that_is_still_active(check, tmp_path, readable):
+    """The owner can close an issue while its worker runs. The open issues omit it, so its body comes from its own
+    view, and an issue that cannot be read reserves every path."""
+    wt = tmp_path / "local hub/project-wt/8-report"
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    subprocess.run(["git", "-C", str(wt), "remote", "add", "origin", "git@github.com:org/project.git"], check=True)
+    (tmp_path / "processes").write_text(f"/bin/codex exec -C {wt} -o {wt.parent}/logs/8.result.md -\n")
+    if readable:
+        (tmp_path / "view-8").write_text(json.dumps({"body": "Allowed paths: tests/test_?.py"}))
+    result = check(BODY)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == ("warning: allowed path tests/test_?.py overlaps #8's tests/test_?.py "
+                                             "(#8 has a running worker)" if readable else
+                                             "warning: #8 cannot be read, so it reserves every path "
+                                             "(#8 has a running worker)")
 
 
 def test_warns_for_a_running_claude_build(check, tmp_path):

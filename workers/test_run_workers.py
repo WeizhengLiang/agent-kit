@@ -14,7 +14,7 @@ import tracemalloc
 from collections.abc import Collection
 from fnmatch import fnmatchcase
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock, Thread
 
 import pytest
 
@@ -626,6 +626,168 @@ def test_unreadable_active_work_refuses_the_launch(tmp_path, capsys, kind):
     assert only_reads(calls)
 
 
+@DRY_AND_REAL
+@pytest.mark.parametrize("why", ["a running worker", "open PR #15"])
+def test_closed_issue_that_is_still_active_keeps_its_paths(tmp_path, capsys, dry, why):
+    """The owner can close #8 while its worker runs or its PR is open. The open issues omit it, so the launcher
+    reads its body on its own."""
+    run, calls = fake(bodies={1: TASK, 8: "Allowed paths: workers/**"}, closed={8},
+                      prs=[open_pr(15, 8)] if why.startswith("open PR") else [],
+                      processes=running_worker(tmp_path, 8, "codex") if why == "a running worker" else "")
+    assert launch(tmp_path, run, 1, dry=dry) == 1
+    assert capsys.readouterr().out == (
+        f"#1: failed: allowed path workers/run_workers.py overlaps #8's workers/** (#8 has {why})\n")
+    assert ["gh", "issue", "view", "8", "--repo", "octo/repo", "--json", "body"] in calls
+    assert only_reads(calls)
+
+
+def test_active_issue_that_cannot_be_read_reserves_every_path(tmp_path, capsys):
+    run, calls = fake(bodies={1: TASK}, prs=[open_pr(15, 8)])
+
+    def deleted(cmd, **kw):
+        if cmd[:4] == ["gh", "issue", "view", "8"]:
+            raise subprocess.CalledProcessError(1, cmd, stderr="Could not resolve to an issue")
+        return run(cmd, **kw)
+
+    assert launch(tmp_path, deleted, 1) == 1
+    assert capsys.readouterr().out == (
+        "#1: failed: #8 cannot be read, so it reserves every path (#8 has open PR #15)\n")
+    assert launch(tmp_path, deleted, 1, flags=("--allow-overlap",)) == 0
+    assert capsys.readouterr().out.startswith("#1: would run")
+
+
+# --- Launches of one repository that run at the same time -------------------------------------------------
+
+def claims(tmp_path: Path) -> list[Path]:
+    return sorted((tmp_path / "repo-wt/logs/launches").glob("claim-*.json"))
+
+
+def test_a_launch_claims_its_issues_until_it_ends(tmp_path, monkeypatch, capsys):
+    """A second launch sees the first one's issues before their workers show up in `ps` or open a PR."""
+    run, calls = fake(bodies={1: "Allowed paths: workers/file.py", 2: "Allowed paths: workers/**"})
+    seen = []
+
+    def codex(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            [claim] = claims(tmp_path)
+            seen.append(json.loads(claim.read_text()))
+            seen.append(run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "2"], run=run))
+            seen.append(run_workers.main(["--repo", str(tmp_path / "repo"), "--dry-run", "--allow-overlap", "2"],
+                                         run=run))
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", codex)
+    assert launch(tmp_path, run_workers._run, 1, dry=False) == 0
+    assert seen == [{"pid": os.getpid(), "issues": {"1": "Allowed paths: workers/file.py"}}, 1, 0]
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == (f"#2: failed: allowed path workers/** overlaps #1's workers/file.py "
+                      f"(#1 has a launch in progress in process {os.getpid()})")
+    assert out[1].startswith("#2: would run") and out[2:] == ["#1: "]  # the fake gh prints no PR URL
+    assert claims(tmp_path) == []
+    assert launch(tmp_path, run, 2) == 0  # a dry run claims nothing
+    assert claims(tmp_path) == []
+
+
+def test_simultaneous_launches_start_one_of_two_overlapping_workers(tmp_path, monkeypatch, capsys):
+    """Both launches read the active work at the same moment, before either worker shows up in `ps`."""
+    run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: workers/file.py hooks/**"})
+    refused = Event()
+
+    def slow(cmd, **kw):
+        if cmd[0] == "ps":
+            time.sleep(0.2)
+        elif cmd[:2] == ["codex", "exec"]:
+            assert refused.wait(timeout=5), "the other launch was not refused"  # this worker runs until then
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", slow)
+    together, codes = Barrier(2), {}
+
+    def start(n):
+        together.wait(timeout=5)
+        codes[n] = launch(tmp_path, run_workers._run, n, dry=False)
+        if codes[n]:
+            refused.set()
+    threads = [Thread(target=start, args=(n,)) for n in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert sorted(codes.values()) == [0, 1]
+    assert sum(cmd[:2] == ["codex", "exec"] for cmd in calls) == 1
+    [loser] = [n for n, code in codes.items() if code]
+    assert f"#{loser}: failed: " in capsys.readouterr().out
+    assert claims(tmp_path) == []
+
+
+def test_a_claim_counts_only_while_its_launch_holds_it(tmp_path, capsys):
+    """A launch that ends without cleanup leaves its claim, and the next launch removes it."""
+    folder = tmp_path / "repo-wt/logs/launches"
+    folder.mkdir(parents=True)
+    claim = folder / "claim-left.json"
+    claim.write_text(json.dumps({"pid": 4242, "issues": {"9": "Allowed paths: workers/**"}}))
+    run, _ = fake(bodies={1: TASK})
+    with claim.open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert launch(tmp_path, run, 1) == 1
+        assert capsys.readouterr().out == ("#1: failed: allowed path workers/run_workers.py overlaps #9's workers/** "
+                                           "(#9 has a launch in progress in process 4242)\n")
+    assert launch(tmp_path, run, 1) == 0
+    assert capsys.readouterr().out.startswith("#1: would run")
+    assert claims(tmp_path) == []
+
+
+# Run the launcher in a fresh interpreter, as the script workers/run_workers.py or as the module
+# workers.run_workers with the kit root on the import path.
+FRESH_LAUNCH = """
+import json, runpy, subprocess, sys
+from pathlib import Path
+
+how, repo, folder = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+if how == "script":
+    sys.path.insert(0, folder)  # as `python workers/run_workers.py` does
+    import new_hub as hub
+else:
+    import workers.new_hub as hub
+hub.owned_repo = lambda target: ("octo/repo", repo)
+bodies = {1: "Allowed paths: workers/**\\n\\n### Blocked by\\n\\n#7", 7: "x", 9: "Allowed paths: workers/x.py"}
+
+
+def github(cmd, **kw):
+    if cmd[0] == "ps":
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    if cmd[:3] == ["gh", "issue", "view"]:
+        out = {"title": "t", "body": bodies[int(cmd[3])], "state": "OPEN"}
+    elif cmd[:3] == ["gh", "issue", "list"]:
+        out = [{"number": n, "body": body} for n, body in bodies.items()]
+    else:
+        assert cmd[:3] == ["gh", "pr", "list"], cmd
+        out = [{"number": 15, "closingIssuesReferences": [
+            {"number": 9, "url": "https://github.com/octo/repo/issues/9"}]}]
+    return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+
+
+subprocess.run = github
+sys.argv = ["run_workers", "--repo", str(repo), "--engine", "codex", "--dry-run", "1"]
+if how == "script":
+    runpy.run_path(folder + "/run_workers.py", run_name="__main__")
+elif how == "-m":
+    runpy.run_module("workers.run_workers", run_name="__main__")
+else:
+    import workers.run_workers
+    sys.exit(workers.run_workers.main())
+"""
+
+
+@pytest.mark.parametrize("how", ["script", "-m", "import"])
+def test_launcher_checks_active_work_however_it_runs(tmp_path, how):
+    folder = Path(run_workers.__file__).resolve().parent
+    env = {**os.environ, "PYTHONPATH": "" if how == "script" else str(folder.parent)}
+    done = subprocess.run([sys.executable, "-c", FRESH_LAUNCH, how, str(tmp_path / "repo"), str(folder)],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (1, "")
+    assert done.stdout == ("#1: failed: blocked by #7, which is still open\n"
+                           "#1: failed: allowed path workers/** overlaps #9's workers/x.py (#9 has open PR #15)\n")
+
+
 def test_main_reports_a_failed_worker(tmp_path: Path, capsys):
     run, _ = fake()
 
@@ -1056,6 +1218,44 @@ def test_queued_claude_launch_stops_when_its_issue_changes_during_the_wait(tmp_p
     assert sum(c[:3] == ["gh", "issue", "view"] for c in calls) == 2
     assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
     assert not (tmp_path / "repo-wt/1-replay-a-hand-pokerkit").exists() and held_slots(ready_claude_home) == 0
+
+
+@pytest.mark.parametrize("change", ["running worker", "open PR", "reopened blocker"])
+def test_queued_claude_launch_checks_active_work_and_blockers_again_after_the_wait(
+        tmp_path, monkeypatch, capsys, ready_claude_home, change):
+    """While every run slot is busy, a Codex worker can start on the same paths, a closing PR can open, or a
+    blocker can reopen."""
+    worker = running_worker(tmp_path, 9, "codex")
+    held = hold_every_slot(ready_claude_home)
+    processes, prs, closed = [""], [], {7}
+
+    def others_act_while_the_launch_waits(seconds):
+        if change == "running worker":
+            processes[0] = worker
+        elif change == "open PR":
+            prs.append(open_pr(15, 9))
+        else:
+            closed.clear()
+        while held:
+            os.close(held.pop())
+    monkeypatch.setattr(setup_claude_home, "sleep", others_act_while_the_launch_waits)
+    run, calls = fake(bodies={1: TASK.replace("none", "#7"), 7: "x", 9: "Allowed paths: workers/**"},
+                      closed=closed, prs=prs)
+
+    def ps(cmd, **kw):
+        if cmd[0] == "ps":
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, processes[0], "")
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", claude_worker(ps))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    overlap = "allowed path workers/run_workers.py overlaps #9's workers/**"
+    reason = {"running worker": f"{overlap} (#9 has a running worker)", "open PR": f"{overlap} (#9 has open PR #15)",
+              "reopened blocker": "blocked by #7, which is still open"}[change]
+    assert capsys.readouterr().out == ("#1: failed: active work or blockers changed while this launch waited for a "
+                                       f"run slot: {reason}. It created no worktree\n")
+    assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["claude", "-p"] for c in calls)
+    assert held_slots(ready_claude_home) == 0 and claims(tmp_path) == []
 
 
 def test_git_settings_in_the_launcher_environment_never_reach_a_claude_worker(tmp_path, monkeypatch,

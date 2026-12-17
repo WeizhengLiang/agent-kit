@@ -3,12 +3,18 @@
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-import run_workers as launcher
-from autopilot_github import refs, run
-from new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
+if __package__:
+    from . import run_workers as launcher  # before autopilot_github, which imports it by its script name
+    from .autopilot_github import refs, run
+    from .new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
+else:
+    import run_workers as launcher
+    from autopilot_github import refs, run
+    from new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
 
 FORM = KIT / "templates/github/ISSUE_TEMPLATE/task.yml"
 
@@ -64,25 +70,39 @@ def running_issues(repo, run=run):
     return numbers
 
 
-def active_work(repo, run=run):
-    """Return the bodies of the repo's open issues by number, and why each active issue is active.
+def active_work(repo, run=run, launches=None):
+    """Return the numbers of the repo's open issues, and for each active issue why it is active and its body.
 
-    An issue is active while a worker runs for it or an open PR closes it. An active issue can be closed already.
+    An issue is active while a worker runs for it, an open PR closes it, or a launch in launches, which maps each
+    issue to why and the body its worker starts from, is starting it. An active issue can be closed already, so
+    the open issues can omit it. Its body then comes from its own view, and is None if GitHub cannot show it.
     The worker launcher refuses to start an issue that collides with this work.
     """
     def listed(kind, fields):
         cmd = ["gh", kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields]
         return json.loads(run(cmd, check=True).stdout)
 
-    active = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
+    def view(number):
+        cmd = ["gh", "issue", "view", str(number), "--repo", repo, "--json", "body"]
+        try:
+            return json.loads(run(cmd, check=True).stdout)["body"]
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+            return None
+
+    reasons = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
     for pr in listed("pr", "number,closingIssuesReferences"):
         for number in refs(pr, f"https://github.com/{repo}"):
-            active.setdefault(number, f"open PR #{pr['number']}")
-    return {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}, active
+            reasons.setdefault(number, f"open PR #{pr['number']}")
+    bodies = {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}
+    open_issues = set(bodies)
+    for number, (why, body) in (launches or {}).items():
+        reasons.setdefault(number, why)
+        bodies[number] = body
+    return open_issues, {n: (why, bodies[n] if n in bodies else view(n)) for n, why in reasons.items()}
 
 
 def warn_overlaps(repo, body):
-    for message in launcher.active_overlaps(0, body, *active_work(repo)):
+    for message in launcher.active_overlaps(0, body, active_work(repo)[1]):
         print(f"warning: {message}")
 
 
