@@ -94,8 +94,10 @@ def parse_review(raw, reviewer):
             raise ValueError("Claude returned no successful structured output")
         review = result["structured_output"]
     else:
-        # Codex renders overall_explanation and then appends its native findings.
-        body, *comments = re.split(r"\n\nReview comments?:\n", raw, maxsplit=1)
+        # Codex renders overall_explanation and then appends its native findings under a heading
+        # whose wording varies ("Review comment:", "Full review comments:"). No line of the JSON
+        # verdict can end in "comments:", so the first such line starts the comments.
+        body, *comments = re.split(r"(?im)^[^\n]*comments?:[ \t]*\r?\n", raw, maxsplit=1)
         block = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", body.strip(), re.DOTALL)
         review = json.loads(block[1] if block else body, parse_constant=reject_constant)
 

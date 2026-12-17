@@ -632,6 +632,40 @@ def test_text_review_verdict(output):
     assert ap.parse_review(output, "codex") == json.loads(APPROVAL)
 
 
+# Codex output on 3d_experiment_w_sculta PR #76, recorded as invalid with "Extra data".
+SCULTA_76_REVIEW = """\
+{"verdict":"changes","findings":["Continue opens the wrong case after a caravan reload.","Caravan entry decodes and validates the collapse recording twice.","The proof predates the final clue objects."]}
+
+Full review comments:
+
+- [P1] Make Continue reopen the saved caravan case — …/tests/e2e/case2/caravan-stop.spec.ts:21-25
+"""
+SCULTA_76_FINDINGS = [
+    "Continue opens the wrong case after a caravan reload.",
+    "Caravan entry decodes and validates the collapse recording twice.",
+    "The proof predates the final clue objects.",
+]
+
+
+def test_codex_full_review_comments_heading():
+    assert ap.parse_review(SCULTA_76_REVIEW, "codex") == {"verdict": "changes", "findings": [
+        *SCULTA_76_FINDINGS,
+        "- [P1] Make Continue reopen the saved caravan case — …/tests/e2e/case2/caravan-stop.spec.ts:21-25",
+    ]}
+
+
+def test_codex_verdict_without_comments_section():
+    verdict = SCULTA_76_REVIEW.split("\n\n")[0]
+    assert ap.parse_review(verdict, "codex") == {"verdict": "changes", "findings": SCULTA_76_FINDINGS}
+
+
+@pytest.mark.parametrize("heading", ["Review comment:", "Review comments:", "Full review comments:"])
+@pytest.mark.parametrize("verdict", [APPROVAL + "\n\n", FENCED_APPROVAL], ids=["bare", "fenced"])
+def test_codex_comments_heading(verdict, heading):
+    review = ap.parse_review(f"{verdict}{heading}\n\n- Fix empty input\n", "codex")
+    assert review == {"verdict": "changes", "findings": [*json.loads(APPROVAL)["findings"], "- Fix empty input"]}
+
+
 @pytest.mark.parametrize("output", [
     FENCED_APPROVAL + FENCED_APPROVAL, "Review:\n" + FENCED_APPROVAL,
     APPROVAL + "\nLooks good.", APPROVAL.replace("approve", "maybe"),
