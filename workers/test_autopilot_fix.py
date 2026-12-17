@@ -13,12 +13,13 @@ import pytest
 import autopilot as ap
 import run_workers
 import setup_claude_home
-from test_autopilot import (SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home,
+from test_autopilot import (COMMIT, SECOND_COMMIT, check, claude_world, labels, ready_claude_home, ready_worker_home,
                             runner_hubs, world)
 from test_autopilot import issue as make_issue
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
 from test_setup_claude_home import (WORKERS, held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
+from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +118,28 @@ def test_owner_can_pause_an_issue_worker_before_publication(world):
     assert world.has("codex", "exec")
     assert not any(world.has("git", action) for action in ["commit", "push"])
     assert not world.has("gh", "pr", "create")
+
+
+@pytest.mark.parametrize(("engine", "model"), [("codex", "test-next"), ("claude", "opus")])
+def test_fix_round_names_its_model_in_the_log_the_push_row_and_the_commit(request, capsys, engine, model):
+    w = request.getfixturevalue("world" if engine == "codex" else "claude_world")
+    if engine == "codex":  # a model ships after the first build, and the fix round resolves it again
+        write_models_cache(request.getfixturevalue("ready_worker_home"), [*TEST_MODELS, NEXT_MODEL])
+    w.checks = [check(conclusion="failure")]
+    printed = []
+    w.after_fix = lambda: printed.append(capsys.readouterr().out)  # the item log while the engine runs
+    assert w.execute() == 0
+    printed.append(capsys.readouterr().out)
+    fix = next(c for c in w.calls if c[:4] == ["codex", "exec", "-s", "workspace-write"] or (
+        c[:2] == ["claude", "-p"] and "--json-schema" not in c))
+    assert run_workers.passed_model(fix) == model
+    # As for the first build, the log names the model before the engine starts, so a failed round names it too.
+    assert f"Worker model: {model}\n" in printed[0]
+    assert [line for line in "".join(printed).splitlines() if "Worker model:" in line] == [f"Worker model: {model}"]
+    assert [r[3] for r in w.rows() if r[2] == "push"] == [f"autopilot-fix-1 {COMMIT}, Worker model: {model}"]
+    commit = next(c for c in w.calls if c[:2] == ["git", "commit"])
+    assert commit[commit.index("-m") + 1] == f"Address autopilot-fix-1 for PR #20\n\nWorker model: {model}"
+    assert w.has("git", "push") and w.has("gh", "pr", "merge")
 
 
 def test_claude_engine_launches_from_the_stack_and_holds_a_slot(claude_world):

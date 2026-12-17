@@ -146,6 +146,58 @@ def test_codex_cmd_uses_sandbox_stdin_and_the_newest_model_on_the_normal_tier():
     assert cmd[-1] == "-"
 
 
+def test_codex_cmd_selects_fast_mode_only_on_request():
+    normal = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c")
+    fast = run_workers.codex_cmd(Path("/w"), Path("/r.md"), "/c", fast=True)
+    assert codex_config(fast)["service_tier"] == "fast"
+    # Only the tier value differs, so --fast changes nothing else in the command.
+    assert fast == [arg.replace('service_tier="default"', 'service_tier="fast"') for arg in normal]
+
+
+def test_fast_flag_changes_only_the_codex_tier(tmp_path, capsys):
+    run, _ = fake()
+    args = ["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]
+    assert run_workers.main(args, run=run) == 0
+    normal = capsys.readouterr().out
+    assert run_workers.main([*args, "--fast"], run=run) == 0
+    fast = capsys.readouterr().out
+    assert """ -c 'service_tier="default"' """ in normal and 'service_tier="fast"' not in normal
+    assert fast == normal.replace('service_tier="default"', 'service_tier="fast"')
+
+
+@pytest.mark.parametrize("engine", [[], ["--engine", "claude"]], ids=["build-row", "flag"])
+def test_fast_flag_is_refused_for_claude(tmp_path, monkeypatch, capsys, ready_claude_home, engine):
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", run)
+    for dry in (["--dry-run"], []):
+        assert run_workers.main(["--repo", str(tmp_path / "repo"), *engine, "--fast", *dry, "1"], run=run) == 1
+        output = capsys.readouterr()
+        assert "would run" not in output.out
+        assert "--fast" in output.err and "--engine codex" in output.err and "extra usage" in output.err
+    assert not calls
+    with pytest.raises(ValueError, match="extra usage"):
+        run_workers.claude_cmd(Path("/w"), Path("/r.md"), "/c", fast=True)
+
+
+def test_fast_codex_run_says_so_in_its_log_and_pr(tmp_path, monkeypatch):
+    run, calls = fake()
+
+    def codex(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            os.write(kw["stdout"].fileno(), b"codex output\n")
+        return run(cmd, **kw)
+
+    clock = iter([100.0, 850.0])
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", codex)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--fast", "1"]) == 0
+    assert codex_config(next(c for c in calls if c[:2] == ["codex", "exec"]))["service_tier"] == "fast"
+    log = (tmp_path / "repo-wt/logs/1.log").read_text()
+    assert log == "Worker model: test-model, fast mode\ncodex output\n"
+    assert [line for line in body_of(run).splitlines() if line.startswith("Worker usage:")] == [
+        "Worker usage: 12.5 min, model test-model, fast mode."]
+
+
 def test_codex_launch_passes_the_model_listed_at_launch(tmp_path, capsys, ready_worker_home):
     run, _ = fake()
     args = ["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]

@@ -2,9 +2,10 @@
 
 Workers run on one of two engines. The `build` row in the kit's `stack.toml` names the default engine.
 The default is Claude Code (`claude -p` with Opus at `xhigh` effort). Add `--engine codex` to use Codex (`codex exec`).
-Codex runs without fast mode, to save the limit of the Plus plan.
+Add `--fast` to one Codex launch to run it in fast mode (`-c service_tier="fast"`) when speed matters: it spends the Pro plan's allowance faster.
+Claude launches refuse `--fast`, because Claude fast mode is billed as extra usage credits.
 Codex workers and reviews use the newest model listed in the worker Codex home's `models_cache.json` (`model = "latest"`). Each launch passes it at once, and reviews, which read the home's `config.toml`, move to it when setup runs again.
-A `--dry-run` line shows the model as `-c model="…"`, and each run's log and its PR's `Worker usage` line name it.
+A `--dry-run` line shows the model as `-c model="…"`, and each run's log and its PR's `Worker usage` line name it, followed by `fast mode` for a fast run.
 
 1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
    Only the kit-owner hub dispatches kit workers.
@@ -114,8 +115,8 @@ A checkout's `.claude/settings.json` therefore cannot turn the sandbox off or ad
 The run loads the repository's own `CLAUDE.md`. It excludes the hub's `CLAUDE.md` and the other instruction files above the worktree.
 The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as active work.
 
-The Codex home must not set `service_tier`, so Codex workers never use fast mode. Setup removes the key.
-Each Codex run also passes `-c service_tier="default"`, which outranks a trusted checkout's `.codex/config.toml`.
+The Codex home must not set `service_tier`, so a launch without `--fast` never uses fast mode. Setup removes the key.
+Each Codex run also passes `-c service_tier="default"`, or `"fast"` with `--fast`, which outranks a trusted checkout's `.codex/config.toml`.
 
 Setup writes the `agent-kit-worker` permission profile to the Codex home and selects it with `default_permissions`.
 The profile extends Codex's `:workspace` profile. It writes to the worktree, the uv cache and the temp folders, keeps `.git`, `.agents`, `.codex` and `.aws` read-only in them, and has network.

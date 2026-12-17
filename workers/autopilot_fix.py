@@ -70,6 +70,8 @@ class FixSteps:
         prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
         prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
         cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
+        # A fix round resolves its own model, which can be newer than the first build's.
+        model = f"Worker model: {launcher.passed_model(cmd)}"
         # Take the run slot first, so a run that ends while this fix waits costs no fix attempt.
         # Free it and then the run's temp folder when the engine exits: publication needs no engine, and other hubs
         # share the slots.
@@ -79,6 +81,7 @@ class FixSteps:
             engine.folder_ready(wt, Path(self.repo))
             with self.fix_round() as label:
                 output = scratch / "fix.jsonl"
+                print(model, flush=True)  # to the item's log, before the engine starts
                 try:
                     if engine.json:
                         # The stream holds every tool output, so it goes to a file that is read line by line.
@@ -107,10 +110,10 @@ class FixSteps:
                 launcher._check_changed_paths(staged, allowed)
                 if not staged and not conflict:
                     raise ValueError("fix worker made no changes")
-                run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}"], cwd=wt)
+                run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}\n\n{model}"], cwd=wt)
                 commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
                 launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
                 self.live()
                 run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
                 self.pr["headRefOid"] = commit
-                self.record("push", f"{label} {commit}")
+                self.record("push", f"{label} {commit}, {model}")

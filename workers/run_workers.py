@@ -1,7 +1,7 @@
 """Run several workers in parallel, one per GitHub issue.
 
 Usage: python workers/run_workers.py --repo DIR ISSUE [ISSUE ...] [--engine claude|codex] [--pstack ISSUE]
-       [--dry-run] [--allow-overlap]
+       [--dry-run] [--allow-overlap] [--fast]
 
 Use the issue form's Allowed paths field or an "Allowed paths:" line in older issues.
 Separate globs with commas or spaces. Backticks can quote a path containing either.
@@ -14,6 +14,7 @@ only, a temp folder of its own), with at most claude_max_workers runs at once ac
 run slot before it creates the worktree, and stops if the issue's state or body changed during that wait.
 Codex runs `codex exec` (workspace-write sandbox, network on) with the model that the
 launch resolves: the newest listed model in the worker home's model cache when the build row says "latest".
+Codex runs on the normal tier, or in fast mode with --fast, which Claude launches refuse.
 The worker leaves its changes uncommitted. Then this script commits them, pushes the branch and opens a PR
 that closes the issue. The owner merges.
 """
@@ -65,6 +66,8 @@ PR_BODY_MAX = 65_536  # GitHub refuses a PR body of more characters
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 # Instruction files Claude Code loads from every folder above its working directory.
 INHERITED_GUIDES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md", ".claude/rules/**")
+NO_CLAUDE_FAST = ("--fast needs --engine codex. Claude fast mode is billed as extra usage credits, "
+                  "so Claude workers never use it.")
 # Claude Code keeps its temp folder at $CLAUDE_CODE_TMPDIR/claude-<uid>, and its sandboxed commands may write there.
 # By default that is /tmp/claude-<uid>, which every Claude run of the user shares. When the path is too long for a
 # Unix socket, sandboxed commands get another temp folder, so each run's own folder sits directly in /tmp.
@@ -85,14 +88,14 @@ def slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].rstrip("-")
 
 
-def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
+def codex_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -> list[str]:
     return [
         "codex", "exec",
         "-s", "workspace-write",
         "-c", "sandbox_workspace_write.network_access=true",
-        # Workers run on the normal tier, so fast mode never spends the Plus limit. A -c value outranks
-        # a trusted checkout's .codex/config.toml.
-        "-c", 'service_tier="default"',
+        # Workers run on the normal tier unless the launch passes --fast, because fast mode spends the plan's
+        # allowance faster. A -c value outranks a trusted checkout's .codex/config.toml.
+        "-c", f'service_tier="{"fast" if fast else "default"}"',
         # Each launch resolves the model, so a "latest" build model follows the home's model cache.
         "-c", f"model={json.dumps(codex_home.run_model())}",
         "--add-dir", uv_cache,
@@ -102,8 +105,10 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
     ]
 
 
-def claude_cmd(worktree: Path, result: Path, uv_cache: str) -> list[str]:
+def claude_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -> list[str]:
     """The worker home's settings hold the sandbox and permissions. The checkout supplies no settings."""
+    if fast:
+        raise ValueError(NO_CLAUDE_FAST)
     row = codex_home.engine_row(codex_home.load_stack(), "claude-code")
     hub_guides = [f"{folder}/{name}" for folder in worktree.parents if folder != folder.parent
                   for name in INHERITED_GUIDES]
@@ -169,7 +174,7 @@ class Engine:
     # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
     # the run read. The coordinator fetches in the checkout.
     folder_ready: Callable[..., None]
-    command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
+    command: Callable[..., list[str]]  # (worktree, result, uv cache, fast=False) -> argv
     json: bool  # prints stream-json events on stdout
 
 
@@ -428,7 +433,7 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
-         *, start_point: str, engine: str, issue: dict[str, str] | None = None) -> str:
+         *, start_point: str, engine: str, issue: dict[str, str] | None = None, fast: bool = False) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
     spec = ENGINES[engine]
     if issue is None:
@@ -441,8 +446,9 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     wt, logs = root / branch, root / "logs"
     result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.jsonl"
     uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
-    cmd = spec.command(wt, result, uv_cache)
+    cmd = spec.command(wt, result, uv_cache, fast=fast)
     model = passed_model(cmd)
+    tier = ", fast mode" if fast else ""  # the log and the usage line mark a fast run, to compare its usage
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
@@ -465,7 +471,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
-            out.write(f"Worker model: {model}\n")
+            out.write(f"Worker model: {model}{tier}\n")
             out.flush()  # before the engine writes to the same file
             started = monotonic()
             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
@@ -477,7 +483,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if spec.json:
         texts, usage = claude_result(raw, result, seconds)
     else:
-        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}."
+        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}."
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
     head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
@@ -517,6 +523,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
+    parser.add_argument("--fast", action="store_true", help="run Codex workers in fast mode (Codex engine only)")
     args = parser.parse_args(argv)
     try:
         remote, repo = owned_repo(args.repo)
@@ -524,6 +531,9 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
         engine = args.engine or default_engine()
     except ERRORS as exc:
         print(detail(exc), file=sys.stderr)
+        return 1
+    if args.fast and engine != "codex":
+        print(NO_CLAUDE_FAST, file=sys.stderr)
         return 1
 
     run_command = run
@@ -570,7 +580,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     def one(n: int) -> str:
         try:
             return work(n, repo, n in args.pstack, args.dry_run, run, args.base,
-                        start_point=start_point, engine=engine, issue=issues.get(n))
+                        start_point=start_point, engine=engine, issue=issues.get(n), fast=args.fast)
         except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
             return _failure(n, exc)
 
