@@ -4,6 +4,12 @@ from urllib.parse import urlsplit
 
 from autopilot_github import gh, run
 
+NOT_STARTED = "The job was not started because"
+
+
+class CiDidNotRun(RuntimeError):
+    """GitHub never started a CI job, so its failure says nothing about the code."""
+
 
 def failed(checks):
     return [c for c in checks if c["status"] == "completed" and
@@ -32,7 +38,27 @@ class CiSteps:
                 checks.append({"name": status["context"], "details_url": status["targetUrl"],
                                "status": "completed" if done else "in_progress",
                                "conclusion": "failure" if done else None})
+        for check in failed(checks):
+            if why := self.never_started(check):
+                raise CiDidNotRun(f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
+                                  f"({check['details_url']}). {why} "
+                                  "Rerun the job once GitHub can start it, then restart autopilot.")
         return checks
+
+    def never_started(self, check):
+        """Say why GitHub never started a failed Actions job, or return "" if the job ran."""
+        if (check.get("app") or {}).get("slug") != "github-actions":
+            return ""
+        # An Actions job's check run ID is also its job ID.
+        annotations = gh(self.repo, "api", f"repos/{self.remote}/check-runs/{check['id']}/annotations")
+        notes = [a["message"] for a in annotations]
+        if not any(NOT_STARTED in note for note in notes):
+            job = gh(self.repo, "api", f"repos/{self.remote}/actions/jobs/{check['id']}")
+            if job["steps"] or job["runner_name"]:
+                return ""
+        if not notes:
+            return "It completed with no steps and no runner."
+        return "GitHub says: " + " ".join(f'"{note}".' for note in notes)
 
     def failure_logs(self):
         details = ""
