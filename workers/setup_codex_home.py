@@ -24,13 +24,32 @@ MODEL_KEYS = ("model", "model_reasoning_effort")
 LATEST = "latest"
 MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
 MODELS_CACHE = "models_cache.json"  # Codex writes it from the server's model list
-UNSET_KEYS = ("service_tier",)  # Workers run on the normal tier, so fast mode never spends the Plus limit.
 BUILD_JOBS = ("build", "build-option")  # The build row's tool is the default worker engine.
 ENTRIES = ("config.toml", "auth.json", MODELS_CACHE, "rules", f"plugins/cache/{MARKETPLACE}/pstack",
            f".tmp/marketplaces/{MARKETPLACE}")
 PERSONAL_HOMES = (".claude", ".codex")  # the owner's own agent homes, under ~
 WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
 PLUGIN_TIMEOUT = 120
+# The worker permission profile. Codex ignores it when a run passes --sandbox or a loaded config sets
+# sandbox_mode, and then uses its older sandbox, which can read every file.
+PROFILE = "agent-kit-worker"
+# Credential stores under ~ that no worker command may read. The login keychain holds the gh token.
+SECRET_PATHS = (".ssh", ".config/gh", "Library/Keychains", *PERSONAL_HOMES,
+                ".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
+# The older workspace-write sandbox keeps these read-only in each writable root.
+READ_ONLY_IN_ROOTS = (".git", ".agents", ".codex", ".aws")
+# Top-level keys that setup removes and the readiness check refuses, with the reason. Setup keeps
+# [sandbox_workspace_write]: the launcher's -s workspace-write still selects the older sandbox, which it restricts.
+UNSET_KEYS = {
+    "service_tier": "workers use the normal tier",  # so fast mode never spends the Plus limit
+    "sandbox_mode": f"it makes Codex ignore the {PROFILE} permission profile",
+}
+TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+# workers/run_workers.py starts each Codex worker with -s workspace-write, so Codex ignores the profile. Until the
+# launcher drops that flag, every worker run gets this warning as developer instructions from the home's config.
+EXPOSURE = ("The sandbox of this Codex run lets commands read credential stores and look up macOS keychain items. "
+            "Never read, list, copy or print {stores}. Never look up keychain items or stored credentials, "
+            "for example with `security`, `gh auth token` or `git credential fill`.")
 
 
 class HomeNotReady(ValueError):
@@ -174,29 +193,84 @@ def run_model() -> str:
         raise HomeNotReady(f"{exc}\n{setup_command()}") from exc
 
 
-def write_config(config: Path, pins: dict[str, str]) -> None:
-    """Set the model pins and drop UNSET_KEYS, keeping every other statement and table."""
+def worker_permissions(stack: dict, home: Path) -> dict:
+    """The config.toml keys that select the worker permission profile.
+
+    The profile extends Codex's :workspace profile, which writes and reaches the network as -s workspace-write
+    does. It also denies reads of the credential stores, which that older sandbox cannot do. git and gh look for
+    their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them. The profile denies those
+    that exist, so a home set up under other values, or before such a store appeared, fails the readiness check.
+    Workers keep reading the rest of their own home, which holds pstack.
+    """
+    def absolute(value: str) -> Path:
+        return Path(value).expanduser().absolute()
+    denied = [f"~/{name}" for name in SECRET_PATHS]
+    stores = []
+    if config := os.environ.get("XDG_CONFIG_HOME"):
+        stores += [absolute(config) / "gh", absolute(config) / "git/credentials"]
+    if gh := os.environ.get("GH_CONFIG_DIR"):
+        stores.append(absolute(gh))
+    denied += [str(store) for store in stores if store.exists()]
+    if "worker_claude_home" in stack:
+        denied.append(str(configured_home(stack, "worker_claude_home")))
+    denied.append(str(home / "auth.json"))  # Codex itself reads its login outside the sandbox.
+    profile = {
+        "extends": ":workspace",
+        "filesystem": dict.fromkeys(denied, "deny") | {":workspace_roots": dict.fromkeys(READ_ONLY_IN_ROOTS, "read")},
+        "network": {"enabled": True},
+    }
+    return {"default_permissions": PROFILE, "permissions": {PROFILE: profile}}
+
+
+def worker_instructions(stack: dict) -> dict:
+    """The config.toml key that gives every Codex worker run the EXPOSURE warning as a developer message.
+
+    Codex reviews pass their own developer_instructions, which replace it.
+    """
+    stores = [f"~/{name}" for name in SECRET_PATHS]
+    if "worker_claude_home" in stack:
+        stores.append(str(configured_home(stack, "worker_claude_home")))
+    return {"developer_instructions": EXPOSURE.format(stores=", ".join([*stores, "auth.json in CODEX_HOME"]))}
+
+
+def toml_lines(settings: dict, path: tuple[str, ...] = ()) -> list[str]:
+    """TOML for strings, booleans and tables: the values first, then each table under its own header."""
+    def key(name: str) -> str:
+        return name if TOML_BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False)
+    tables = {k: v for k, v in settings.items() if isinstance(v, dict)}
+    values = [f"{key(k)} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in settings.items() if k not in tables]
+    header = [f"[{'.'.join(map(key, path))}]\n"] if path and (values or not tables) else []
+    return header + values + [line for k, v in tables.items() for line in toml_lines(v, (*path, k))]
+
+
+def write_config(config: Path, settings: dict) -> None:
+    """Set the top-level settings and drop UNSET_KEYS, keeping every other statement and table.
+
+    A table setting replaces that whole table and its subtables.
+    """
     original = config.read_text(encoding="utf-8") if config.exists() else ""
     current = tomllib.loads(original)
-    if all(current.get(k) == v for k, v in pins.items()) and current.keys().isdisjoint(UNSET_KEYS):
+    if all(current.get(k) == v for k, v in settings.items()) and current.keys().isdisjoint(UNSET_KEYS):
         return
-    lines = original.splitlines(keepends=True)
-    output = [f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in pins.items()]
-    # Consume whole top-level TOML statements so multiline strings, arrays and
-    # profile/plugin tables survive replacing existing pins.
-    statement = ""
-    for index, line in enumerate(lines):
-        if not statement and line.lstrip().startswith("["):
-            output.extend(lines[index:])
-            break
+    replaced = settings.keys() | UNSET_KEYS.keys()
+    output = toml_lines({k: v for k, v in settings.items() if not isinstance(v, dict)})
+    # Consume whole TOML statements so multiline strings and arrays survive. A statement belongs to the
+    # top level until the first table header, then to the table of the header above it.
+    statement, kept_table = "", None  # None until the first table header
+    for line in original.splitlines(keepends=True):
         statement += line
         try:
             fields = tomllib.loads(statement)
         except tomllib.TOMLDecodeError:
             continue  # The complete document was validated above.
-        if pins.keys().isdisjoint(fields) and fields.keys().isdisjoint(UNSET_KEYS):
+        if statement.lstrip().startswith("["):
+            kept_table = replaced.isdisjoint(fields)
+        if replaced.isdisjoint(fields) if kept_table is None else kept_table:
             output.append(statement)
         statement = ""
+    if output and not output[-1].endswith("\n"):  # a file can end without a newline
+        output.append("\n")
+    output += toml_lines({k: v for k, v in settings.items() if isinstance(v, dict)})
     updated = "".join(output)
     tomllib.loads(updated)
     with TemporaryDirectory(dir=config.parent) as tmp:
@@ -206,7 +280,8 @@ def write_config(config: Path, pins: dict[str, str]) -> None:
         staged.replace(config)
 
 
-def check_config(home: Path, row: dict) -> list[str]:
+def check_config(home: Path, row: dict, stack: dict | None = None) -> list[str]:
+    """Problems with the home's config.toml. With the stack, the home must also hold the worker profile."""
     config = home / "config.toml"
     try:
         current = tomllib.loads(config.read_text(encoding="utf-8"))
@@ -226,9 +301,34 @@ def check_config(home: Path, row: dict) -> list[str]:
         source, note = ("newest listed", ", which is not listed") if row["model"] == LATEST else ("pinned", "")
         configured = f"{current['model']}{note}" if "model" in current else "missing"
         problems.append(f"model: {source} {models[0]}, configured in {config}: {configured}")
-    return problems + [f"{key}: pinned {row[key]}, configured in {config}: {current.get(key, 'missing')}"
-                       for key in MODEL_KEYS if key != "model" and current.get(key) != row[key]] + [
-        f"{key}: workers use the normal tier, remove it from {config}" for key in UNSET_KEYS if key in current]
+    problems += [f"{key}: pinned {row[key]}, configured in {config}: {current.get(key, 'missing')}"
+                 for key in MODEL_KEYS if key != "model" and current.get(key) != row[key]]
+    problems += [f"{key}: {reason}, remove it from {config}" for key, reason in UNSET_KEYS.items() if key in current]
+    if stack is None:
+        return problems
+    if current.get("default_permissions") != PROFILE:
+        problems.append(f"default_permissions: setup selects {PROFILE}, configured in {config}: "
+                        f"{current.get('default_permissions', 'missing')}")
+    expected = worker_permissions(stack, home)["permissions"]
+    if without_extra_denies(current.get("permissions"), expected) != expected:
+        problems.append(f"permissions: {config} differs from the {PROFILE} profile that setup writes")
+    problems += [f"{key}: {config} lacks the credential exposure warning that setup writes"
+                 for key, value in worker_instructions(stack).items() if current.get(key) != value]
+    return problems
+
+
+def without_extra_denies(permissions: object, expected: dict) -> object:
+    """The permissions without the deny entries that the expected profile lacks.
+
+    Such an entry only restricts workers further, as a deny for a store that the environment no longer names.
+    """
+    try:
+        filesystem = permissions[PROFILE]["filesystem"]
+        kept = {path: access for path, access in filesystem.items()
+                if access != "deny" or path in expected[PROFILE]["filesystem"]}
+        return permissions | {PROFILE: permissions[PROFILE] | {"filesystem": kept}}
+    except (KeyError, TypeError, AttributeError):
+        return permissions
 
 
 def check_pstack(home: Path, version: str, deadline: float = math.inf) -> list[str]:
@@ -266,7 +366,7 @@ def require_ready_home(*, deadline: float = math.inf) -> Path:
             raise ValueError(f"missing {home / 'auth.json'}")
         build = engine_row(stack, "codex")
         plugin = pinned_row(stack, tool="pstack", kind="plugin")
-        problems = check_config(home, build) + check_pstack(home, plugin["version"], deadline)
+        problems = check_config(home, build, stack) + check_pstack(home, plugin["version"], deadline)
         if problems:
             raise ValueError("\n".join(problems))
     except (OSError, KeyError, ValueError) as exc:
@@ -285,7 +385,7 @@ def prepare(stack: dict) -> Path:
     # Codex refuses a CODEX_HOME that does not exist, so create it before the login or cache refresh.
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.toml"
-    write_config(config, model_pins(build, home))
+    write_config(config, model_pins(build, home) | worker_permissions(stack, home) | worker_instructions(stack))
     # Codex requires removing the previous source before registering a different ref.
     previous = tomllib.loads(config.read_text(encoding="utf-8")).get("marketplaces", {}).get(MARKETPLACE, {})
     if previous.get("source") == row["source"] and previous.get("ref") != ref:
