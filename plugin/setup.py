@@ -48,9 +48,14 @@ class Item:
     label: str
     check: Callable[[], str | None]  # the problem, or None when done
     fix: Callable[[], None] | None = None  # the repair that needs no person
-    command: str | None = None  # the one command that only the person may run, such as a login
+    command: str | None = None  # the one command that only the person may run, such as a login. It fixes a
+    # problem that `check` returns. A check or fix that raises needs another fix, so setup shows the error instead.
     ask: str | None = None  # the answers this item waits for
     blocks: bool = True  # a tool at another version is reported but does not stop the steps after it
+
+
+class Failed(str):
+    """The error of a step that raised, which the item's command does not fix."""
 
 
 def run(*args, cwd=None, env=None):
@@ -68,7 +73,7 @@ def attempt(step):
     try:
         return step()
     except ERRORS as exc:
-        return detail(exc)
+        return Failed(detail(exc))
 
 
 def refresh_kit(url):
@@ -142,6 +147,11 @@ def tool_item(name, cmd, want, hint, minimum=False, path=None):
     return Item(label, lambda: problem, blocks=False)
 
 
+def install_hint(row):
+    return INSTALL.get(row["tool"], "install {tool} {version} from {source}").format(
+        tool=row["tool"], version=row["version"].removeprefix("v"), source=row["source"])
+
+
 def tool_items(stack, codex):
     rows = {}
     for row in stack.get("row", []):
@@ -150,9 +160,8 @@ def tool_items(stack, codex):
     items = []
     for tool, row in rows.items():
         want = row["version"].removeprefix("v")
-        hint = INSTALL.get(tool, "install {tool} {version} from {source}").format(
-            tool=tool, version=want, source=row["source"])
-        items.append(tool_item(tool, shlex.split(row["version_cmd"]), want, hint, minimum=tool in SELF_UPDATING))
+        items.append(tool_item(tool, shlex.split(row["version_cmd"]), want, install_hint(row),
+                               minimum=tool in SELF_UPDATING))
     return items + [tool_item(name, [name, "--version"], least, INSTALL[name], minimum=True, path=SHELL_PATH)
                     for name, least in MINIMUMS.items()]
 
@@ -174,11 +183,22 @@ def step_items(answers, new_hub, claude, codex):
 
     def gh_workflow_scope():
         """A new repo's first push adds .github/workflows, which GitHub refuses over HTTPS from a token without
-        the workflow scope. An SSH push does not use the token, and a fine-grained token lists no scopes."""
-        status = json.loads(run("gh", "auth", "status", "--active", "--hostname", "github.com", "--json", "hosts"))
+        the workflow scope. An SSH push does not use the token, and a fine-grained token lists no scopes.
+
+        The check raises when it cannot see the token's scopes, so setup asks for a refresh only for a scope that
+        it saw missing. A gh without these flags needs the pinned gh, because a refresh adds no flags."""
+        try:
+            status = json.loads(run("gh", "auth", "status", "--active", "--hostname", "github.com", "--json", "hosts"))
+        except subprocess.CalledProcessError as exc:
+            unknown = re.search(r"^unknown flag: \S+", exc.stderr or "", re.M)
+            if unknown is None:
+                raise
+            gh = codex.pinned_row(stack, tool="gh", kind="cli")
+            raise ValueError(f"this gh cannot check the token's scopes ({unknown[0]}). "
+                             f"Install: {install_hint(gh)}") from exc
         account = next(iter(status["hosts"].get("github.com", [])), None)
         if account is None or account.get("state") != "success":
-            return "waiting for the gh login"
+            raise ValueError("waiting for a gh login to github.com")
         scopes = {scope.strip() for scope in account.get("scopes", "").split(",")} - {""}
         if account.get("gitProtocol") == "https" and scopes and "workflow" not in scopes:
             return "the gh token lacks the workflow scope, which an HTTPS push of .github/workflows needs"
@@ -353,7 +373,7 @@ def main(argv=None):
         return 0
     if blocker.ask:
         print(f"Next: answer {blocker.ask}")
-    elif blocker.command:
+    elif blocker.command and not isinstance(problems[blocker.label], Failed):
         print(f"Next: you run: {blocker.command}")
     else:
         next_fix(blocker.label, problems[blocker.label])
