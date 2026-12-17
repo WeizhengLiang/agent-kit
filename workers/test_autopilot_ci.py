@@ -5,12 +5,14 @@ import subprocess
 import pytest
 
 import autopilot as ap
+from autopilot_ci import CiDidNotRun
 from new_hub import FIX_LABELS
 from test_autopilot import BASE, REPO, URL, check, labels, ready_worker_home, runner_hubs, world
 
 # The annotation on every job GitHub refused to start from 2026-12-08 23:31 UTC.
 NOT_STARTED = ("The job was not started because recent account payments have failed or your spending limit "
                "needs to be increased. Please check the 'Billing & plans' section in your settings")
+RAN = [{"name": "Run tests", "conclusion": "failure"}]
 
 
 def test_stale_ci_alone_cannot_start_review(world, capsys):
@@ -28,43 +30,74 @@ def test_commit_status_can_veto_green_check_runs(world, capsys, state, action):
     assert f"pr#20\t{action}" in capsys.readouterr().out
 
 
-def failed_actions_job(world, monkeypatch, steps, runner, annotations):
-    """Make the head's only check a failed GitHub Actions job with these steps, runner and annotations."""
-    world.checks = [dict(check(conclusion="failure"), app={"slug": "github-actions"})]
-    replies = {f"repos/{REPO}/check-runs/456/annotations": [{"message": m} for m in annotations],
-               f"repos/{REPO}/actions/jobs/456": {"id": 456, "steps": steps, "runner_name": runner}}
+def failed_actions_job(world, monkeypatch, steps, runner, *pages, job=456):
+    """Serve a failed GitHub Actions job with these steps, runner and annotation pages, and return its check."""
+    replies = {f"repos/{REPO}/check-runs/{job}/annotations": [[{"message": m} for m in p] for p in pages or [[]]],
+               f"repos/{REPO}/actions/jobs/{job}": {"id": job, "steps": steps, "runner_name": runner}}
+    serve = subprocess.run
 
     def run(cmd, **kw):
         if cmd[:2] == ["gh", "api"] and cmd[2] in replies:
+            assert cmd[2].endswith(f"/jobs/{job}") or {"--paginate", "--slurp"} <= set(cmd)
             world.calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, json.dumps(replies[cmd[2]]), "")
-        return world.run(cmd, **kw)
+        return serve(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
+    return dict(check(conclusion="failure"), id=job, details_url=f"{URL}/actions/runs/123/job/{job}",
+                app={"slug": "github-actions"})
+
+
+def stop_message(why, name="unit", job=456):
+    return (f"CI did not run on pr#20: GitHub did not start job {name} ({URL}/actions/runs/123/job/{job}). "
+            f"{why} Rerun the job once GitHub can start it, then restart autopilot.")
+
+
+def assert_one_stop(world, message):
+    rows = world.rows()
+    assert rows[-1][1:4] == ["pr#20", "stop", message]
+    assert sum(message in r[3] for r in rows) == 1
+    assert not any(r[2] in {"failure", "fix", "needs-owner", "label"} for r in rows)
+    assert not world.has("gh", "run", "view")
 
 
 @pytest.mark.parametrize("used", [(), FIX_LABELS], ids=["fresh-pr", "fix-rounds-used"])
-@pytest.mark.parametrize(("steps", "runner", "annotations", "why"), [
+@pytest.mark.parametrize(("steps", "runner", "pages", "why"), [
     ([], None, [], "It completed with no steps and no runner."),
-    ([{"name": "Set up job"}], "GitHub Actions 2", [NOT_STARTED], f'GitHub says: "{NOT_STARTED}".'),
-], ids=["no-steps-no-runner", "annotation"])
-def test_job_github_never_started_stops_the_queue_without_a_fix(world, monkeypatch, used, steps, runner,
-                                                                 annotations, why):
+    (RAN, "GitHub Actions 2", [[NOT_STARTED]], f'GitHub says: "{NOT_STARTED}".'),
+    (RAN, "GitHub Actions 2", [["Node.js 16 actions are deprecated."] * 30, [None, NOT_STARTED]],
+     f'GitHub says: "{NOT_STARTED}".'),
+], ids=["no-steps-no-runner", "annotation", "annotation-on-later-page"])
+def test_job_github_never_started_stops_the_queue_at_once(world, monkeypatch, used, steps, runner, pages, why):
     world.prs[0]["labels"] = labels(*used)
-    failed_actions_job(world, monkeypatch, steps, runner, annotations)
-    assert world.execute() == 1
-    message = (f"CI did not run on pr#20: GitHub did not start job unit ({URL}/actions/runs/123/job/456). "
-               f"{why} Rerun the job once GitHub can start it, then restart autopilot.")
-    rows = world.rows()
-    assert {r[3].strip() for r in rows if r[2] == "failure"} == {message}
-    assert rows[-1][1:4] == ["queue", "stop", "three consecutive failures"]
-    assert not any(r[2] in {"fix", "needs-owner", "label"} for r in rows)
+    world.checks = [failed_actions_job(world, monkeypatch, steps, runner, *pages)]
+    with pytest.raises(CiDidNotRun) as stop:
+        world.execute()
+    message = stop_message(why)
+    # Python prints a SystemExit message to stderr and exits with status 1.
+    assert stop.value.code == message
+    assert world.clock == 0  # no retry tick
+    assert_one_stop(world, message)
     assert ap.tags(world.prs[0]) == set(used) and ap.tags(world.issues[0]) == {"autopilot"}
-    assert not world.has("gh", "run", "view") and not world.prompts
+    assert not world.prompts
 
 
-def test_failed_actions_job_that_ran_still_gets_a_fix_round(world, monkeypatch):
-    failed_actions_job(world, monkeypatch, [{"name": "Run tests", "conclusion": "failure"}], "GitHub Actions 2",
-                       ["Process completed with exit code 1."])
+def test_job_github_never_started_after_review_refuses_the_merge_then_stops_the_queue(world, monkeypatch):
+    refused = dict(failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED], job=789), name="lint")
+    world.after_review = lambda: world.checks.append(refused)
+    with pytest.raises(CiDidNotRun):
+        world.execute()
+    assert world.prs[0]["state"] == "OPEN"
+    assert ["pr#20", "skip", "head checks changed after review"] in [r[1:4] for r in world.rows()]
+    assert_one_stop(world, stop_message(f'GitHub says: "{NOT_STARTED}".', "lint", 789))
+
+
+@pytest.mark.parametrize("notes", [
+    ["Process completed with exit code 1."],
+    [None, "Process completed with exit code 1."],
+    ["AssertionError: expected 'The job was not started because billing failed'"],
+], ids=["exit-code", "null-message", "quoted-refusal"])
+def test_failed_actions_job_that_ran_still_gets_a_fix_round(world, monkeypatch, notes):
+    world.checks = [failed_actions_job(world, monkeypatch, RAN, "GitHub Actions 2", notes)]
     world.execute()
     assert world.has("gh", "api", f"repos/{REPO}/actions/jobs/456")
     assert world.has("gh", "run", "view") and "assertion failed in parser" in world.prompts[0]

@@ -7,8 +7,12 @@ from autopilot_github import gh, run
 NOT_STARTED = "The job was not started because"
 
 
-class CiDidNotRun(RuntimeError):
-    """GitHub never started a CI job, so its failure says nothing about the code."""
+class CiDidNotRun(SystemExit):
+    """GitHub never started a CI job, so its failure says nothing about the code.
+
+    No retry helps until the owner acts. As a SystemExit it passes the queue's retry of
+    ordinary errors and ends the run with its message at once.
+    """
 
 
 def failed(checks):
@@ -38,11 +42,17 @@ class CiSteps:
                 checks.append({"name": status["context"], "details_url": status["targetUrl"],
                                "status": "completed" if done else "in_progress",
                                "conclusion": "failure" if done else None})
+        if self.action:
+            # A running job rereads checks only to guard its merge, which any failed check refuses.
+            # The queue's next read then reports a job GitHub never started, once.
+            return checks
         for check in failed(checks):
             if why := self.never_started(check):
-                raise CiDidNotRun(f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
-                                  f"({check['details_url']}). {why} "
-                                  "Rerun the job once GitHub can start it, then restart autopilot.")
+                message = (f"CI did not run on {self.item}: GitHub did not start job {check['name']} "
+                           f"({check['details_url']}). {why} "
+                           "Rerun the job once GitHub can start it, then restart autopilot.")
+                self.record("stop", message)
+                raise CiDidNotRun(message)
         return checks
 
     def never_started(self, check):
@@ -50,15 +60,19 @@ class CiSteps:
         if (check.get("app") or {}).get("slug") != "github-actions":
             return ""
         # An Actions job's check run ID is also its job ID.
-        annotations = gh(self.repo, "api", f"repos/{self.remote}/check-runs/{check['id']}/annotations")
-        notes = [a["message"] for a in annotations]
-        if not any(NOT_STARTED in note for note in notes):
+        pages = gh(self.repo, "api", f"repos/{self.remote}/check-runs/{check['id']}/annotations",
+                   "--paginate", "--slurp")
+        notes = [a["message"] for page in pages for a in page if a.get("message")]
+        # A failed test can quote GitHub's refusal, but only GitHub's own annotation starts with it.
+        quoted = [note for note in notes if note.startswith(NOT_STARTED)]
+        if not quoted:
             job = gh(self.repo, "api", f"repos/{self.remote}/actions/jobs/{check['id']}")
             if job["steps"] or job["runner_name"]:
                 return ""
-        if not notes:
+            quoted = notes
+        if not quoted:
             return "It completed with no steps and no runner."
-        return "GitHub says: " + " ".join(f'"{note}".' for note in notes)
+        return "GitHub says: " + " ".join(f'"{note}".' for note in quoted)
 
     def failure_logs(self):
         details = ""
