@@ -79,17 +79,24 @@ Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks
 The settings run Bash in the sandbox with network access and without permission prompts.
 Sandboxed commands can write only to the worktree, the uv cache and the run's own temp folder.
 Each Claude run (a launch, an autopilot fix round or a Claude review) sets `TMPDIR` and `CLAUDE_CODE_TMPDIR` to a new folder
-`/tmp/agent-kit-run-*` that only the user can open. The run's commands use the `claude-<uid>` folder inside it.
-A helper process in a session of its own holds the folder. It removes the folder when the run ends,
-or when the launcher or the autopilot job that started the run ends in any other way.
-At its `--hours` deadline autopilot kills each job's process group with `SIGKILL`, and the helper still removes the folder.
+`/tmp/ak-*` that only the user can open. Claude Code makes its own folder, `claude-<uid>`, inside it, and the sandbox lets the run's commands write there.
+The run also sets `CLAUDE_TMPDIR` to that `claude-<uid>` folder: the open-source sandbox runtime gives sandboxed commands `$CLAUDE_TMPDIR` as `TMPDIR`,
+and the run's commands see both set to the same folder.
+A helper process in a session of its own holds the folder. The launcher passes the helper's pipe to the Claude run, as it passes the slot's lock.
+The helper removes the folder once both the run and the launcher or autopilot job that started it have ended, in any way.
+So the folder stays while the run goes on after its launcher alone is killed.
+At its `--hours` deadline autopilot kills each job's process group with `SIGKILL`, Claude run included, and the helper still removes the folder.
 The run frees its slot before its folder goes, so other hubs do not wait while a large folder is removed.
 Without it every Claude session of the user shares `/tmp/claude-<uid>`, where one run could change another run's files.
-The folder sits directly in `/tmp`, because Claude Code gives sandboxed commands another temp folder when the path is too long for a Unix socket.
+Claude Code also gives sandboxed commands `/tmp/claude-<uid>` as `TMPDIR` when the path of the run's `claude-<uid>` folder is too long for Unix sockets.
+Claude Code 2.1.349 gave them `/tmp/claude-<uid>` for `/private/tmp/agent-kit-run-<8 characters>/claude-<uid>`, 46 bytes.
+So the folder sits directly in `/tmp` with a short name, 35 bytes with `claude-501`.
 The sandbox also lets every run write `/tmp/claude`. No kit run keeps its temp files there.
-The live probe runs one real worker with the launcher's command and environment. It tries to change synthetic files in another run's
-temp folder, writes in its own and runs pytest there. It spends the worker Claude login's limit:
-`AGENT_KIT_CLAUDE_TMP_PROBE=1 uv run pytest workers/test_setup_claude_home.py -k live -s`.
+The live probe runs one real worker with the launcher's command and environment. It records the `TMPDIR`, `CLAUDE_TMPDIR` and `CLAUDE_CODE_TMPDIR`
+that the run's commands get, and the length of the path of the run's `claude-<uid>` folder.
+It tries to change synthetic files in another run's temp folder, writes in its own and runs pytest there.
+It passes only when the commands' `TMPDIR` is inside the run's own folder. It spends the worker Claude login's limit:
+`AGENT_KIT_CLAUDE_TMP_PROBE=1 uv run pytest workers/test_setup_claude_home.py -k live_claude_run -s`.
 The run adds the worktree with `--add-dir` and grants the uv cache as a sandbox write path.
 The cache is not an added directory, so a `CLAUDE.md` that one build leaves there never reaches the next build.
 The home settings grant no other directory.

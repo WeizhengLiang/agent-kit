@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
 import os
+import re
+import signal
 import stat
 import subprocess
 import sys
@@ -12,6 +15,7 @@ import time
 import tomllib
 import tracemalloc
 from collections.abc import Collection
+from contextlib import contextmanager, suppress
 from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
@@ -1493,7 +1497,9 @@ def test_a_claude_launch_frees_its_slot_before_it_removes_its_temp_folder(tmp_pa
 
 
 def test_each_claude_run_has_its_own_temp_folder_until_it_ends(tmp_path, monkeypatch, ready_claude_home):
-    """By default every Claude run of the user shares /tmp/claude-<uid>, and its sandboxed commands can write there."""
+    """By default every Claude run of the user shares /tmp/claude-<uid>, and its sandboxed commands can write there.
+    Claude Code gives them that folder too when the path of the run's claude-<uid> folder is too long for Unix
+    sockets, so the run's folder has a short name."""
     run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
     folders = {}
 
@@ -1503,11 +1509,79 @@ def test_each_claude_run_has_its_own_temp_folder_until_it_ends(tmp_path, monkeyp
             folder = Path(env["CLAUDE_CODE_TMPDIR"])
             assert env["TMPDIR"] == str(folder) and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
             assert folder.is_dir() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+            assert re.fullmatch(r"ak-\w{8}", folder.name)
+            assert env["CLAUDE_TMPDIR"] == str(folder / f"claude-{os.getuid()}")  # the sandboxed commands' TMPDIR
             folders[kw["cwd"].name] = folder
         return run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", claude_worker(checked))
     assert run_workers.main(["--repo", str(tmp_path / "repo"), "1", "2"]) == 0
     assert len(set(folders.values())) == 2 and not any(folder.exists() for folder in folders.values())
+
+
+def test_a_claude_run_gets_the_descriptor_that_keeps_its_temp_folder(tmp_path, monkeypatch, ready_claude_home):
+    """The run gets it with the slot's descriptor, so its folder stays while it runs, even after the launcher ends."""
+    scratch, kept, passed = run_workers.ENGINES["claude"].scratch, [], []
+    run, _ = fake()
+
+    @contextmanager
+    def recorded():
+        with scratch() as (fds, variables):
+            kept.append(fds)
+            yield fds, variables
+
+    def checked(cmd, **kw):
+        if cmd[:2] == ["claude", "-p"]:
+            passed.append(kw["pass_fds"])
+        return run(cmd, **kw)
+    monkeypatch.setitem(run_workers.ENGINES, "claude", dataclasses.replace(run_workers.ENGINES["claude"],
+                                                                           scratch=recorded))
+    monkeypatch.setattr(subprocess, "run", claude_worker(checked))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    [folder_fds], [run_fds] = kept, passed
+    assert len(folder_fds) == 1 and len(run_fds) == 2 and set(folder_fds) < set(run_fds)
+
+
+# A launcher that starts a Claude run with the run's own temp folder, as work() does, and waits until it is killed.
+# The run, a stand-in for claude -p, prints the folder and its process ID and sleeps until the test ends it.
+LAUNCHER_OF_A_CLAUDE_RUN = '''import subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import run_workers
+run_workers.RUN_TMP_ROOT = sys.argv[2]
+with run_workers.ENGINES["claude"].scratch() as (fds, env):
+    claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
+                              pass_fds=fds)
+    print(env["CLAUDE_CODE_TMPDIR"], claude.pid, flush=True)
+    time.sleep(60)
+'''
+
+
+def test_a_claude_runs_temp_folder_stays_until_the_run_ends_when_only_its_launcher_is_killed(tmp_path):
+    """At its deadline autopilot kills a job's whole process group, Claude run and all. A launcher can also end
+    alone while its Claude run goes on, and the run still needs its folder. The folder's path may hold spaces."""
+    root = tmp_path / "runs with spaces"
+    root.mkdir()
+    launcher = subprocess.Popen([sys.executable, "-c", LAUNCHER_OF_A_CLAUDE_RUN, str(Path(__file__).parent),
+                                 str(root)], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    claude = None
+    try:
+        with launcher.stdout:
+            folder, claude = launcher.stdout.readline().rsplit(maxsplit=1)
+        folder, claude = Path(folder), int(claude)
+        launcher.kill()
+        launcher.wait()
+        time.sleep(0.5)  # a helper that held the folder for the launcher alone removes it within milliseconds
+        assert folder.is_dir()
+        os.kill(claude, signal.SIGKILL)
+        give_up = time.monotonic() + 10
+        while folder.exists() and time.monotonic() < give_up:
+            time.sleep(0.05)
+        assert not folder.exists()
+    finally:
+        launcher.kill()
+        launcher.wait()
+        if claude is not None:
+            with suppress(ProcessLookupError):
+                os.kill(claude, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("fault", ["login", "pstack", "settings.json"])

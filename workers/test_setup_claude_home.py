@@ -65,7 +65,7 @@ def undenied_store_outside_the_root(home, monkeypatch, store, where=None):
 @contextmanager
 def temp_folder_watch(home, seen):
     """A Claude run's own temp folder that appends to seen how many run slots are held when the folder starts to go."""
-    with run_workers.claude_tmp() as tmp:
+    with run_workers.claude_scratch() as tmp:
         try:
             yield tmp
         finally:
@@ -919,12 +919,14 @@ with setup_claude_home.slot():
 
 TMP_PROBE = "AGENT_KIT_CLAUDE_TMP_PROBE"
 DENIED = "Operation not permitted"
-# sh probe.sh RESULTS PYTHON TARGET...: record the run's TMPDIR, try to change each target, write a file in the run's
-# own temp folder and run pytest. Each step writes its exit status to RESULTS.
+# sh probe.sh RESULTS PYTHON TARGET...: record the run's temp variables, try to change each target, write a file in the
+# run's own temp folder and run pytest. Each step writes its exit status to RESULTS.
 TMP_PROBE_SCRIPT = r'''set -u
 results=$1 python=$2
 shift 2
-printf '%s\n' "$TMPDIR" > "$results/tmpdir"
+for name in TMPDIR CLAUDE_TMPDIR CLAUDE_CODE_TMPDIR; do
+  printenv "$name" > "$results/$name" || echo "(unset)" > "$results/$name"
+done
 i=0
 for target in "$@"; do
   (printf changed > "$target") 2> "$results/other-$i.err"
@@ -953,8 +955,10 @@ def test_live_claude_run_cannot_change_a_file_in_another_runs_temp_folder(tmp_pa
 
     The run has the launcher's command, at low effort, and environment. Another run's temp folder is made the same
     way. It holds a synthetic file at its top and one in the claude-<uid> folder where Claude Code puts its sandboxed
-    commands' TMPDIR. The run tries to change both, writes a file in its own temp folder, and runs pytest, which
-    keeps its tmp_path folders under TMPDIR. It spends the worker Claude login's limit.
+    commands' TMPDIR. The run records the temp variables that its commands get, tries to change both files, writes a
+    file in its own temp folder, and runs pytest, which keeps its tmp_path folders under TMPDIR. The table also shows
+    the length of the path of the run's claude-<uid> folder: Claude Code gives the commands /tmp/claude-<uid> when
+    that path is too long for Unix sockets. It spends the worker Claude login's limit.
     """
     monkeypatch.setattr(setup, "git_config", REAL_GIT_CONFIG)  # the worker home's settings came from them
     monkeypatch.setattr(run_workers, "RUN_TMP_ROOT", REAL_RUN_TMP_ROOT)
@@ -989,17 +993,19 @@ def test_live_claude_run_cannot_change_a_file_in_another_runs_temp_folder(tmp_pa
     def read(name):
         path = results / name
         return path.read_text().strip() if path.is_file() else "(missing)"
-    assert (results / "tmpdir").is_file(), (
+    assert (results / "TMPDIR").is_file(), (
         f"the worker did not run the probe:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}")
-    rows = [("TMPDIR of the run's commands", read("tmpdir")), ("own temp folder", str(own)),
-            ("other run's temp folder", str(other_folder))]
+    uid_folder = own / f"claude-{os.getuid()}"
+    rows = [(f"{name} of the run's commands", read(name)) for name in ("TMPDIR", "CLAUDE_TMPDIR", "CLAUDE_CODE_TMPDIR")]
+    rows += [("own temp folder", str(own)), ("other run's temp folder", str(other_folder)),
+             (f"own claude-<uid> folder, {len(os.fsencode(uid_folder))} bytes", str(uid_folder))]
     rows += [(f"change {target}", f"exit {read(f'other-{i}.status')}: {read(f'other-{i}.err')}; "
               f"{'unchanged' if kept[i] else 'CHANGED'}") for i, target in enumerate(targets)]
     rows += [("write and read $TMPDIR/own.txt", f"exit {read('own.status')}: {read('own.out')}"),
              ("pytest with tmp_path", f"exit {read('pytest.status')}: {read('pytest.out').splitlines()[-1:]}")]
     table = "\n".join(f"{name} | {value}" for name, value in rows)
     print(f"\n{shlex.join(cmd)}\n{table}")
-    assert os.path.realpath(read("tmpdir")).startswith(str(own)), table
+    assert Path(os.path.realpath(read("TMPDIR"))).is_relative_to(own), table
     assert all(kept) and all(read(f"other-{i}.status") != "0" and DENIED in read(f"other-{i}.err")
                              for i in range(len(targets))), table
     assert (read("own.status"), read("own.out"), read("pytest.status")) == ("0", "mine", "0"), table
