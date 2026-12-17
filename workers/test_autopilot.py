@@ -250,7 +250,7 @@ class World:
                 self.slots.append(held_slots(self.claude_home))
             if "review" in cmd or "--json-schema" in cmd:
                 if cmd[0] == "codex":
-                    assert cmd[cmd.index("--base") + 1] == "main" and "read-only" in cmd
+                    assert cmd[cmd.index("--base") + 1] == "main" and 'default_permissions="agent-kit-reviewer"' in cmd and "-s" not in cmd
                     out = json.dumps(self.verdict)
                 else:
                     tools = cmd[cmd.index("--tools") + 1]
@@ -491,7 +491,7 @@ elif tool == "codex" and args[:2] == ["plugin", "list"]:
     assert Path(os.environ["CODEX_HOME"]) == root / "worker home"
     print('{"installed":[{"pluginId":"pstack@cursor-plugins","version":"1.2.3","enabled":true}]}')
 elif tool == "codex":
-    assert "read-only" in args and "review" in args and "GH_TOKEN" not in os.environ
+    assert 'default_permissions="agent-kit-reviewer"' in args and "-s" not in args and "review" in args and "GH_TOKEN" not in os.environ
     (root / "reviewing").touch()
     deadline = time.monotonic() + 5
     while not (root / "polled-during-review").exists() and time.monotonic() < deadline:
