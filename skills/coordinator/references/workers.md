@@ -44,6 +44,7 @@ The two worker homes must be separate from each other and from the owner's `~/.c
 The Claude home holds only the pinned pstack, the pstack model rule and the worker settings.
 The settings set `syncClaudeAiSkills` to `false`, so workers load only pstack and Claude Code's own skills.
 Otherwise the first logged-in run downloads the account's claude.ai skills to `skills/synced`, and the readiness check refuses the home.
+The settings also set `syncClaudeAiPlugins` to `false`, which turns off claude.ai plugin sync for workers.
 The model rule comes from `templates/claude-workers/pstack-models.md`.
 Setup writes the whole `settings.json`. The readiness check refuses any other key, such as `env` or `hooks`.
 Setup also refuses a home whose plugin folders link out of it.

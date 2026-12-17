@@ -120,6 +120,7 @@ def policy(stack: dict) -> dict:
                         "deny": guard_denies() + read_denies(stack)},
         "autoMemoryEnabled": False,
         "syncClaudeAiSkills": False,
+        "syncClaudeAiPlugins": False,
         "enabledPlugins": {PSTACK: True},
         "extraKnownMarketplaces": {
             MARKETPLACE: {"source": {"source": "git", "url": row["source"], "ref": row["marketplace_ref"]}}},
@@ -303,13 +304,13 @@ def prepare(stack: dict) -> Path:
         if available != version:
             raise ValueError(f"pstack: pinned {version}, marketplace provides {available}")
         claude_cli(home, "plugin", "install", PSTACK, "--json")
+        # With the policy in place, Claude Code no longer enables the claude.ai plugins that an earlier run synced.
+        write_atomic(home / RULE, TEMPLATE.read_bytes())
+        write_atomic(home / "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
         # check_plugins checks the skills path again, so it runs only when the skills pass.
         problems = check_skills(home, home_fd, remove=(SYNCED_SKILLS, TRASH)) or check_plugins(home, version)
     if problems:
         raise ValueError("\n".join(problems))
-
-    write_atomic(home / RULE, TEMPLATE.read_bytes())
-    write_atomic(home / "settings.json", (json.dumps(policy(stack), indent=2) + "\n").encode())
     return home
 
 
