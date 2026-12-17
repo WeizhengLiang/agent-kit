@@ -7,7 +7,11 @@ Claude launches refuse `--fast`, because Claude fast mode is billed as extra usa
 Codex workers and reviews use the newest model listed in the worker Codex home's `models_cache.json` (`model = "latest"`). Each launch passes it at once, and reviews, which read the home's `config.toml`, move to it when setup runs again.
 A `--dry-run` line shows the model as `-c model="…"`, and each run's log and its PR's `Worker usage` line name it, followed by `fast mode` for a fast run.
 
-1. Read the issues in the target repo. Confirm blockers have closed and compare scopes with active workers and open PRs.
+1. Read the issues in the target repo. The launcher now checks active work and blockers before it starts any worker, and a `--dry-run` checks the same.
+   Active work means issues with a running worker (as `workers/issue_check.py` finds it) or an open PR that closes them.
+   The launcher refuses an issue whose `Blocked by` names an issue that is still open, and an issue that is active itself.
+   It also refuses an issue whose Allowed paths overlap those of an open active issue. An active issue without readable Allowed paths blocks every launch.
+   `--allow-overlap` skips only the Allowed paths checks. The launcher names each refused issue, and then it starts none of the launch's issues.
    Only the kit-owner hub dispatches kit workers.
 2. Set `checkout` to the local product checkout. Pass all parallel issue numbers to one launcher invocation.
    The launcher compares their globs. Sequence overlapping issues because concurrent workers could change the same files.

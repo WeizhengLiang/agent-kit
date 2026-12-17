@@ -1,13 +1,14 @@
 """Check a draft task form and warn about overlapping work before filing it."""
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
 
 import run_workers as launcher
-from autopilot import LIST_LIMIT, gh, refs
-from new_hub import ERRORS, KIT, checkout_repo, command, detail, repo_name
+from autopilot_github import refs, run
+from new_hub import ERRORS, KIT, LIST_LIMIT, checkout_repo, detail, repo_name
 
 FORM = KIT / "templates/github/ISSUE_TEMPLATE/task.yml"
 
@@ -48,10 +49,10 @@ WORKER_COMMANDS = (
 )
 
 
-def running_issues(repo):
+def running_issues(repo, run=run):
     # Worktrees and logs survive a finished worker, so neither is evidence of a live process.
     numbers = set()
-    for line in command("ps", "-axww", "-o", "command=").splitlines():
+    for line in run(["ps", "-axww", "-o", "command="], check=True).stdout.splitlines():
         match = next(filter(None, (pattern.search(line) for pattern in WORKER_COMMANDS)), None)
         if not match:
             continue
@@ -63,28 +64,26 @@ def running_issues(repo):
     return numbers
 
 
-def warn_overlaps(repo, body):
-    def listed(kind, fields):
-        return gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields)
+def active_work(repo, run=run):
+    """Return the bodies of the repo's open issues by number, and why each active issue is active.
 
-    active = running_issues(repo)
-    for pr in listed("pr", "closingIssuesReferences"):
-        active.update(refs(pr, f"https://github.com/{repo}"))
-    for issue in listed("issue", "number,body"):
-        number = issue["number"]
-        if number not in active:
-            continue
-        try:
-            paths = launcher._allowed_paths(issue["body"])
-            if not paths:
-                raise ValueError("missing Allowed paths")
-        except ValueError as exc:
-            print(f"warning: cannot compare Allowed paths with active issue #{number}: {exc}")
-            continue
-        try:
-            launcher._check_paths(0, body, [(number, path) for path in paths])
-        except ValueError as exc:
-            print(f"warning: {exc}")
+    An issue is active while a worker runs for it or an open PR closes it. An active issue can be closed already.
+    The worker launcher refuses to start an issue that collides with this work.
+    """
+    def listed(kind, fields):
+        cmd = ["gh", kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields]
+        return json.loads(run(cmd, check=True).stdout)
+
+    active = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
+    for pr in listed("pr", "number,closingIssuesReferences"):
+        for number in refs(pr, f"https://github.com/{repo}"):
+            active.setdefault(number, f"open PR #{pr['number']}")
+    return {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}, active
+
+
+def warn_overlaps(repo, body):
+    for message in launcher.active_overlaps(0, body, *active_work(repo)):
+        print(f"warning: {message}")
 
 
 def main(argv=None):

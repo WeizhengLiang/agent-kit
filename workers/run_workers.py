@@ -7,6 +7,12 @@ Use the issue form's Allowed paths field or an "Allowed paths:" line in older is
 Separate globs with commas or spaces. Backticks can quote a path containing either.
 Use *, ?, and bracket classes within a name, and ** for recursive directory matching.
 
+Before it starts any worker, the launcher reads the repo's active work: issues with a running worker (as
+workers/issue_check.py finds them) or an open PR that closes them. It refuses the whole launch, dry runs too, and
+names each refused issue: one whose Blocked by field names an issue that is still open, one that is active itself,
+and one whose Allowed paths overlap those of an open active issue or of another issue in the launch. An active
+issue without readable Allowed paths reserves every path. --allow-overlap skips only the Allowed paths checks.
+
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
 engine. Claude Code runs `claude -p` in the worker Claude home (sandboxed Bash, network on, user settings
@@ -29,7 +35,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -350,6 +356,55 @@ def _check_paths(n: int, body: str, previous: list[tuple[int, str]]) -> None:
     previous.extend((n, path) for path in paths)
 
 
+def active_overlaps(n: int, body: str, bodies: dict[int, str], active: dict[int, str]) -> Iterator[str]:
+    """Yield one message for each open active issue, other than n, that body's Allowed paths collide with.
+
+    bodies holds the open issues and active says why each active issue is active (workers/issue_check.py
+    active_work). An active issue without readable Allowed paths can change any path, so it collides with every
+    issue, as autopilot reserves ** for it.
+    """
+    for other, why in sorted(active.items()):
+        if other == n or other not in bodies:
+            continue
+        try:
+            reserved = _allowed_paths(bodies[other])
+        except ValueError:
+            reserved = []
+        if not reserved:
+            yield f"#{other} names no readable Allowed paths, so it reserves every path (#{other} has {why})"
+            continue
+        try:
+            _check_paths(n, body, [(other, path) for path in reserved])
+        except ValueError as exc:
+            yield f"{exc} (#{other} has {why})"
+
+
+def _refusals(n: int, body: str, bodies: dict[int, str], active: dict[int, str], state: Callable[[str], str],
+              previous: list[tuple[int, str]] | None, *, allow_overlap: bool) -> list[str]:
+    """Why issue n must not start: an open blocker, its own active work, or Allowed paths that overlap those of
+    an active issue or of the launch's earlier issues. previous holds the latter, or is None for a single issue.
+    state(ref) returns the state of an issue that bodies does not list as open.
+    """
+    from autopilot_github import blockers  # It imports this module, so it loads once this module has.
+
+    reasons = []
+    try:
+        reasons += [f"blocked by {'#' * ref.isdigit()}{ref}, which is still open" for ref in blockers(body)
+                    if (ref.isdigit() and int(ref) in bodies) or state(ref) != "CLOSED"]
+    except ValueError as exc:
+        reasons.append(str(exc))
+    if n in active:
+        reasons.append(f"#{n} already has {active[n]}")
+    if not allow_overlap:
+        reasons += active_overlaps(n, body, bodies, active)
+    if not allow_overlap and previous is not None:
+        try:
+            _check_paths(n, body, previous)
+        except ValueError as exc:
+            reasons.append(str(exc))
+    return reasons
+
+
 def _changed_paths(wt: Path, run: Run, *revisions: str) -> list[str]:
     diff = run(["git", "diff", *revisions, "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "--"],
                cwd=wt, check=True, text=False)
@@ -445,7 +500,8 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     parser.add_argument("--pstack", type=int, action="append", default=[], help="issue that starts with poteto-mode")
     parser.add_argument("--base", default="main", help="branch to start from and to open the PR against")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--allow-overlap", action="store_true", help="skip the parallel allowed-paths check")
+    parser.add_argument("--allow-overlap", action="store_true",
+                        help="skip the Allowed paths checks against the launch's other issues and active work")
     parser.add_argument("--fast", action="store_true", help="run Codex workers in fast mode (Codex engine only)")
     args = parser.parse_args(argv)
     try:
@@ -477,17 +533,38 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
         except HomeNotReady as exc:
             print(exc, file=sys.stderr)
             return 1
+    from issue_check import active_work  # It imports this module, so it loads once this module has.
+
     issues = {}
-    if len(args.issues) > 1 and not args.allow_overlap:
-        previous: list[tuple[int, str]] = []
+    for n in args.issues:
+        try:
+            issues[n] = _read_issue(n, repo, run)
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            print(_failure(n, exc))
+            return 1
+    try:
+        bodies, active = active_work(remote, run_command)  # gh commands that name their --repo
+    except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
         for n in args.issues:
-            try:
-                issue = issues[n] = _read_issue(n, repo, run)
-                if issue["state"] == "OPEN":
-                    _check_paths(n, issue["body"], previous)
-            except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
-                print(_failure(n, exc))
-                return 1
+            print(_failure(n, exc))
+        return 1
+
+    def state(ref: str) -> str:
+        return json.loads(run(["gh", "issue", "view", ref, "--json", "state"], cwd=repo, check=True).stdout)["state"]
+
+    # Refuse the whole launch if one issue collides, and name every refused issue. A dry run refuses the same.
+    previous: list[tuple[int, str]] | None = [] if len(args.issues) > 1 else None
+    refused = []
+    for n, issue in issues.items():
+        try:
+            if issue["state"] == "OPEN":
+                refused += [f"#{n}: failed: {reason}" for reason in _refusals(
+                    n, issue["body"], bodies, active, state, previous, allow_overlap=args.allow_overlap)]
+        except (subprocess.SubprocessError, OSError, KeyError, ValueError) as exc:
+            refused.append(_failure(n, exc))
+    if refused:
+        print("\n".join(refused))
+        return 1
 
     start_point = args.base
     if not args.dry_run:
