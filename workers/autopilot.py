@@ -21,7 +21,7 @@ from autopilot_ci import ci_state
 from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
                               remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
-from autopilot_merge import MERGE_WAIT_S
+from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
 import run_workers as launcher
@@ -208,8 +208,16 @@ class Queue:
                 job.checks = job.head_checks(pr)
                 job.action, reason = ci_state(job.checks)
                 if resume and (behind or job.action == "review"):
-                    job.action, reason = "merge", f"kept approval of {job.approved}; " + (
-                        "behind main" if behind else reason)
+                    # merge_pr refuses a required check that ended without success, such as a skipped one, until
+                    # the owner reruns it. A head that the approval does not cover is reviewed only once that check
+                    # passed. An update of a branch that is behind runs it again.
+                    if not behind and not succeeded(job.checks, job.required_check):
+                        ended = unsuccessful(job.checks, job.required_check)
+                        job.action, reason = "wait", f"kept approval of {job.approved}; {job.required_check} " + (
+                            f"finished with {', '.join(ended)}" if ended else "has not reported")
+                    else:
+                        job.action, reason = "merge", f"kept approval of {job.approved}; " + (
+                            "behind main" if behind else reason)
                 if job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
