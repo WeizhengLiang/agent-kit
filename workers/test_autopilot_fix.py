@@ -1,5 +1,6 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from test_autopilot import (SECOND_COMMIT, check, claude_world, labels, ready_cl
                             runner_hubs, world)
 from test_autopilot import issue as make_issue
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
-from test_setup_claude_home import held_slots
+from test_setup_claude_home import held_slots, undenied_store_outside_the_root
 
 
 @pytest.mark.parametrize("kind", ["changes", "ci", "conflict"])
@@ -291,6 +292,39 @@ def test_claude_worker_runs_in_a_temp_folder_of_its_own(claude_world, monkeypatc
     monkeypatch.setattr(subprocess, "run", run)
     assert claude_world.execute() == 0
     assert len(folders) == 1 and not folders[0].exists()
+
+
+@pytest.mark.parametrize("action", ["launch", "fix"])
+def test_claude_worker_never_runs_where_git_names_a_store_that_the_home_does_not_deny(claude_world, monkeypatch,
+                                                                                     tmp_path, action):
+    if action == "launch":
+        claude_world.prs = []
+    else:
+        claude_world.checks = [check(conclusion="failure")]
+    store = tmp_path / "product credentials"
+    folders = undenied_store_outside_the_root(claude_world.claude_home, monkeypatch, store)
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["git", "worktree", "remove"]:  # which the world does not emulate
+            claude_world.calls.append(cmd)
+            shutil.rmtree(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return claude_world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert claude_world.execute() == 1
+    stops = [r[3] for r in claude_world.rows() if r[2] == "stop"]
+    assert stops and all(f"names credential stores that the worker Claude home does not deny: ['{store}']" in stop
+                         for stop in stops)
+    assert not claude_world.prompts and claude_world.slots == []
+    [wt] = set(folders)
+    if action == "launch":
+        assert wt.name == "1-task-1" and not wt.exists()
+        assert claude_world.has("git", "worktree", "remove", "--force", str(wt))
+        assert claude_world.has("git", "branch", "-D", "1-task-1")
+    else:
+        assert wt.name == "worktree" and wt.parent.name.startswith("item-")
+        assert not any(label.startswith("autopilot-fix") for label in ap.tags(claude_world.prs[0]))
+    assert held_slots(claude_world.claude_home) == 0
 
 
 def test_fix_releases_its_slot_when_the_engine_exits(claude_world, monkeypatch):

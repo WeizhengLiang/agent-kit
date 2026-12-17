@@ -46,15 +46,19 @@ LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty
 AUTH_OVERRIDES = re.compile(r"ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE\w*(TOKEN|KEY|OAUTH|AUTH|CREDS)")
 # The only launcher variables that a worker run gets. Any other one can carry a credential: Git settings such as
 # an http.extraHeader in GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> or in GIT_CONFIG_PARAMETERS,
-# the SSH agent's socket, a token, or another login or provider for Claude Code.
-PASSED = re.compile(r"HOME|USER|LOGNAME|SHELL|PATH|TMPDIR|TERM|LANG|LC_[A-Z]+|TZ"
-                    r"|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|UV_CACHE_DIR")
+# the SSH agent's socket, a token, or another login or provider for Claude Code. The LC_ names are the locale
+# categories, so a launcher variable such as LC_TOKEN stays out.
+PASSED = re.compile(r"HOME|USER|LOGNAME|SHELL|PATH|TMPDIR|TERM|LANG|TZ|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|UV_CACHE_DIR"
+                    r"|LC_(ALL|COLLATE|CTYPE|MESSAGES|MONETARY|NUMERIC|TIME"
+                    r"|ADDRESS|IDENTIFICATION|MEASUREMENT|NAME|PAPER|TELEPHONE)")
 HOME_VARS = ("CLAUDE_CONFIG_DIR", "CMUX_CLAUDE_HOOKS_DISABLED")  # what environ() sets
 # Credential stores under ~ that a worker must not read. The login keychain holds the gh token.
 SECRET_DIRS = (".ssh", ".config/gh", "Library/Keychains", *stack_home.PERSONAL_HOMES)
 SECRET_FILES = (".git-credentials", ".config/git/credentials", ".netrc", ".claude.json")
-# A credential helper value that the shell would change, other than a leading ~, or split other than at spaces.
-SHELL_SYNTAX = re.compile(r"""['"\\$`;|&<>(){}\[\]*?#\n]""")
+# A word of a credential helper command that the shell passes on once it removes quotes and backslashes: characters
+# that are never shell syntax, backslash escapes, single quotes, and double quotes without $, ` or \ in them.
+SHELL_WORD = re.compile(r"""(?:[\w@%+=:,./~-]|\\.|'[^']*'|"[^"$`\\]*")+""")
+QUOTED = re.compile(r"""\\(.)|'([^']*)'|"([^"]*)"|([^\\'"])""", re.DOTALL)
 SANDBOX = {
     "enabled": True,
     "failIfUnavailable": True,
@@ -85,53 +89,82 @@ def environ(home: Path) -> dict[str, str]:
     return env | {"CLAUDE_CONFIG_DIR": str(home), "CMUX_CLAUDE_HOOKS_DISABLED": "1"}
 
 
+def passed_environ() -> dict[str, str]:
+    """The launcher variables that a worker run keeps. AUTH_OVERRIDES matches none of them."""
+    return {key: value for key, value in os.environ.items() if PASSED.fullmatch(key)}
+
+
 def run_environ(home: Path) -> dict[str, str]:
     """The environment of a worker run in the home: only the PASSED launcher variables and those environ() sets."""
-    return {key: value for key, value in environ(home).items() if PASSED.fullmatch(key) or key in HOME_VARS}
+    own = environ(home)
+    return passed_environ() | {key: own[key] for key in HOME_VARS}
 
 
-def git_config(deadline: float = math.inf) -> str:
-    """git's settings outside any repository, as `git config --null --list` prints them.
+def git_config(folder: str | Path = "/", env: dict[str, str] | None = None, deadline: float = math.inf) -> str:
+    """git's settings in folder, with env or else the launcher's environment, as `git config --null --list` prints them.
 
-    They come from the system and global files, the files those include, and the launcher's environment.
+    Outside a repository they come from the system and global files, the files those include, and the environment.
+    In a repository git adds the repository's own settings and the files that its conditional includes name.
     """
     try:
-        listing = subprocess.run(["git", "config", "--null", "--list"], cwd="/", capture_output=True, check=True,
-                                 timeout=stack_home.budget(deadline))
+        listing = subprocess.run(["git", "config", "--null", "--list"], cwd=folder, env=env, capture_output=True,
+                                 check=True, timeout=stack_home.budget(deadline))
     except (OSError, subprocess.SubprocessError) as exc:
         stderr = os.fsdecode(getattr(exc, "stderr", None) or b"").strip()
         raise ValueError(f"cannot read git's settings: {stderr or exc}") from exc
     return os.fsdecode(listing.stdout)
 
 
-def store_file(helper: str) -> str | None:
+def shell_words(command: str) -> list[tuple[str, str]] | None:
+    """Each word of command, as written and as the shell passes it on.
+
+    None when the shell would do more than split the command at spaces and tabs and remove quotes and backslashes:
+    expand a variable, run another command, redirect, match file names and the like.
+    """
+    if "\n" in command or SHELL_WORD.sub("", command).strip(" \t"):
+        return None
+    return [(raw, "".join(next(part for part in match.groups() if part is not None) for match in QUOTED.finditer(raw)))
+            for raw in SHELL_WORD.findall(command)]
+
+
+def store_file(helper: str, aliases: set[str] = frozenset()) -> str | None:
     """The absolute path of the file that this credential helper value keeps logins in.
 
     None for a helper other than git's store, and for a store without --file, which uses the default files.
     git runs `git credential-<helper>`, the helper itself when it is an absolute path, or the command after a "!",
-    through the shell, which expands a ~ that starts a word. Raise ValueError when the file cannot be told.
+    through the shell. Raise ValueError when the shell would do more than remove quotes and backslashes and expand a
+    ~ that starts a word, when the helper runs one of git's aliases, or when the store's file cannot be told.
     """
     command = helper[1:] if helper.startswith("!") else helper if helper.startswith("/") else f"git credential-{helper}"
-    words = command.split()
-    if not any(word == "credential-store" or Path(word).name == "git-credential-store" for word in words):
-        return None
-    unclear = ValueError(f"credential helper {helper!r}: cannot tell which file it stores logins in. "
-                         "Name the file as store --file <absolute path>, without quotes or other shell syntax")
-    if SHELL_SYNTAX.search(command):
+    unclear = ValueError(f"credential helper {helper!r}: cannot tell which file, if any, it stores logins in. "
+                         "Write a store as store --file <absolute path>, and any helper as one command "
+                         "without git aliases or shell syntax other than quotes")
+    words = shell_words(command)
+    if words is None:
         raise unclear
-    if Path(words[0]).name == "git-credential-store":
+    values = [value for _, value in words]
+    program = values[0] if values and "=" not in values[0] else ""  # a word with = can set a variable
+    if Path(program).name == "git" and aliases & {value.lower() for value in values[1:]}:
+        raise unclear  # an alias can run the store, or any other command
+    if not any("credential-store" in value for value in values):
+        return None
+    if Path(program).name == "git-credential-store":
         args = words[1:]
-    elif Path(words[0]).name == "git" and words[1:2] == ["credential-store"]:
+    elif Path(program).name == "git" and values[1:2] == ["credential-store"]:
         args = words[2:]
     else:
         raise unclear
     path = None
     while args:
-        arg = args.pop(0)
-        if arg == "--file" and args:
-            path = os.path.expanduser(args.pop(0))
-        elif arg.startswith("--file="):  # the shell leaves a ~ after = as it is
-            path = arg.removeprefix("--file=")
+        _, value = args.pop(0)
+        if value == "--file" and args:
+            raw, path = args.pop(0)
+            if raw.startswith("~"):  # the shell expands a ~ alone or before a / at the start of a word
+                if raw != "~" and not raw.startswith("~/"):
+                    raise unclear
+                path = os.path.expanduser(path)
+        elif value.startswith("--file="):  # the shell leaves a ~ after = as it is
+            path = value.removeprefix("--file=")
         else:
             raise unclear
     if path is not None and not os.path.isabs(path):  # relative to the repository that git runs in
@@ -139,14 +172,43 @@ def store_file(helper: str) -> str | None:
     return path
 
 
-def credential_stores(deadline: float = math.inf) -> list[str]:
-    """The files of the stores that git's credential helpers name, for github.com or any other host."""
+def credential_stores(folder: str | Path = "/", deadline: float = math.inf) -> list[str]:
+    """The files of the stores that git's credential helpers name in folder, for github.com or any other host.
+
+    Both the launcher's git and a worker run's git count. A worker run's git lacks the launcher's other variables,
+    such as GIT_CONFIG_GLOBAL, so it can read other files.
+    """
     files = []
-    for entry in git_config(deadline).split("\0"):
-        key, _, value = entry.partition("\n")
-        if key.startswith("credential.") and key.endswith(".helper") and (path := store_file(value)):
-            files.append(path)
+    for env in (None, passed_environ()):
+        entries = [entry.partition("\n")[::2] for entry in git_config(folder, env, deadline).split("\0")]
+        aliases = {key.removeprefix("alias.") for key, _ in entries if key.startswith("alias.")}
+        files += [path for key, value in entries
+                  if key.startswith("credential.") and key.endswith(".helper") and (path := store_file(value, aliases))]
     return list(dict.fromkeys(files))
+
+
+def rooted(path: str) -> str:
+    """The absolute path as the target of a Read rule, which starts it with //."""
+    return f"/{Path(path).expanduser().absolute()}"
+
+
+def require_denied_stores(folder: Path, *, deadline: float = math.inf) -> None:
+    """Refuse a worker run in folder when git there names a credential store that the worker home does not deny.
+
+    The home's settings deny the stores that git names outside any repository. In folder git also reads the
+    repository's own settings and the files that its conditional includes name, such as includeIf "gitdir:…" or
+    "onbranch:…". A linked worktree has its own branch and git folder, so they can differ from the checkout's.
+    """
+    try:
+        settings = json.loads((worker_home() / "settings.json").read_text(encoding="utf-8"))
+        denied = set(settings["permissions"]["deny"])
+        readable = [store for store in credential_stores(folder, deadline) if f"Read({rooted(store)})" not in denied]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise HomeNotReady(f"cannot check git's credential stores in {folder}: {exc}\n{setup_command()}") from exc
+    if readable:
+        raise HomeNotReady(f"git in {folder} names credential stores that the worker Claude home does not deny: "
+                           f"{readable}. Name them in git's global settings and run setup again, or remove them.\n"
+                           f"{setup_command()}")
 
 
 def guard_denies() -> list[str]:
@@ -162,12 +224,10 @@ def read_denies(stack: dict, deadline: float = math.inf) -> list[str]:
 
     git and gh look for their stores under XDG_CONFIG_HOME and GH_CONFIG_DIR when the launcher sets them, and
     git's store helper keeps logins in the file that its --file names. So a home set up under other values or
-    other git settings fails the readiness check.
+    other git settings fails the readiness check. require_denied_stores() checks a run's folder.
     """
     folders = [f"~/{name}" for name in SECRET_DIRS]
     files = [f"~/{name}" for name in SECRET_FILES]
-    def rooted(value: str) -> str:
-        return f"/{Path(value).expanduser().absolute()}"
     if config := os.environ.get("XDG_CONFIG_HOME"):
         folders.append(f"{rooted(config)}/gh")
         files.append(f"{rooted(config)}/git/credentials")
@@ -175,7 +235,7 @@ def read_denies(stack: dict, deadline: float = math.inf) -> list[str]:
         folders.append(rooted(gh))
     if "worker_codex_home" in stack:
         folders.append(f"/{stack_home.worker_home(stack)}")
-    files += [rooted(store) for store in credential_stores(deadline)]
+    files += [rooted(store) for store in credential_stores(deadline=deadline)]
     return [f"Read({folder}/**)" for folder in folders] + [f"Read({name})" for name in files]
 
 
@@ -301,8 +361,12 @@ def login_command(home: Path) -> str:
     return f"CLAUDE_CONFIG_DIR={shlex.quote(str(home))} claude auth login"
 
 
+def setup_command() -> str:
+    return f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_claude_home.py"
+
+
 def require_ready_home(*, deadline: float = math.inf) -> Path:
-    setup = f"cd {shlex.quote(str(KIT))} && uv run python workers/setup_claude_home.py"
+    setup = setup_command()
     try:
         stack = stack_home.load_stack()
         home = worker_home(stack)

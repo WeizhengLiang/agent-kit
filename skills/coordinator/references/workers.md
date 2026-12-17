@@ -61,9 +61,10 @@ The model rule comes from `templates/claude-workers/pstack-models.md`.
 Setup writes the whole `settings.json`. The readiness check refuses any other key, such as `env` or `hooks`.
 Setup also refuses a home whose plugin folders link out of it.
 The home must use its own claude.ai login. The kit removes API keys and other login overrides from every claude command.
-A worker run gets only these launcher variables: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`, `TERM`, `LANG`, `LC_*`, `TZ`,
-the `XDG_*_HOME` folders and `UV_CACHE_DIR`. Any other variable can carry a credential, for example Git settings such as
-an `http.extraHeader` in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`, `SSH_AUTH_SOCK` or a token.
+A worker run gets only these launcher variables: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TMPDIR`, `TERM`, `LANG`, `TZ`,
+the locale categories such as `LC_ALL` and `LC_CTYPE`, the `XDG_*_HOME` folders and `UV_CACHE_DIR`.
+Any other variable can carry a credential, for example Git settings such as an `http.extraHeader` in `GIT_CONFIG_COUNT`
+or `GIT_CONFIG_PARAMETERS`, `SSH_AUTH_SOCK`, a token, or another `LC_` name such as `LC_TOKEN`.
 A build tool that needs another variable gets no value for it. Setup and readiness commands keep the launcher's other variables.
 Each run sets `CMUX_CLAUDE_HOOKS_DISABLED=1`, so cmux adds no notification hooks to worker runs.
 The settings run Bash in the sandbox with network access and without permission prompts.
@@ -85,11 +86,17 @@ They also deny reads of credential stores to Bash and to Claude's file tools:
 (`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
 When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
 They also cover each file that a git `store` credential helper names with `--file`, for any host.
-Setup and the readiness check read git's settings outside any repository: the system and global files, the files they include and the launcher's environment.
-A repository's own `.git/config` is not read.
+Setup and the readiness check read git's settings outside any repository: the system and global files, the files they include and the environment.
+They read them with the launcher's environment and with a worker run's, which lacks variables such as `GIT_CONFIG_GLOBAL`.
 The readiness check refuses a home set up before git named another store, and lists the missing deny rules.
-It also refuses a store whose file it cannot tell, such as a relative path, `--file=~/…`, quotes or other shell syntax.
-Write such a helper as `store --file <absolute path>`.
+git runs a helper through the shell, so the check removes quotes and backslashes and expands a `~` that starts a word.
+It refuses a helper when the shell would do more, for example expand `$HOME` or run a function, and a helper that runs a git alias.
+It also refuses a store whose file is a relative path or `--file=~/…`. Write a store as `store --file <absolute path>`.
+Before each Claude run, the launcher and autopilot read git's settings in the run's folder as well.
+There git adds the repository's `.git/config` and the files that conditional includes such as `includeIf "gitdir:…"` or `"onbranch:…"` name.
+A linked worktree can match other includes than its checkout.
+When the folder names a store that the home does not deny, the run stops with a message. A launch removes the worktree that it made.
+Name such a store in git's global settings and run setup again, or remove it.
 Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
 The keychain rule matters because `gh` keeps its token there.
 Each Claude run loads only the home's settings (`--setting-sources user`).

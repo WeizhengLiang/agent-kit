@@ -76,6 +76,7 @@ class FixSteps:
         with ExitStack() as slot:
             fds = slot.enter_context(engine.slot())
             env = slot.enter_context(launcher.run_env(scratch / "gh", self.engine))  # the home can change meanwhile
+            engine.folder_ready(wt)  # before the round, so a refusal costs no fix attempt
             with self.fix_round() as label:
                 output = scratch / "fix.jsonl"
                 try:

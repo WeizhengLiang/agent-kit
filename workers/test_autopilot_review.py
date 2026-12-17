@@ -10,9 +10,10 @@ import pytest
 import autopilot as ap
 import autopilot_review
 import run_workers
+import setup_claude_home
 from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
-from test_setup_claude_home import held_slots, local_claude_runs
+from test_setup_claude_home import held_slots, local_claude_runs, undenied_store_outside_the_root
 
 REAL_RUN = subprocess.run
 
@@ -322,6 +323,20 @@ def test_claude_review_frees_its_slot_before_it_reads_or_records_the_verdict(cla
     assert ap.tags(claude_world.prs[0]) == {"autopilot-invalid-review-1", "autopilot-invalid-review-2", "needs-owner"}
     assert claude_world.label_slots == [0, 0, 0]
     assert parsed == ([0, 0] if failure == "invalid-verdict" else [])
+
+
+def test_claude_review_never_runs_where_git_names_a_store_that_the_home_does_not_deny(world, monkeypatch, tmp_path):
+    """The review's checkout can match a conditional include in git's global settings, such as includeIf "gitdir:…"."""
+    store = tmp_path / "product credentials"
+    folders = undenied_store_outside_the_root(setup_claude_home.worker_home(), monkeypatch, store)
+    assert world.execute("--reviewer", "claude") == 1
+    [wt] = set(folders)
+    assert wt.name == "worktree" and wt.parent.name.startswith("item-")
+    stops = [r[3] for r in world.rows() if r[2] == "stop"]
+    assert stops and all(f"names credential stores that the worker Claude home does not deny: ['{store}']" in stop
+                         for stop in stops)
+    assert not any(c[0] == "claude" for c in world.calls) and not world.has("gh", "pr", "merge")
+    assert not any(label.startswith("autopilot-invalid-review") for label in ap.tags(world.prs[0]))
 
 
 def test_claude_review_runs_in_a_temp_folder_of_its_own(world, monkeypatch):

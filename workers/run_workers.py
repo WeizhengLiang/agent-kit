@@ -148,16 +148,19 @@ class Engine:
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
     queued: bool  # a launch can wait for its slot, so it reads the issue again before it creates the worktree
     scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # variables of a run's own temp folder
+    # Raises HomeNotReady when git in the run's folder names a credential store that the home lets the run read.
+    folder_ready: Callable[[Path], None]
     command: Callable[[Path, Path, str], list[str]]  # (worktree, result, uv cache) -> argv
     json: bool  # prints stream-json events on stdout
 
 
 ENGINES = {
     "claude": Engine("claude-code", "claude -p", claude_environ, "/pstack:poteto-mode\n\n",
-                     claude_home.require_ready_home, claude_home.slot, True, claude_tmp, claude_cmd, json=True),
+                     claude_home.require_ready_home, claude_home.slot, True, claude_tmp,
+                     claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
                     codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
-                    codex_cmd, json=False),
+                    lambda folder: None, codex_cmd, json=False),
 }
 
 
@@ -425,6 +428,13 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
             _check_unchanged(n, issue, repo, run)
         logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
+        try:
+            # git in the worktree reads the repository's settings and the conditional includes that match the worktree.
+            spec.folder_ready(wt)
+        except HomeNotReady:  # a failed removal must not hide the refusal, which stops autopilot
+            run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, check=False)
+            run(["git", "branch", "-D", branch], cwd=repo, check=False)
+            raise
         text = brief(n, issue["title"], issue["body"], pstack, engine)
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,

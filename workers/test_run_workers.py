@@ -24,7 +24,7 @@ import run_workers  # noqa: E402
 import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
 from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
-                                    ready_claude_home)
+                                    ready_claude_home, synthetic_git_only, undenied_store_outside_the_root)
 from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, ready_worker_home, refresh_command,
                                    write_models_cache)
 
@@ -823,6 +823,10 @@ def test_git_settings_in_the_launcher_environment_never_reach_a_claude_worker(tm
                                                                               ready_claude_home):
     """Git reads settings from GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, and from
     GIT_CONFIG_PARAMETERS. An http.extraHeader there would give the worker the launcher's GitHub login."""
+    synthetic_git_only(tmp_path / "launcher home", monkeypatch)
+    policy = setup_claude_home.policy(setup_codex_home.load_stack())
+    (ready_claude_home / "settings.json").write_text(json.dumps(policy))  # setup ran in this environment
+    assert extra_headers(os.environ, tmp_path) == []
     for key, value in CREDENTIAL_VARS.items():
         monkeypatch.setenv(key, value)
     assert len(extra_headers(os.environ, tmp_path)) == 2
@@ -838,6 +842,26 @@ def test_git_settings_in_the_launcher_environment_never_reach_a_claude_worker(tm
     [env] = workers
     assert extra_headers(env, tmp_path) == []
     assert not CREDENTIAL_VARS.keys() & env.keys() and not any(key.startswith("GIT_") for key in env)
+
+
+def test_claude_launch_removes_a_worktree_whose_git_settings_name_an_undenied_store(tmp_path, monkeypatch, capsys,
+                                                                                     ready_claude_home):
+    """The repository's settings, or a file that a conditional include adds for the worktree, can name a store
+    that git's settings outside any repository do not name, so the home does not deny it."""
+    wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
+    store = tmp_path / "product credentials"
+    checked = undenied_store_outside_the_root(ready_claude_home, monkeypatch, store)
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 1
+    out = capsys.readouterr().out
+    assert f"#1: failed: git in {wt} names credential stores that the worker Claude home does not deny: " in out
+    assert f"['{store}']" in out and "workers/setup_claude_home.py" in out
+    assert set(checked) == {wt}
+    added = calls.index(["git", "worktree", "add", "-q", "-b", "1-replay-a-hand-pokerkit", str(wt), SHA])
+    assert calls[added + 1:] == [["git", "worktree", "remove", "--force", str(wt)],
+                                 ["git", "branch", "-D", "1-replay-a-hand-pokerkit"]]
+    assert held_slots(ready_claude_home) == 0
 
 
 def test_each_claude_run_has_its_own_temp_folder_until_it_ends(tmp_path, monkeypatch, ready_claude_home):

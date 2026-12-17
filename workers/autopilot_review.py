@@ -117,6 +117,7 @@ class ReviewStep:
             fds = slot.enter_context(launcher.ENGINES[self.reviewer].slot())
             # The home and the PR can change while the review waits for a slot.
             env = slot.enter_context(launcher.run_env(scratch / "gh", self.reviewer))
+            launcher.ENGINES[self.reviewer].folder_ready(wt)
             _, current = self.live()
             if INVALID_REVIEW_LABELS[-1] in tags(current):
                 raise Stale("two invalid reviews already recorded")
