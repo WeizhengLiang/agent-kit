@@ -110,6 +110,43 @@ def test_kept_approval_of_a_behind_head_with_a_skipped_and_a_pending_required_ch
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
+@pytest.mark.parametrize("change", ["rerun", "late-report"])
+def test_kept_approval_reviews_an_uncovered_head_only_once_its_required_check_passes(world, monkeypatch, change):
+    """GitHub skipped the approved head's required check, so the merge stopped. Then the author pushed beyond the
+    review. The required check on the pushed head was rerun while the job compared it with the approved head, or
+    reported after an optional check had passed."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    lint, passed = check(head=SECOND_COMMIT, name="lint"), check(head=SECOND_COMMIT, name=REQUIRED)
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.advance_head(SECOND_COMMIT)
+        world.unreviewed = [b"src/extra"]
+        world.checks = [lint, passed] if change == "rerun" else [lint]
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    reruns, reviews = [], []
+    def run(cmd, **kw):
+        if world.clock >= 30 and pull["headRefOid"] == SECOND_COMMIT:
+            world.checks = [lint, passed]
+        if change == "rerun" and cmd[:2] == ["git", "clone"] and pull["headRefOid"] == SECOND_COMMIT and not reruns:
+            reruns.append(world.clock)  # the queue saw the check pass, and the owner reran it
+            world.checks = [lint, dict(passed, status="in_progress", conclusion=None)]
+        if cmd[0] == "codex":
+            reviews.append((world.clock, [dict(c) for c in world.checks]))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert len(reviews) == 2 and reviews[1][0] >= 30 and passed in reviews[1][1]
+    assert any(r[2] == "unreviewed" and "src/extra" in r[3] for r in rows)
+    assert any(r[2] == "wait" and f"{REQUIRED} has not reported" in r[3] for r in rows) == (change == "late-report")
+    assert not any(r[2] == "failure" for r in rows)
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
+
+
 def test_kept_approval_of_an_uncovered_head_waits_for_its_update_and_checks(world):
     """After the review, the author pushed beyond it and main moved. The pushed head's checks failed."""
     pull = world.prs[0]

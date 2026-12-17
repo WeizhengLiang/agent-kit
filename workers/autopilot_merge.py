@@ -32,6 +32,17 @@ def run_seconds(check):
         return 0
 
 
+def unsuccessful(checks, name):
+    """List the conclusions other than success of check name's runs that ended. merge_pr refuses each of them."""
+    return sorted({c["conclusion"] for c in checks if c["name"] == name and c["status"] == "completed"} - {"success"})
+
+
+def succeeded(checks, name):
+    """Report whether check name ran and each of its runs succeeded, as merge_pr requires."""
+    runs = [c for c in checks if c["name"] == name]
+    return bool(runs) and all(c["status"] == "completed" and c["conclusion"] == "success" for c in runs)
+
+
 def comparison_timed_out(exc):
     """Report whether exc stopped a comparison of a PR head with the approved head for lack of time.
 
@@ -47,6 +58,17 @@ class MergeStep:
         """Read main's tip from origin. GitHub can show a move of main late in a PR's base and merge state."""
         tip = run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], cwd=self.repo).stdout
         return tip.split()[0]
+
+    def contains(self, wt, head, tip):
+        """Report whether head has main's tip, fetching either commit that the clone lacks."""
+        missing = [sha for sha in (head, tip)
+                   if run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=wt, check=False).returncode]
+        if missing:
+            run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", *missing], cwd=wt)
+        ancestry = run(["git", "merge-base", "--is-ancestor", tip, head], cwd=wt, check=False)
+        if ancestry.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(ancestry.returncode, ancestry.args, ancestry.stdout, ancestry.stderr)
+        return not ancestry.returncode
 
     def approval_covers(self, wt, head):
         """Report whether the kept approval covers head: head may add only main's content to it.
@@ -95,12 +117,12 @@ class MergeStep:
             try:
                 result = subprocess.run(cmd, **kw)
             except subprocess.CalledProcessError as exc:
-                # Strict branch protection refuses a head that main moves past just before or during the command.
-                # GitHub can show that move late, or show main's new tip as the base before it shows BEHIND.
+                # Strict branch protection refuses a head that main moved past at any time since the update, which
+                # on a fork can be before the review ended. GitHub can show that move late, even after it shows
+                # main's new tip as the base, so ask Git whether the head has main's tip.
                 _, after = self.live(check_revisions=False)
-                tip = self.main_tip()
-                if (after["headRefOid"], after["baseRefOid"]) != (head, before["baseRefOid"]) or (
-                        after["mergeStateStatus"] in MOVED) or tip != after["baseRefOid"] or tip != tried_tip:
+                if after["headRefOid"] != head or after["mergeStateStatus"] in MOVED or (
+                        not self.contains(wt, head, self.main_tip())):
                     raise merge_pr.Moved(f"main moved while GitHub merged {head}: {detail(exc)}") from exc
                 raise
             merged.append(head)
@@ -116,9 +138,6 @@ class MergeStep:
         wait = max(self.merge_wait, CHECK_RUNS * max(durations, default=0))
         deadline = monotonic() + wait
         while True:
-            # Main's tip before this try, which checked_run reads. A refused merge after main moved since then
-            # counts as a move of main, even when GitHub already shows the new base in both of its reads.
-            tried_tip = self.main_tip()
             # GitHub can report a clean state for a while after main moves. gh compares the branches itself.
             if not self.pr["isCrossRepository"] and not self.update_branch():
                 raise Stale("branch conflicts with main")
@@ -137,10 +156,16 @@ class MergeStep:
             except merge_pr.Unreviewed as exc:
                 # merge_pr compares with the base that GitHub shows. Check main's tip before a second review.
                 _, current = self.live(check_revisions=False)
-                if not self.approval_covers(wt, current["headRefOid"]):
+                head = current["headRefOid"]
+                if not self.approval_covers(wt, head):
                     self.approved = ""
                     raise Stale(str(exc)) from exc  # the next poll reviews the new head
-                self.record("moved", f"{exc}; against main's tip the approval covers {current['headRefOid']}")
+                # merge_pr refused before it read the checks. Leave a head whose required check ended without
+                # success to the queue, which fixes a failed check and waits for the owner to rerun a skipped one.
+                self.pr["headRefOid"] = head  # head_checks reads the job's head
+                if ended := unsuccessful(self.head_checks(current), check):
+                    raise Stale(f"{check} on {head} finished with {', '.join(ended)}") from exc
+                self.record("moved", f"{exc}; against main's tip the approval covers {head}")
                 moved = exc
             except merge_pr.CheckFailed as exc:
                 raise Stale(str(exc)) from exc  # the next poll fixes a failed check, or waits on a skipped one

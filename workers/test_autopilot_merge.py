@@ -351,6 +351,60 @@ def test_merge_refused_as_main_moves_is_not_a_failure(world, monkeypatch, shown)
     assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
+def test_fork_refused_after_main_moved_during_review_is_not_a_failure(world, monkeypatch):
+    """Another PR merged while the review ran. GitHub showed main's new tip as the fork's base, but kept it CLEAN
+    until well after strict branch protection refused the approved head. Only the fork's owner updates its branch."""
+    pull = world.prs[0]
+    pull["isCrossRepository"] = True
+    def advance_main():
+        if MAIN not in world.mains:
+            world.mains.append(MAIN)
+            pull["baseRefOid"] = MAIN
+    world.after_review = advance_main
+    refused = []
+    def run(cmd, **kw):
+        if refused and world.clock >= refused[0] + 5:
+            pull["mergeStateStatus"] = "BEHIND"
+        if cmd[:3] == ["gh", "pr", "merge"] and world.merged.get(cmd[-1], BASE) != world.main_tip():
+            refused.append(world.clock)
+            raise subprocess.CalledProcessError(1, cmd, stderr="Head branch is out of date.")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert len(refused) >= 3 and not any(r[2] == "failure" for r in rows)
+    assert sum(r[2] == "skip" and "only the fork's owner updates" in r[3] for r in rows) == len(refused)
+    assert "needs-owner" in ap.tags(pull) and not world.has("gh", "pr", "update-branch")
+    assert len(world.prompts) == 1 and pull["state"] == "OPEN"
+
+
+def test_skipped_check_on_a_covered_update_stops_merge_tries_while_github_shows_the_old_base(world, monkeypatch):
+    """The approved head fell behind, and its update brought only main's content. GitHub skipped the required check
+    on the update and showed main's tip as the PR's base late, so merge_pr found main's changes unreviewed before it
+    read the checks. Only the owner's rerun lets the approval merge."""
+    pull = world.prs[0]
+    world.base_lag = 50
+    behind_after_review(world, base=BASE)
+    skipped = []
+    def run(cmd, **kw):
+        if skipped and world.clock >= 80:  # the owner reruns the required check
+            world.checks = [check(head=COMMIT, name="lint"), check(head=COMMIT, name=REQUIRED)]
+        result = world.run(cmd, **kw)
+        if cmd[:3] == ["gh", "pr", "update-branch"] and not skipped:
+            skipped.append(world.clock)
+            world.checks = [check(head=COMMIT, name="lint"), check(head=COMMIT, name=REQUIRED, conclusion="skipped")]
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = world.rows()
+    # The merge try after the update, and the try after the rerun. The polls in between only wait.
+    assert sum(c[-1] == "headRefOid,baseRefName,baseRefOid" for c in world.calls) == 2
+    assert any(r[2] == "skip" and f"{REQUIRED} on {COMMIT} finished with skipped" in r[3] for r in rows)
+    assert any(r[2] == "wait" and f"{REQUIRED} finished with skipped" in r[3] for r in rows)
+    assert not any(r[2] in {"failure", "unreviewed"} for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
 def test_merge_refused_on_an_unmoved_main_is_a_failure(world, monkeypatch):
     """Branch protection refused the merge for another reason. The kept approval retries it without a review."""
     refused = []

@@ -195,6 +195,10 @@ class World:
             elif cmd[1] == "ls-remote":
                 assert cmd[-2:] == ["origin", "refs/heads/main"]
                 out = f"{self.main_tip()}\trefs/heads/main\n"
+            elif cmd[1:3] == ["merge-base", "--is-ancestor"]:
+                tip, head = cmd[3:5]
+                self.main_tip()
+                rc = int(self.mains.index(tip) > self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
             elif cmd[1] == "ls-tree":

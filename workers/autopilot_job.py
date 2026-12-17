@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
 from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
-from autopilot_merge import MERGE_WAIT_S, MergeStep
+from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
 import run_workers as launcher
@@ -145,10 +145,14 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 self.merge(wt)
                 return
             self.approved = ""
-            # Without the approval, the queue updates the branch or waits for its checks before a review.
-            if self.pr["mergeStateStatus"] == "BEHIND" or ci_state(self.checks)[0] != "review":
+            # Without the approval, the queue updates the branch or waits for its checks before a review. The
+            # checks can start again during the checkout and comparison, so read them again.
+            _, current = self.live()
+            checks = self.head_checks(current)
+            if current["mergeStateStatus"] == "BEHIND" or ci_state(checks)[0] != "review" or (
+                    not succeeded(checks, self.required_check)):
                 raise Stale("the next poll reviews the head once it is up to date and its checks pass")
-            self.action = "review"
+            self.checks, self.action = checks, "review"
         if self.action == "review":
             verdict = self.review(wt, scratch)
             if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
