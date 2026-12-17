@@ -31,6 +31,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     required_check: str = ""  # hub.toml's; the queue sets it for PRs
     approved: str = ""  # the approved head. Its approval covers a later head that adds only main's content.
     rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
+    main: str = ""  # main's tip, as checkout() verified it with origin
 
     @property
     def item(self):
@@ -51,10 +52,14 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             fields = ("state", "headRefName", "baseRefName", "isCrossRepository",
                       "isDraft", "closingIssuesReferences")
             if check_revisions:
-                fields += ("headRefOid", "baseRefOid")
+                # After the checkout, origin tells whether main moved. GitHub can show an old base for hours, and
+                # then show main's tip although main stayed put.
+                fields += ("headRefOid",) if self.main else ("headRefOid", "baseRefOid")
             for key in fields:
                 if current[key] != self.pr[key]:
                     raise Stale(f"PR {key} changed")
+            if check_revisions and self.main and (tip := self.origin_main()) != self.main:
+                raise Stale(f"main moved from {self.main} to {tip}")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
             if self.rereview and self.action == "review" and check_revisions:
@@ -78,8 +83,15 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             cwd=self.repo)
         self.record("label", f"{kind}#{item['number']} {name}")
 
+    def origin_main(self):
+        """Read main's tip from origin. If that runs out of time, the next poll reads it again."""
+        try:
+            return self.main_tip()
+        except subprocess.TimeoutExpired as exc:
+            raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
+
     def checkout(self, wt):
-        """Check out the PR head in a clone of main, and return the clone's main commit."""
+        """Check out the PR head in a clone of main, and keep the clone's main for the later revision checks."""
         branch = self.pr["headRefName"]
         # A private clone gives the reviewer a local main at main's tip, independent
         # of the owner's checkout and any worktree already using the PR branch.
@@ -91,14 +103,17 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if head != self.pr["headRefOid"]:
             raise Stale("branch moved before checkout")
         # GitHub can show an old base for hours after main moved, as for a conflicting PR. Ask origin.
-        try:
-            tip = self.main_tip()
-        except subprocess.TimeoutExpired as exc:  # the next poll reads it again
-            raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
-        if tip != main:
+        if (tip := self.origin_main()) != main:
             raise Stale(f"main moved to {tip} during checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
-        return main
+        self.main = main
+
+    def merge(self, wt):
+        # The merge step's rules gate also reads the table at the PR's base. GitHub can show a base from before main
+        # added a table that the PR deletes, and that deletion would merge without the owner. So the gate reads the
+        # main that the checkout verified.
+        self.pr["baseRefOid"] = self.main
+        super().merge(wt)
 
     def escalate(self, rounds):
         issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
@@ -157,10 +172,17 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if self.action == "fix":
             details += self.failure_logs()
         wt = scratch / "worktree"
-        main = self.checkout(wt)
+        self.checkout(wt)
         (scratch / "gh").mkdir()
         if self.action == "merge":  # the queue kept an approval of an earlier head
-            if self.approval_covers(wt, self.pr["headRefOid"]):
+            head, shown = self.pr["headRefOid"], self.pr["baseRefOid"]
+            if self.approval_covers(wt, head):
+                if head != self.approved and shown != self.main:
+                    # merge_pr compares the head with the approved one against the base that GitHub shows. Against
+                    # that older base, main's changes look unreviewed, so the covered head stands in for the approval.
+                    self.record("covered", f"approval of {self.approved} covers {head} against main's tip "
+                                           f"{self.main}; GitHub shows the older base {shown}")
+                    self.approved = head
                 self.merge(wt)
                 return
             # Without the approval, the queue updates the branch and waits for its required check before a review.
@@ -182,7 +204,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)
-        self.fix(wt, scratch, details, merge=main if self.action == "update" else "")
+        self.fix(wt, scratch, details, conflict=self.action == "update")
 
 
 def worker(job, scratch):

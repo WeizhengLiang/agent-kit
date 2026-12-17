@@ -112,38 +112,46 @@ def test_conflict_fix_starts_resolves_and_pushes_while_github_shows_an_old_base(
     assert pull["headRefOid"] == COMMIT and pull["baseRefOid"] == BASE
 
 
-@pytest.mark.parametrize("worker", ["keeps the merge", "merges main again"])
-def test_conflict_fix_publishes_only_its_merge_of_the_main_commit_it_checked_out(world, monkeypatch, worker):
-    """GitHub still shows an older base, and main moves again while the worker resolves the conflicts. The round
-    publishes its merge of the main commit that it checked out. A worker that merges main's new tip instead publishes
-    nothing, as the scope check compares with the round's own merge."""
+@pytest.mark.parametrize("during", ["main moves", "GitHub shows main's tip", "worker merges another commit"])
+def test_conflict_fix_publishes_only_a_merge_of_mains_tip(world, monkeypatch, during):
+    """GitHub still shows an older base of the conflicting PR. While the worker resolves the conflicts with main's tip,
+    another PR merges, GitHub shows that tip as the PR's base at last, or the worker merges another commit. A move of
+    main stops the round, and the next round merges main's new tip. GitHub's late base costs no round."""
     pull = world.prs[0]
     pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
     world.mains.append(MAIN)
-    later = iter(c * 40 for c in "789")
-    merge_heads = []
+    later = "9" * 40
     def resolve():
-        world.mains.append(next(later))  # another PR merges
-        if worker == "merges main again":
-            merge_heads.append(world.main_tip())
+        if len(world.prompts) > 1:
+            return
+        if during == "main moves":
+            world.mains.append(later)  # GitHub keeps showing BASE
+        elif during == "GitHub shows main's tip":
+            pull["baseRefOid"] = MAIN
     world.after_fix = resolve
+    merged = []
     def run(cmd, **kw):
         if cmd[:2] == ["git", "merge"]:
-            merge_heads.append(world.main_tip())  # the clone's main
-        if cmd[:3] == ["git", "rev-parse", "MERGE_HEAD"]:
+            merged.append(cmd[-1])
+        if cmd[:3] == ["git", "rev-parse", "MERGE_HEAD"]:  # the world reads main's tip, which can move after the merge
             world.calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, merge_heads[-1] + "\n", "")
+            # The other commit is the base that GitHub shows.
+            merge_head = BASE if during == "worker merges another commit" else merged[-1]
+            return subprocess.CompletedProcess(cmd, 0, merge_head + "\n", "")
         return world.run(cmd, **kw)
     stop_after_push(world, monkeypatch, run)
     world.execute("--hours", "0.01")
     rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
-    assert [r for r in rows if r[0] == "skip" and "checkout" in r[1]] == []
-    if worker == "keeps the merge":
-        assert merge_heads == [MAIN] and len(world.prompts) == 1
-        assert world.has("git", "push") and pull["headRefOid"] == COMMIT
+    if during == "main moves":  # the resolution of the older main is never pushed
+        assert [r[0] for r in rows] == ["update", "label", "skip", "update", "label", "push"], rows
+        assert rows[2][1] == f"main moved from {MAIN} to {later}"
+        assert merged == [MAIN, later] and rows[-1][1].startswith(f"autopilot-fix-2 {COMMIT},")
+    elif during == "GitHub shows main's tip":
+        assert [r[0] for r in rows] == ["update", "label", "push"], rows
+        assert merged == [MAIN] and rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},")
     else:  # both rounds refuse it, and the PR waits for its owner
         assert [r[1] for r in rows if r[0] == "failure"] == ["merge parent changed"] * 2
-        assert len(world.prompts) == 2 and not world.has("git", "commit") and not world.has("git", "push")
+        assert merged == [MAIN] * 2 and not world.has("git", "commit") and not world.has("git", "push")
         assert "needs-owner" in ap.tags(pull)
 
 
