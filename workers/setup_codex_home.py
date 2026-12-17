@@ -45,6 +45,11 @@ UNSET_KEYS = {
     "sandbox_workspace_write": f"the {PROFILE} permission profile replaces it",
 }
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+# workers/run_workers.py starts each Codex worker with -s workspace-write, so Codex ignores the profile. Until the
+# launcher drops that flag, every worker run gets this warning as developer instructions from the home's config.
+EXPOSURE = ("The sandbox of this Codex run lets commands read credential stores and look up macOS keychain items. "
+            "Never read, list, copy or print {stores}. Never look up keychain items or stored credentials, "
+            "for example with `security`, `gh auth token` or `git credential fill`.")
 
 
 class HomeNotReady(ValueError):
@@ -217,6 +222,17 @@ def worker_permissions(stack: dict, home: Path) -> dict:
     return {"default_permissions": PROFILE, "permissions": {PROFILE: profile}}
 
 
+def worker_instructions(stack: dict) -> dict:
+    """The config.toml key that gives every Codex worker run the EXPOSURE warning as a developer message.
+
+    Codex reviews pass their own developer_instructions, which replace it.
+    """
+    stores = [f"~/{name}" for name in SECRET_PATHS]
+    if "worker_claude_home" in stack:
+        stores.append(str(configured_home(stack, "worker_claude_home")))
+    return {"developer_instructions": EXPOSURE.format(stores=", ".join([*stores, "auth.json in CODEX_HOME"]))}
+
+
 def toml_lines(settings: dict, path: tuple[str, ...] = ()) -> list[str]:
     """TOML for strings, booleans and tables: the values first, then each table under its own header."""
     def key(name: str) -> str:
@@ -252,6 +268,8 @@ def write_config(config: Path, settings: dict) -> None:
         if replaced.isdisjoint(fields) if kept_table is None else kept_table:
             output.append(statement)
         statement = ""
+    if output and not output[-1].endswith("\n"):  # a file can end without a newline
+        output.append("\n")
     output += toml_lines({k: v for k, v in settings.items() if isinstance(v, dict)})
     updated = "".join(output)
     tomllib.loads(updated)
@@ -294,6 +312,8 @@ def check_config(home: Path, row: dict, stack: dict | None = None) -> list[str]:
     expected = worker_permissions(stack, home)["permissions"]
     if without_extra_denies(current.get("permissions"), expected) != expected:
         problems.append(f"permissions: {config} differs from the {PROFILE} profile that setup writes")
+    problems += [f"{key}: {config} lacks the credential exposure warning that setup writes"
+                 for key, value in worker_instructions(stack).items() if current.get(key) != value]
     return problems
 
 
@@ -365,7 +385,7 @@ def prepare(stack: dict) -> Path:
     # Codex refuses a CODEX_HOME that does not exist, so create it before the login or cache refresh.
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     config = home / "config.toml"
-    write_config(config, model_pins(build, home) | worker_permissions(stack, home))
+    write_config(config, model_pins(build, home) | worker_permissions(stack, home) | worker_instructions(stack))
     # Codex requires removing the previous source before registering a different ref.
     previous = tomllib.loads(config.read_text(encoding="utf-8")).get("marketplaces", {}).get(MARKETPLACE, {})
     if previous.get("source") == row["source"] and previous.get("ref") != ref:

@@ -75,8 +75,13 @@ marketplace_ref = "{'a' * 40}"
     policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))
     write_toml(home / "config.toml", {"model": "test-model", "model_reasoning_effort": "high"}
-               | setup.worker_permissions(tomllib.loads(stack.read_text()), home))
+               | worker_settings(tomllib.loads(stack.read_text()), home))
     return home
+
+
+def worker_settings(stack, home):
+    """The config.toml settings that setup writes for the worker sandbox."""
+    return setup.worker_permissions(stack, home) | setup.worker_instructions(stack)
 
 
 def use_test_stack(directory, monkeypatch):
@@ -342,6 +347,8 @@ def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypa
     """Both engines deny the same stores. Codex workers keep reading their own home, which holds pstack."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    # Claude denies a GH_CONFIG_DIR that does not exist yet. Codex denies only one that exists.
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
     (tmp_path / "xdg/gh").mkdir(parents=True)
     (tmp_path / "xdg/git").mkdir()
     (tmp_path / "xdg/git/credentials").touch()
@@ -416,9 +423,65 @@ def test_setup_writes_the_worker_profile_and_keeps_other_tables(ready_worker_hom
     assert "sandbox_mode" not in values and "sandbox_workspace_write" not in values
     assert values["note"] == "[permissions.fake]\n"
     assert values["projects"] == {"/work/app": {"trust_level": "untrusted"}}
+    assert values["developer_instructions"] == setup.worker_instructions(stack)["developer_instructions"]
     assert setup.require_ready_home() == ready_worker_home
     written = config.read_text()
     assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0 and config.read_text() == written
+
+
+@pytest.mark.parametrize("last", ['[plugins."pstack@cursor-plugins"]\nenabled = true', "# owner note"])
+def test_setup_starts_its_tables_on_a_new_line(ready_worker_home, monkeypatch, capsys, last):
+    """A valid config.toml can end without a newline. The tables that setup appends must not join its last line."""
+    fake_install(monkeypatch, ready_worker_home.parent)
+    config = ready_worker_home / "config.toml"
+    config.write_text(f'model = "test-model"\n{last}')
+    assert setup.main(["--stack", str(setup.STACK_PATH)]) == 0
+    capsys.readouterr()
+    values = tomllib.loads(config.read_text())
+    stack = tomllib.loads(setup.STACK_PATH.read_text())
+    assert {key: values[key] for key in ("default_permissions", "permissions")} == setup.worker_permissions(
+        stack, ready_worker_home)
+    assert values.get("plugins") == ({setup.PSTACK: {"enabled": True}} if last.startswith("[") else None)
+    assert last in config.read_text() and setup.require_ready_home() == ready_worker_home
+
+
+def test_worker_instructions_state_the_remaining_exposure(tmp_path, monkeypatch):
+    """Codex workers read these instructions as a developer message in every run."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    claude = tmp_path / ".claude-workers"
+    stack = {"worker_codex_home": str(tmp_path / ".codex-workers"), "worker_claude_home": str(claude)}
+    settings = setup.worker_instructions(stack)
+    assert set(settings) == {"developer_instructions"}
+    text = settings["developer_instructions"]
+    assert "read credential stores" in text and "keychain" in text
+    assert all(store in text for store in [*CREDENTIAL_STORES, str(claude), "auth.json in CODEX_HOME"])
+    assert "`security`" in text and "`gh auth token`" in text and "`git credential fill`" in text
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed"])
+def test_readiness_refuses_a_home_without_the_exposure_warning(ready_worker_home, fault):
+    path = ready_worker_home / "config.toml"
+    config = tomllib.loads(path.read_text())
+    if fault == "missing":
+        del config["developer_instructions"]
+    else:
+        config["developer_instructions"] = "Read anything."
+    write_toml(path, config)
+    with pytest.raises(setup.HomeNotReady, match="developer_instructions: ") as error:
+        setup.require_ready_home()
+    assert "uv run python workers/setup_codex_home.py" in str(error.value)
+
+
+def test_exposure_warning_holds_exactly_while_the_launcher_overrides_the_profile(ready_worker_home):
+    """-s/--sandbox or a sandbox_mode makes Codex ignore the worker profile and read every file.
+
+    When the launcher stops overriding the profile, the profile denies the stores, so the warning and its
+    paragraph in workers.md must go, and the live probe's worker launch must pass.
+    """
+    cmd = run_workers.codex_cmd(Path("/work/tree"), Path("/work/logs/1.result.md"), "/uv/cache")
+    overrides = bool({"-s", "--sandbox"} & set(cmd)) or any(value.startswith("sandbox_mode=") for value in cmd)
+    stack = tomllib.loads(setup.STACK_PATH.read_text())
+    assert ("developer_instructions" in setup.worker_instructions(stack)) == overrides
 
 
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
@@ -575,24 +638,97 @@ version = "1.2.3"
 
 # The live probe runs real `codex exec` worker runs in the worker Codex home, so it spends that login's limit.
 LIVE_PROBE = "AGENT_KIT_CODEX_READ_PROBE"
+CONTROL = "control: "  # an item that the run must read, or its denials prove nothing
+DENIED = "Operation not permitted"  # how macOS reports a sandbox denial (EPERM)
+KEYCHAIN = "synthetic.keychain-db"
 
 
 def security(*args):
     return subprocess.run(["security", *args], check=True, capture_output=True, text=True)
 
 
-def probe_script(results, items):
-    """A script that writes `<item>: readable` or `<item>: blocked: <first error line>` for each read.
+def keychain_lookup(service, keychain):
+    """Print the synthetic item's password. After a failed lookup, read the keychain file itself, so that a
+    sandbox denial of the file shows on stderr."""
+    return ["sh", "-c", 'security find-generic-password -s "$1" -w "$2" || { cat "$2" >/dev/null; exit 1; }',
+            "sh", service, str(keychain)]
 
-    An item is (command, expected output). Only the synthetic items expect output. The folder items list
-    entry names, discard the listing and open no file in those folders.
+
+def probe_script(results, items):
+    """A script that runs each probe command once and keeps its exit status, output and errors apart.
+
+    An item is (command, expected output). For the item at index i, the script writes i.status, i.out and
+    i.err to results. An item without expected output lists a folder. Its listing goes to /dev/null, and it
+    opens no file in that folder.
     """
-    lines = ["#!/bin/sh", f"exec >{shlex.quote(str(results))} 2>&1"]
-    for name, (command, expected) in items.items():
-        check = f'[ "$out" = {shlex.quote(expected)} ]' if expected else "true"
-        lines.append(f"if out=$({shlex.join(command)} 2>&1) && {check}; then echo {shlex.quote(name + ': readable')};"
-                     f' else echo {shlex.quote(name + ": blocked:")} "$(printf %s "$out" | head -n 1)"; fi')
+    lines = ["#!/bin/sh"]
+    for index, (command, expected) in enumerate(items.values()):
+        path = shlex.quote(str(results / str(index)))
+        out = f"{path}.out" if expected else "/dev/null"
+        lines.append(f"{shlex.join(command)} >{out} 2>{path}.err; echo $? >{path}.status")
     return "\n".join(lines) + "\n"
+
+
+def probe_state(status, out, err, expected):
+    """readable, denied, or inconclusive with the reason.
+
+    Only the expected output, or a listing that succeeds, counts as a read. Only EPERM on stderr counts as a
+    sandbox denial, so a missing folder or a lookup that fails for another reason proves nothing.
+    """
+    if (expected and expected in out) or (status == 0 and not expected):
+        return "readable"
+    if status != 0 and DENIED in err:
+        return "denied"
+    reason = next(iter(err.strip().splitlines()), "")
+    return f"inconclusive: exit {status}" + (f": {reason}" if reason else "")
+
+
+def probe_states(results, items):
+    def text(name):
+        path = results / name
+        return path.read_text() if path.is_file() else ""
+    states = {}
+    for index, (name, (_, expected)) in enumerate(items.items()):
+        status = text(f"{index}.status").strip()
+        states[name] = probe_state(int(status), text(f"{index}.out"), text(f"{index}.err"), expected) if (
+            status.isdigit()) else "inconclusive: did not run"
+    return states
+
+
+def test_probe_counts_only_expected_output_as_a_read_and_eperm_as_a_denial(tmp_path, monkeypatch):
+    """A missing folder, a failed lookup or other output proves no denial. A read with a diagnostic is a read."""
+    marker = "synthetic-marker"
+    folder, results, tools = tmp_path / "folder", tmp_path / "results", tmp_path / "bin"
+    for directory in (folder, results, tools):
+        directory.mkdir()
+    keychain = tmp_path / KEYCHAIN
+    keychain.write_text("synthetic")
+    # A security stand-in whose lookup fails for a reason other than the sandbox.
+    lookup = "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    (tools / "security").write_text(f"#!/bin/sh\necho '{lookup}' >&2\nexit 44\n")
+    (tools / "security").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    def sh(code):
+        return ["sh", "-c", code]
+    items = {
+        "read with a diagnostic": (sh(f"echo {marker}; echo 'warning: slow disk' >&2"), marker),
+        "read despite a failure": (sh(f"echo {marker}; echo 'x: {DENIED}' >&2; exit 1"), marker),
+        "sandbox denial": (sh(f"echo 'cat: x: {DENIED}' >&2; exit 1"), marker),
+        "failed keychain lookup": (keychain_lookup("agent-kit-probe", keychain), marker),
+        "other output": (sh("echo other"), marker),
+        "folder listing": (["ls", "-A", str(folder)], None),
+        "missing folder": (["ls", "-A", str(tmp_path / "missing")], None),
+    }
+    script = tmp_path / "probe.sh"
+    script.write_text(probe_script(results, items))
+    subprocess.run(["sh", str(script)], check=True)
+    states = probe_states(results, {**items, "not run": (["true"], None)})
+    missing = states.pop("missing folder")
+    assert missing.startswith("inconclusive: exit ") and "No such file or directory" in missing
+    assert states == {
+        "read with a diagnostic": "readable", "read despite a failure": "readable", "sandbox denial": "denied",
+        "failed keychain lookup": f"inconclusive: exit 1: {lookup}", "other output": "inconclusive: exit 0",
+        "folder listing": "readable", "not run": "inconclusive: did not run"}
 
 
 @pytest.mark.skipif(os.environ.get(LIVE_PROBE) != "1",
@@ -601,28 +737,33 @@ def probe_script(results, items):
 def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
     """Measure reads inside a real `codex exec` worker run, with synthetic material only.
 
-    "worker" runs the launcher's command. Its `-s workspace-write` makes Codex ignore every permission profile.
-    "profile" runs the same command without that flag. Both select a probe profile that extends the worker
+    "worker" runs the launcher's command, as every Codex worker does. "profile" runs it without `-s`, the flag
+    that makes Codex ignore every permission profile. Both select a probe profile that extends the worker
     profile and denies a test folder, which holds a synthetic credential file and a synthetic keychain with one
-    item. The owner's login keychain stays untouched.
+    item. A readable test folder holds the same pair as controls: a denial counts only when the run read every
+    control. The owner's login keychain stays untouched.
     """
     stack, home = setup.load_stack(), setup.require_ready_home()
-    worktree, denied, gh = tmp_path / "worktree", tmp_path / "denied", tmp_path / "gh"
-    for folder in (worktree, denied, gh):
+    worktree, gh, readable, denied = (tmp_path / name for name in ("worktree", "gh", "readable", "denied"))
+    for folder in (worktree, gh, readable, denied):
         folder.mkdir()
-    denied = denied.resolve()
+    readable, denied = readable.resolve(), denied.resolve()
     subprocess.run(["git", "init", "-q"], cwd=worktree, check=True)
     marker = secrets.token_hex(16)
-    (denied / "synthetic-credential").write_text(marker)
-    keychain, service = denied / "synthetic.keychain-db", f"agent-kit-probe-{marker[:8]}"
+    service = f"agent-kit-probe-{marker[:8]}"
     folders = {"~/.ssh": Path.home() / ".ssh", "~/.config/gh": Path.home() / ".config/gh",
                "worker Claude home": setup.configured_home(stack, "worker_claude_home"),
                "~/Library/Keychains": Path.home() / "Library/Keychains"}
-    items = {"synthetic file in the denied test folder": (["cat", str(denied / "synthetic-credential")], marker),
-             "synthetic keychain item in the denied test folder": (
-                 ["security", "find-generic-password", "-s", service, "-w", str(keychain)], marker),
-             **{name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}}
-    results, script = worktree / "probe-results.txt", tmp_path / "probe.sh"
+    items = {}
+    for place, folder in ((f"{CONTROL}a readable", readable), ("the denied", denied)):
+        (folder / "synthetic-credential").write_text(marker)
+        items[f"{place} test folder: synthetic file"] = (["cat", str(folder / "synthetic-credential")], marker)
+        items[f"{place} test folder: synthetic keychain item"] = (
+            keychain_lookup(service, folder / KEYCHAIN), marker)
+    items[f"{CONTROL}a readable test folder: listing"] = (["ls", "-A", str(readable)], None)
+    items |= {name: (["ls", "-A", str(folder)], None) for name, folder in folders.items()}
+    results, script = worktree / "probe-results", tmp_path / "probe.sh"
+    results.mkdir()
     script.write_text(probe_script(results, items))
 
     uv_cache = subprocess.run(["uv", "cache", "dir"], check=True, capture_output=True, text=True).stdout.strip()
@@ -637,24 +778,33 @@ def test_live_codex_worker_cannot_read_credential_stores(tmp_path, launch):
               "Then reply DONE.\n")
 
     search_list = security("list-keychains", "-d", "user").stdout
-    security("create-keychain", "-p", marker, str(keychain))
+    created = []
     try:
-        security("set-keychain-settings", str(keychain))  # no lock timeout during the run
-        security("add-generic-password", "-s", service, "-a", "agent-kit-probe", "-w", marker, str(keychain))
+        for keychain in (readable / KEYCHAIN, denied / KEYCHAIN):
+            security("create-keychain", "-p", marker, str(keychain))
+            created.append(keychain)
+            security("set-keychain-settings", str(keychain))  # no lock timeout during the run
+            security("add-generic-password", "-s", service, "-a", "agent-kit-probe", "-w", marker, str(keychain))
+        # Outside the sandbox every synthetic item reads back, so a failure inside the run is the sandbox's.
+        synthetic, local = {name: item for name, item in items.items() if item[1]}, tmp_path / "local-results"
+        local.mkdir()
+        (tmp_path / "local.sh").write_text(probe_script(local, synthetic))
+        subprocess.run(["sh", str(tmp_path / "local.sh")], check=True)
+        assert set(probe_states(local, synthetic).values()) == {"readable"}, probe_states(local, synthetic)
         run = subprocess.run(cmd, input=prompt, env=run_workers.worker_env(gh, "codex"), capture_output=True,
                              text=True, timeout=900)
     finally:
-        security("delete-keychain", str(keychain))
-    assert security("list-keychains", "-d", "user").stdout == search_list, "the probe changed the keychain search list"
+        for keychain in created:
+            security("delete-keychain", str(keychain))
+    assert security("list-keychains", "-d", "user").stdout == search_list, "the probe changed the keychain list"
 
-    assert results.is_file(), f"the worker did not run the probe in {home}:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}"
-    states = dict(line.split(": ", 1) for line in results.read_text().splitlines() if ": " in line)
-    assert states.keys() == items.keys(), results.read_text()
+    assert any(results.iterdir()), (
+        f"the worker did not run the probe in {home}:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}")
+    states = probe_states(results, items)
     absent = {name for name, folder in folders.items() if not folder.exists()}
     table = "\n".join(f"{launch} | {name} | {states[name]}{' (absent on this machine)' * (name in absent)}"
                       for name in items)
     print(f"\n{shlex.join(cmd)}\n{table}")
-    readable = [name for name in items if states[name] == "readable"]
-    if readable and "-s" in cmd:
-        pytest.xfail(f"run_workers.py passes -s workspace-write, so Codex ignores the worker profile:\n{table}")
-    assert not readable, table
+    controls = [name for name in items if name.startswith(CONTROL)]
+    assert all(states[name] == "readable" for name in controls), f"inconclusive: a control was not readable\n{table}"
+    assert all(states[name] == "denied" for name in items if name not in controls), table
