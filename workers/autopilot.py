@@ -208,8 +208,16 @@ class Queue:
                 job.checks = job.head_checks(pr)
                 job.action, reason = ci_state(job.checks)
                 if resume and (behind or job.action == "review"):
-                    job.action, reason = "merge", f"kept approval of {job.approved}; " + (
-                        "behind main" if behind else reason)
+                    # merge_pr refuses a required check that ended without success, such as a skipped one, until
+                    # the owner reruns it. An update of a branch that is behind runs it again.
+                    ended = sorted({c["conclusion"] for c in job.checks
+                                    if c["name"] == job.required_check} - {"success"})
+                    if ended and not behind:
+                        job.action, reason = "wait", (f"kept approval of {job.approved}; {job.required_check} "
+                                                      f"finished with {', '.join(ended)}")
+                    else:
+                        job.action, reason = "merge", f"kept approval of {job.approved}; " + (
+                            "behind main" if behind else reason)
                 if job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
