@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
-from autopilot_ci import CiSteps
+from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
 from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
-from autopilot_merge import MERGE_WAIT_S, MergeStep
+from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT
 import run_workers as launcher
@@ -141,10 +141,18 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.checkout(wt)
         (scratch / "gh").mkdir()
         if self.action == "merge":  # the queue kept an approval of an earlier head
-            if self.approval_covers(wt):
+            if self.approval_covers(wt, self.pr["headRefOid"]):
                 self.merge(wt)
                 return
-            self.approved, self.action = "", "review"
+            self.approved = ""
+            # Without the approval, the queue updates the branch or waits for its checks before a review. The
+            # checks can start again during the checkout and comparison, so read them again.
+            _, current = self.live()
+            checks = self.head_checks(current)
+            if current["mergeStateStatus"] == "BEHIND" or ci_state(checks)[0] != "review" or (
+                    not succeeded(checks, self.required_check)):
+                raise Stale("the next poll reviews the head once it is up to date and its checks pass")
+            self.checks, self.action = checks, "review"
         if self.action == "review":
             verdict = self.review(wt, scratch)
             if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
