@@ -549,38 +549,65 @@ def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
     assert any("overlaps #9" in line for line in lines)
 
 
-@pytest.mark.parametrize("then", ["listed", "merged"])
-def test_new_pr_keeps_its_paths_until_github_lists_it(world, monkeypatch, then):
-    """GitHub's first listing after a launch can omit the PR that the launch opened."""
+def lagging_launch(world, monkeypatch, then, *options):
+    """Run three one-second ticks. Issue #1's launch opens PR #20, and GitHub's next PR listing omits it.
+    Before that listing, the PR stays open, or the owner closes it, or it merges and closes the issue.
+    Return each issue's log rows."""
     world.prs = []
     world.checks = [check(status="in_progress", conclusion=None, name=REQUIRED)]  # CI starts on the new PR
-    world.issues = [issue(1, "workers/autopilot_fix.py"), issue(2, "workers/autopilot_fix.py")]
     world.staged = world.committed = b"workers/autopilot_fix.py\0"
-    omitted = []
+    omitted, started = [], []
 
     def run(cmd, **kw):
-        if cmd[:3] == ["gh", "pr", "list"] and world.has("gh", "pr", "create") and not omitted:
-            omitted.append(cmd)
-            world.calls.append(cmd)
-            if then == "merged":  # the PR closes before any listing shows it
-                world.prs[0]["state"], world.issues[0]["state"] = "MERGED", "CLOSED"
-            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        if world.has("gh", "pr", "create") and not omitted:
+            if cmd[:3] == ["gh", "issue", "list"] and then != "open":
+                world.prs[0]["state"] = then.upper()
+                if then == "merged":
+                    world.issues[0]["state"] = "CLOSED"
+            elif cmd[:3] == ["gh", "pr", "list"]:
+                omitted.append(cmd)
+                world.calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
         return world.run(cmd, **kw)
 
-    def start(job, scratch):  # run the first launch, and only plan the others
-        return inline_job(job, scratch) if job.issue["number"] == 1 else SimpleNamespace(poll=lambda: 0)
+    def start(job, scratch):  # run the first launch, and only plan the later items
+        started.append(job.item)
+        return inline_job(job, scratch) if len(started) == 1 else SimpleNamespace(poll=lambda: 0)
     monkeypatch.setattr(subprocess, "run", run)  # three one-second ticks in 2.52 s:
-    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0007"], start_job=start) == 0
-    first, second = ([r[2:4] for r in world.rows() if r[1] == f"issue#{n}"] for n in (1, 2))
-    assert omitted and [r[0] for r in first[:2]] == ["launch", "opened"]
-    held = ["wait", "worker already running"]  # no second worker for the issue while GitHub omits its PR
+    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0007", *options],
+                   start_job=start) == 0
+    assert omitted and started[0] == "issue#1"
+    return {i["number"]: [r[2:4] for r in world.rows() if r[1] == f"issue#{i['number']}"] for i in world.issues}
+
+
+@pytest.mark.parametrize("then", ["open", "closed", "merged"])
+def test_new_pr_keeps_its_paths_until_github_lists_it(world, monkeypatch, then):
+    """Autopilot run of 2026-12-17: GitHub's first listing after a launch can omit the PR that the launch opened."""
+    world.issues = [issue(1, "workers/autopilot_fix.py"), issue(2, "workers/autopilot_fix.py")]
+    rows = lagging_launch(world, monkeypatch, then)
+    first, second = rows[1], rows[2]
+    assert [r[0] for r in first[:2]] == ["launch", "opened"] and first[1][1].endswith(f"{URL}/pull/20")
+    launch = ["launch", "open, approved and unblocked"]
     overlap = ["skip", "allowed path workers/autopilot_fix.py overlaps #1's workers/autopilot_fix.py"]
-    if then == "listed":  # then the listed PR waits for its checks and keeps the paths
-        assert first[2:] == [held, ["skip", "open closing PR"]]
+    if then == "open":  # no second worker for the issue, and the listed PR keeps the paths while CI runs
+        assert first[2:] == [["wait", "PR #20 is open; GitHub does not list it as closing this issue yet"],
+                             ["skip", "open closing PR"]]
+        assert second == [overlap] * 3
+    elif then == "closed":  # the owner closed the PR without merging it: the issue can launch again
+        assert first[2:] == [launch] * 2
         assert second == [overlap] * 3
     else:
-        assert first[2:] == [held]
-        assert second == [overlap] * 2 + [["launch", "open, approved and unblocked"]]
+        assert first[2:] == []
+        assert second == [overlap, launch, launch]
+    assert world.has("gh", "pr", "view", "20") == (then != "merged")  # a closed issue needs no PR lookup
+
+
+def test_pr_that_github_has_not_listed_takes_no_worker_slot(world, monkeypatch):
+    """Review of PR #102: with one worker, a launch's PR missing from the listing held back unrelated work."""
+    world.issues = [issue(1, "workers/autopilot_fix.py"), issue(3, "docs/**")]
+    rows = lagging_launch(world, monkeypatch, "open", "--max-workers", "1")
+    assert rows[1][2][0] == "wait"
+    assert rows[3][:2] == [["wait", "worker active or at capacity"], ["launch", "open, approved and unblocked"]]
 
 
 @pytest.mark.parametrize("paused", [False, True])
@@ -596,6 +623,20 @@ def test_open_pr_keeps_its_issue_paths_from_launches(world, capsys, paused):
     assert ["issue#75", "skip", "allowed path workers/run_workers.py overlaps #61's workers/run_workers.py"] in rows
     assert ["issue#80", "skip", "allowed path workers/autopilot_fix.py overlaps #61's workers/autopilot_fix.py"] in rows
     assert ["issue#81", "launch", "open, approved and unblocked"] in rows  # the PR takes no worker slot
+
+
+@pytest.mark.parametrize("waiting", [20, 22])
+def test_open_pr_keeps_its_issue_paths_from_other_pr_jobs(world, capsys, waiting):
+    """Review of PR #102: an update of one PR started over the paths of another PR that waited for its checks."""
+    world.issues = [issue(1, "src/**"), issue(2, "src/file.py"), issue(3, "docs/**")]
+    updating = 42 - waiting
+    world.prs = [pr(waiting, 1), pr(updating, 2, mergeStateStatus="BEHIND"), pr(21, 3, mergeStateStatus="BEHIND")]
+    world.checks = [check(status="in_progress", conclusion=None)]
+    assert world.dry() == 0
+    rows = [line.split("\t")[1:4] for line in capsys.readouterr().out.splitlines()]
+    assert [f"pr#{waiting}", "wait"] in [r[:2] for r in rows]
+    assert [f"pr#{updating}", "skip", "allowed path src/file.py overlaps #1's src/**"] in rows
+    assert ["pr#21", "update", "behind or conflicting with main"] in rows  # its own issue's paths never block it
 
 
 def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):
