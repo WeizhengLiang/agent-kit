@@ -90,6 +90,26 @@ def test_kept_approval_waits_for_a_skipped_required_check(world, monkeypatch):
     assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
 
 
+def test_kept_approval_of_a_behind_head_with_a_skipped_and_a_pending_required_check_updates_it(world, monkeypatch):
+    """Two workflows report the required check. GitHub skipped one on the approved head, so the merge stopped.
+    Then main moved while the other still ran."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.mains.append(MAIN)
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+        world.checks.append(check(name=REQUIRED, status="in_progress", conclusion=None))
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    assert world.execute() == 0
+    rows = world.rows()
+    assert any(r[2] == "merge" and r[3] == f"kept approval of {HEAD}; behind main" for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
 def test_kept_approval_of_an_uncovered_head_waits_for_its_update_and_checks(world):
     """After the review, the author pushed beyond it and main moved. The pushed head's checks failed."""
     pull = world.prs[0]

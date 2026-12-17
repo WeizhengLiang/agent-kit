@@ -211,7 +211,7 @@ class Queue:
                     # merge_pr refuses a required check that ended without success, such as a skipped one, until
                     # the owner reruns it. An update of a branch that is behind runs it again.
                     ended = sorted({c["conclusion"] for c in job.checks
-                                    if c["name"] == job.required_check} - {"success"})
+                                    if c["name"] == job.required_check and c["status"] == "completed"} - {"success"})
                     if ended and not behind:
                         job.action, reason = "wait", (f"kept approval of {job.approved}; {job.required_check} "
                                                       f"finished with {', '.join(ended)}")

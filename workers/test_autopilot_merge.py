@@ -324,24 +324,47 @@ def test_base_that_github_shows_late_does_not_cost_a_second_review(world, lag):
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
-def test_merge_refused_as_main_moves_is_not_a_failure(world, monkeypatch):
-    """Another PR merged just before gh merged this one. GitHub still showed this PR clean on its old base."""
+@pytest.mark.parametrize("shown", [None, "CLEAN", "UNKNOWN"], ids=["old-base", "new-base-clean", "new-base-unknown"])
+def test_merge_refused_as_main_moves_is_not_a_failure(world, monkeypatch, shown):
+    """Another PR merged after merge_pr saw this one clean, and strict branch protection refused the merge. The
+    final guard read the old base, or main's new tip as the base before GitHub showed BEHIND."""
     pull = world.prs[0]
-    shown = []
+    refused = []
     def run(cmd, **kw):
-        if cmd[:3] == ["gh", "pr", "merge"] and not shown:
-            world.mains.append(MAIN)
-            shown.append(world.clock + 5)
+        if cmd[:3] == ["gh", "pr", "merge"] and world.merged.get(cmd[-1], BASE) != world.main_tip():
+            refused.append(world.clock)
             raise subprocess.CalledProcessError(1, cmd, stderr="Base branch was modified. Review and try the merge "
                                                               "again.")
-        if shown and world.clock >= shown[0] and pull["baseRefOid"] == BASE:
+        if refused and world.clock >= refused[0] + 5 and pull["headRefOid"] == HEAD:
             pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
-        return world.run(cmd, **kw)
+        result = world.run(cmd, **kw)
+        if cmd[-1] == "headRefOid,mergeStateStatus" and MAIN not in world.mains:
+            world.mains.append(MAIN)  # merge_pr saw a clean state, and main moved right after
+            if shown:
+                pull.update(baseRefOid=MAIN, mergeStateStatus=shown)
+        return result
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute() == 0
     assert [r[2] for r in world.rows() if r[2] in {"review", "updated", "wait", "moved", "merge", "failure"}] == [
         "review", "wait", "moved", "updated", "wait", "merge"]
-    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+    assert len(refused) == 1 and len(world.prompts) == 1
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+def test_merge_refused_on_an_unmoved_main_is_a_failure(world, monkeypatch):
+    """Branch protection refused the merge for another reason. The kept approval retries it without a review."""
+    refused = []
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            refused.append(cmd)
+            raise subprocess.CalledProcessError(1, cmd, stderr="At least 1 approving review is required.")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 1
+    rows = world.rows()
+    assert sum(r[2] == "failure" for r in rows) == len(refused) == 3
+    assert not any(r[2] == "moved" for r in rows) and len(world.prompts) == 1
+    assert any(r[2] == "stop" and "three consecutive failures" in r[3] for r in rows)
 
 
 @pytest.mark.parametrize("main_moves", [True, False], ids=["main-moved", "main-stayed"])
@@ -392,6 +415,32 @@ def test_comparison_timeout_is_neither_a_failure_nor_a_review(world, monkeypatch
     rows = world.rows()
     slowed = calls[1 if comparison == "merge-step" else 2]
     assert (Path(slowed).name == "worktree") == (comparison == "merge-step")
+    assert not any(r[2] in {"failure", "unreviewed"} for r in rows)
+    assert any(r[2] == "skip" and "ran out of time" in r[3] for r in rows)
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+@pytest.mark.parametrize("step", ["queue", "merge-wait"])
+def test_timeout_reading_mains_tip_for_a_comparison_keeps_the_approval(world, monkeypatch, step):
+    """An update of the approved head is compared with main's tip, and reading that tip ran out of time. The queue
+    kept the approval past a merge wait for the update's checks, or the merge wait found GitHub's base older than
+    the update's."""
+    pull = world.prs[0]
+    if step == "queue":
+        world.ci_seconds = 400
+    else:
+        world.base_lag = 30
+    behind_after_review(world, base=BASE)
+    timed_out = []
+    def run(cmd, **kw):
+        if cmd[1:2] == ["ls-remote"] and pull["headRefOid"] != HEAD and not timed_out:
+            timed_out.append(world.clock)
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--merge-wait", "60") == 0
+    rows = world.rows()
+    assert timed_out and timed_out[0] >= world.ci_seconds  # in the queue, once the update's checks passed
     assert not any(r[2] in {"failure", "unreviewed"} for r in rows)
     assert any(r[2] == "skip" and "ran out of time" in r[3] for r in rows)
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT

@@ -54,12 +54,13 @@ class MergeStep:
         Compare with main's tip. Against an older base that GitHub still shows, main's changes look unreviewed."""
         if head == self.approved:
             return True
-        tip = self.main_tip()
         try:
+            tip = self.main_tip()
             extra = list(map(merge_pr.shown, merge_pr.unreviewed_files(
                 wt, self.approved, head, tip, lambda: min(60, remaining()))))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
-            if comparison_timed_out(exc):  # the next poll compares again
+            # Reading main's tip, or comparing with it, ran out of time. The next poll compares again.
+            if isinstance(exc, subprocess.TimeoutExpired) or comparison_timed_out(exc):
                 raise Stale(f"comparing {head} with approved {self.approved} ran out of time: "
                             f"{detail(exc)}") from exc
             extra = [str(exc)]  # for example, a force push removed the approved commit
@@ -95,10 +96,11 @@ class MergeStep:
                 result = subprocess.run(cmd, **kw)
             except subprocess.CalledProcessError as exc:
                 # Strict branch protection refuses a head that main moves past just before or during the command.
-                # GitHub can show that move late.
+                # GitHub can show that move late, or show main's new tip as the base before it shows BEHIND.
                 _, after = self.live(check_revisions=False)
+                tip = self.main_tip()
                 if (after["headRefOid"], after["baseRefOid"]) != (head, before["baseRefOid"]) or (
-                        after["mergeStateStatus"] in MOVED) or after["baseRefOid"] != self.main_tip():
+                        after["mergeStateStatus"] in MOVED) or tip != after["baseRefOid"] or tip != tried_tip:
                     raise merge_pr.Moved(f"main moved while GitHub merged {head}: {detail(exc)}") from exc
                 raise
             merged.append(head)
@@ -114,6 +116,9 @@ class MergeStep:
         wait = max(self.merge_wait, CHECK_RUNS * max(durations, default=0))
         deadline = monotonic() + wait
         while True:
+            # Main's tip before this try, which checked_run reads. A refused merge after main moved since then
+            # counts as a move of main, even when GitHub already shows the new base in both of its reads.
+            tried_tip = self.main_tip()
             # GitHub can report a clean state for a while after main moves. gh compares the branches itself.
             if not self.pr["isCrossRepository"] and not self.update_branch():
                 raise Stale("branch conflicts with main")

@@ -447,6 +447,8 @@ if tool == "git":
         (Path(args[-1]) / ".git").mkdir(parents=True)
     elif args[0] == "rev-parse":
         print("a" * 40 + "\\n" + "b" * 40)
+    elif args[0] == "ls-remote":
+        print("b" * 40 + "\\trefs/heads/main")
     else:
         assert args[0] in {"worktree", "fetch", "checkout", "ls-tree", "cat-file"}
 elif tool == "gh":
