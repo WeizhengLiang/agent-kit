@@ -10,6 +10,7 @@ Use the shipping playbook in pstack's poteto-mode skill for the verdict. It coun
    Save the issue body with `gh issue view "$n" --repo "$repo" --json body --jq .body >"$body"`.
    Run the scope check below, which also checks both sides of renames.
    Inspect code where the report, stats, or acceptance evidence leaves a question.
+   A coordinator review also applies the [review lens](review-lens.md) on `main`, never the PR's copy.
 4. Run any named real-data check yourself in a local review checkout. Keep personal data in gitignored folders outside worker worktrees.
    Compare measurements with the issue.
 5. Choose one outcome. **Merge** with the merge reference when the evidence meets the done check.

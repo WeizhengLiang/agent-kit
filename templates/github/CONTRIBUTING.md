@@ -15,6 +15,10 @@ Each change has one issue, one branch and one PR.
 
 Run the commands that `.github/workflows/ci.yml` runs. The README lists them.
 
+## What reviewers check
+
+Reviewers check each PR against the Done check in its issue. They also apply `.github/review-lens.md` on `main`. That file says who judges the work in the real world and which checks that person applies.
+
 ## Merge rules
 
 GitHub merges a PR only when both of these are true:

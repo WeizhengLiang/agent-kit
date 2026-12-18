@@ -7,6 +7,7 @@ from pathlib import Path
 
 from autopilot_github import Stale, run, tags
 from new_hub import INVALID_REVIEW_LABELS
+import review_lens
 import run_workers as launcher
 from setup_codex_home import REVIEW_PROFILE
 
@@ -19,6 +20,12 @@ VERDICT_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
+# A review with a lens asks for text findings, so that their check ids can be read, and for optional notes.
+LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
+    **VERDICT_SCHEMA["properties"],
+    "findings": {"type": "array", "items": {"type": "string"}},
+    "notes": {"type": "array", "items": {"type": "string"}},
+}}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
 
@@ -90,6 +97,49 @@ def review_diff(wt):
     return "".join(sections)
 
 
+def lens_prompt(lens):
+    """The review instructions that a lens with checks adds before the issue."""
+    first = {level: next((c.id for c in lens.checks if c.level == level), None) for level in review_lens.LEVELS}
+    lines = [f"Apply this review lens from main. Its mode is {lens.mode}.", f"Judge: {lens.judge}", "Checks:",
+             *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
+    if lens.ignore:
+        lines += ["Ignore:", *(f"- {item}" for item in lens.ignore)]
+    lines += ["Rules:", "- An unmet Done check item is a finding, as without the lens."]
+    if lens.mode == "shadow":
+        lines.append("- The mode is shadow, so a problem with any lens check is a note that starts with the check id, "
+                     f'for example "{lens.checks[0].id}: ...". It is never a finding.')
+    else:
+        if first["required"]:
+            lines.append("- A [required] check that the change fails is a finding that starts with the check id, "
+                         f'for example "{first["required"]}: ...".')
+        if first["advice"]:
+            lines.append("- A problem with an [advice] check is a note that starts with the check id, "
+                         f'for example "{first["advice"]}: ...".')
+    lines += ["- An item under Ignore is never a finding or a note.",
+              "- Notes never change the verdict. Write each finding and each note as one string."]
+    return "\n".join(lines) + "\n\n"
+
+
+def apply_lens(review, lens):
+    """Enforce the lens levels on a parsed review, whatever the reviewer chose.
+
+    In shadow mode, a finding that starts with a lens check id moves to the notes. In block mode, only a finding that
+    starts with an advice check's id does. A request for changes whose findings all moved becomes an approval. Notes
+    never change the verdict, and the fix round reads only the findings.
+    """
+    notes = review.get("notes", [])
+    if not isinstance(notes, list):
+        raise ValueError("invalid reviewer notes")
+    levels = {check.id: check.level for check in lens.checks}
+    findings, moved = [], []
+    for finding in review["findings"]:
+        named = isinstance(finding, str) and re.match(r"\W*(L\d+)\b", finding)
+        level = levels.get(named[1]) if named else None
+        (moved if level and (lens.mode == "shadow" or level == "advice") else findings).append(finding)
+    verdict = "approve" if moved and not findings else review["verdict"]
+    return {**review, "verdict": verdict, "findings": findings, "notes": [*notes, *moved]}
+
+
 def codex_review_cmd(instruction, result):
     """The Codex reviewer, under the worker home's read-only review profile.
 
@@ -104,12 +154,30 @@ def codex_review_cmd(instruction, result):
 
 
 class ReviewStep:
+    def review_lens(self, wt):
+        """The lens with checks on the review clone's main, or None to review as without a lens.
+
+        The PR head cannot change the lens that reviews it: checkout() verified that the clone's main is main's tip.
+        An invalid lens does not stop the review, which runs without it.
+        """
+        shown = run(["git", "cat-file", "blob", f"main:{review_lens.PATH}"], cwd=wt, text=False, check=False)
+        if shown.returncode or not shown.stdout.strip():  # main has no lens, or an empty one
+            return None
+        try:
+            lens = review_lens.parse_lens(shown.stdout.decode())
+        except ValueError as exc:
+            self.record("lens", f"reviewing without the invalid {review_lens.PATH} on main: {exc}")
+            return None
+        return lens if lens.checks else None
+
     def review(self, wt, scratch):
         head = self.pr["headRefOid"]
-        schema = json.dumps(VERDICT_SCHEMA)
+        lens = self.review_lens(wt)
+        schema = json.dumps(LENS_VERDICT_SCHEMA if lens else VERDICT_SCHEMA)
         prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
                   f"Return a verdict matching this JSON schema: {schema}. "
                   "Request changes for unmet requirements.\n\n"
+                  f"{lens_prompt(lens) if lens else ''}"
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
             diff = review_diff(wt)
@@ -142,8 +210,14 @@ class ReviewStep:
                     slot.close()
                 raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
                 print(raw, flush=True)
-                return parse_review(raw, self.reviewer)
+                verdict = parse_review(raw, self.reviewer)
+                if lens:
+                    verdict = apply_lens(verdict, lens)
             except (OSError, subprocess.SubprocessError, ValueError):
                 if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
                     self.escalate(INVALID_REVIEW_LABELS)
                 raise
+        if lens and verdict["notes"]:
+            self.record("notes", " | ".join(n if isinstance(n, str) else json.dumps(n, ensure_ascii=False)
+                                            for n in verdict["notes"]))
+        return verdict

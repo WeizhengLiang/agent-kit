@@ -13,7 +13,10 @@ import autopilot_review
 import run_workers
 import setup_claude_home
 import setup_codex_home
+import test_review_lens
 from autopilot_review import parse_review
+from review_lens import parse_lens
+from test_review_lens import LENS
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
@@ -445,3 +448,200 @@ def test_claude_review_frees_its_slot_before_it_removes_its_temp_folder(claude_w
     seen = watch_temp_folders(claude_world.claude_home, monkeypatch)
     assert claude_world.execute("--reviewer", "claude") == 0
     assert seen == ([0] if verdict == "approve" else [0, 0])
+
+
+# The schema and prompt of a review before review lenses. Without a lens on main, a review sends them unchanged.
+SCHEMA_BEFORE_LENSES = ('{"type": "object", "properties": {"verdict": {"type": "string", "enum": ["approve", '
+                        '"changes"]}, "findings": {"type": "array"}}, "required": ["verdict", "findings"]}')
+SHADOW_LENS = LENS.replace("\nblock\n", "\nshadow\n")
+
+
+def prompt_before_lenses(world, reviewer):
+    issue = world.issues[0]
+    prompt = (f"Review the diff from main to {HEAD} against the Done check in this issue. Return a verdict matching "
+              f"this JSON schema: {SCHEMA_BEFORE_LENSES}. Request changes for unmet requirements.\n\n"
+              f"Issue #{issue['number']}: {issue['title']}\n{issue['body']}")
+    if reviewer == "claude":
+        return prompt + "\n\nDiff:\n+ implementation in this PR"
+    return prompt + "\nIn the native Codex review format, put the verdict JSON alone in overall_explanation."
+
+
+def lens_on_main(world, monkeypatch, tmp_path, main_lens, pr_lens=None):
+    """Give the review a real clone: main holds main_lens, and the checked-out PR branch can change the lens."""
+    repo = tmp_path / "clone"
+    repo.mkdir()
+
+    def git(*args):
+        REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
+                 capture_output=True)
+
+    def write(text):
+        (repo / ".github").mkdir(exist_ok=True)
+        (repo / ".github/review-lens.md").write_text(text, encoding="utf-8")
+
+    git("init", "-q", "-b", "main")
+    (repo / "README.md").write_text("product\n")
+    if main_lens is not None:
+        write(main_lens)
+    git("add", "-A")
+    git("commit", "-qm", "main")
+    git("switch", "-qc", "topic-20")
+    if pr_lens is not None:
+        write(pr_lens)
+        git("commit", "-qam", "the PR changes the lens")
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "cat-file"]:
+            return REAL_RUN(cmd, **{**kw, "cwd": repo})
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def lens_rows(world, action):
+    return [row for row in world.rows() if row[2] == action]
+
+
+def json_schema(world):
+    cmd = next(c for c in world.calls if c[0] == "claude")
+    return cmd[cmd.index("--json-schema") + 1]
+
+
+TEMPLATE_LENS = (Path(__file__).resolve().parents[1] / "templates/github/review-lens.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+@pytest.mark.parametrize("main_lens", [None, "", TEMPLATE_LENS, test_review_lens.lens(checks=""),
+                                       test_review_lens.lens(mode="warn")],
+                         ids=["none", "empty", "template", "no-checks", "invalid"])
+def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch, tmp_path, reviewer, main_lens):
+    lens_on_main(world, monkeypatch, tmp_path, main_lens)
+    assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
+    assert world.prompts == [prompt_before_lenses(world, reviewer)]
+    if reviewer == "claude":
+        assert json_schema(world) == SCHEMA_BEFORE_LENSES
+    assert not lens_rows(world, "notes")
+    invalid = lens_rows(world, "lens")
+    if main_lens and "warn" in main_lens:  # the review runs without the lens and logs why
+        [row] = invalid
+        assert row[1] == "pr#20" and "unknown mode 'warn'; use shadow or block" in row[3]
+    else:
+        assert not invalid
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_review_reads_the_lens_on_main_and_never_the_prs(world, monkeypatch, tmp_path, reviewer):
+    """A PR that changes the lens is reviewed against the lens on main."""
+    pr_lens = SHADOW_LENS.replace("The first screen", "The PR's own check").replace("Font choice.", "Every test.")
+    lens_on_main(world, monkeypatch, tmp_path, LENS, pr_lens)
+    assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
+    [prompt] = world.prompts
+    assert "PR's own check" not in prompt and "Every test." not in prompt and "mode is shadow" not in prompt
+    lines = prompt.splitlines()
+    head = lines.index("Apply this review lens from main. Its mode is block.")
+    assert lines[head:lines.index("Issue #1: Task 1")] == [
+        "Apply this review lens from main. Its mode is block.",
+        "Judge: A hiring manager who reads the resume for 30 seconds.",
+        "Checks:",
+        "- L1 [required] The first screen names the role and the years of experience.",
+        "- L2 [advice] Each bullet starts with a verb and ends with a measured result.",
+        "Ignore:",
+        "- Font choice.",
+        "- Colour scheme.",
+        "Rules:",
+        "- An unmet Done check item is a finding, as without the lens.",
+        '- A [required] check that the change fails is a finding that starts with the check id, for example "L1: ...".',
+        '- A problem with an [advice] check is a note that starts with the check id, for example "L2: ...".',
+        "- An item under Ignore is never a finding or a note.",
+        "- Notes never change the verdict. Write each finding and each note as one string.",
+        "",
+    ]
+    schema = json.loads(re.search(r"JSON schema: (\{.*\})\. Request", prompt)[1])
+    assert schema["required"] == ["verdict", "findings"] and schema["properties"]["notes"]["type"] == "array"
+    if reviewer == "claude":
+        assert json.loads(json_schema(world)) == schema
+
+
+def test_shadow_lens_makes_every_lens_problem_a_note(world, monkeypatch, tmp_path):
+    lens_on_main(world, monkeypatch, tmp_path, SHADOW_LENS)
+    assert world.execute() == 0
+    lines = world.prompts[0].splitlines()
+    assert "Apply this review lens from main. Its mode is shadow." in lines
+    assert ('- The mode is shadow, so a problem with any lens check is a note that starts with the check id, '
+            'for example "L1: ...". It is never a finding.') in lines
+    assert not any("is a finding that starts with the check id" in line for line in lines)
+
+
+def fix_ends_the_run(world, monkeypatch):
+    """The fix round pushes, and the issue closes, so the run stops after one fix."""
+    def run(cmd, **kw):
+        result = previous(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:
+            world.issues[0]["state"] = "CLOSED"
+        return result
+    previous = subprocess.run
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize(("lens", "verdict", "findings", "notes"), [
+    pytest.param(SHADOW_LENS, "changes", ["L1: The role is on page two.", "L2: A bullet has no result."], [],
+                 id="shadow-all-lens-findings-approve"),
+    pytest.param(SHADOW_LENS, "changes", ["L1: The role is on page two.", "Done check 1 is unmet."], ["L9: Odd."],
+                 id="shadow-done-check-finding-stays"),
+    pytest.param(LENS, "changes", ["L1: The role is on page two.", "L2: A bullet has no result."], [],
+                 id="block-required-stays-advice-moves"),
+    pytest.param(LENS, "changes", ["L2: A bullet has no result."], ["L1: Also check page one."],
+                 id="block-advice-only-approves"),
+    pytest.param(LENS, "approve", [], ["L1: Consider a summary line."], id="block-notes-keep-approval"),
+])
+def test_lens_levels_move_findings_to_notes_that_never_reach_a_fix(world, monkeypatch, tmp_path, lens, verdict,
+                                                                     findings, notes):
+    lens_on_main(world, monkeypatch, tmp_path, lens)
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = {"verdict": verdict, "findings": findings, "notes": notes}
+    assert world.execute() == 0
+    shadow = lens is SHADOW_LENS
+    kept = [f for f in findings if not (f.startswith(("L1:", "L2:")) and (shadow or f.startswith("L2:")))]
+    moved = notes + [f for f in findings if f not in kept]
+    assert world.has("gh", "pr", "merge") == (not kept)
+    [row] = lens_rows(world, "notes")
+    assert row[1] == "pr#20" and row[3] == " | ".join(moved)
+    fixes = lens_rows(world, "fix")
+    if kept:
+        assert [row[3] for row in fixes] == ["Review requested changes: " + json.dumps(kept)]
+        fix_prompt = world.prompts[-1]
+        assert all(f in fix_prompt for f in kept) and not any(note in fix_prompt for note in moved)
+    else:
+        assert not fixes and len(world.prompts) == 1
+
+
+def test_notes_without_a_lens_are_ignored_as_today(world):
+    world.verdict = {"verdict": "approve", "findings": [], "notes": "not a list"}
+    assert world.execute() == 0 and world.has("gh", "pr", "merge")
+    assert not lens_rows(world, "notes") and not ap.tags(world.prs[0])
+
+
+def test_lens_review_with_invalid_notes_is_an_invalid_review(world, monkeypatch, tmp_path):
+    lens_on_main(world, monkeypatch, tmp_path, LENS)
+    world.verdict = {"verdict": "approve", "findings": [], "notes": "L1: not a list"}
+    world.after_review = lambda: setattr(world, "verdict", {"verdict": "approve", "findings": []})
+    assert world.execute() == 0 and world.has("gh", "pr", "merge")
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"} and not lens_rows(world, "notes")
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_parse_review_accepts_a_verdict_with_or_without_notes(reviewer):
+    for review in ({"verdict": "approve", "findings": []},
+                   {"verdict": "approve", "findings": [], "notes": ["L2: Consider a verb."]}):
+        raw = json.dumps(review if reviewer == "codex" else {"type": "result", "structured_output": review})
+        assert parse_review(raw, reviewer) == review
+
+
+def test_apply_lens_matches_whole_check_ids_and_only_text_findings():
+    lens = parse_lens(SHADOW_LENS)
+    review = {"verdict": "changes", "findings": ["L10: Not a check of this lens.", {"message": "L1: an object"},
+                                                 "Not L1: the id must come first.", "**L1**: bold id"]}
+    assert autopilot_review.apply_lens(review, lens) == {
+        "verdict": "changes", "findings": review["findings"][:3], "notes": ["**L1**: bold id"]}
+    # A request for changes without findings stays one, as today.
+    assert autopilot_review.apply_lens({"verdict": "changes", "findings": []}, lens) == {
+        "verdict": "changes", "findings": [], "notes": []}
