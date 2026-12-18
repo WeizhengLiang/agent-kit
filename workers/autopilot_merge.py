@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from autopilot_ci import ci_state
-from autopilot_github import Stale, remaining, run
+from autopilot_github import Stale, remaining, require_homes, run
 from new_hub import detail
 import merge_pr
 
@@ -56,7 +56,11 @@ def comparison_timed_out(exc):
 class MergeStep:
     def main_tip(self):
         """Read main's tip from origin. GitHub can show a move of main late in a PR's base and merge state."""
-        tip = run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], cwd=self.repo).stdout
+        return self.branch_tip("main")
+
+    def branch_tip(self, branch):
+        """Read branch's tip from origin, which a push updates before GitHub shows it."""
+        tip = run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"], cwd=self.repo).stdout
         return tip.split()[0]
 
     def contains(self, wt, head, tip):
@@ -171,10 +175,17 @@ class MergeStep:
             except merge_pr.CheckFailed as exc:
                 raise Stale(str(exc)) from exc  # the next poll fixes a failed check, or waits on a skipped one
             except merge_pr.RulesRefused as exc:
+                # The label's checks of the worker homes can take minutes, so they run before the PR and main's tip
+                # are read again.
+                require_homes(self.engine, self.reviewer)
                 _, current = self.live(check_revisions=False)
                 if current["headRefOid"] != exc.head:  # the next poll reviews the replacement
                     raise Stale(f"{exc}; the PR head is now {current['headRefOid']}") from exc
-                self.label("pr", "needs-owner")
+                # Main's new tip can bring what the rules miss, such as an enforcer. GitHub can show the move late.
+                if (tip := self.origin_main()) != self.main:
+                    raise Stale(f"{exc}; main moved from {self.main} to {tip}, so the next poll updates the "
+                                "branch") from exc
+                self.label("pr", "needs-owner", homes_ready=True)
                 self.record("needs-owner", str(exc))
                 return
             except (TimeoutError, subprocess.TimeoutExpired, RuntimeError) as exc:

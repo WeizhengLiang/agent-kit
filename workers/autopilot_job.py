@@ -41,7 +41,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     def record(self, action, reason, evidence=None):
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
 
-    def live(self, *, escalating=False, check_revisions=True):
+    def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
         n = self.issue["number"]
         issue = gh(self.repo, "issue", "view", str(n), "--repo", self.remote, "--json", ISSUE_FIELDS)
         if issue["state"] != "OPEN" or "autopilot" not in tags(issue) or (
@@ -54,15 +54,16 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                       "isDraft", "closingIssuesReferences")
             if check_revisions:
                 # Once the job read main's tip, origin tells whether main moved. GitHub can show an old base for
-                # hours, and then show main's tip although main stayed put.
-                fields += ("headRefOid",) if self.main else ("headRefOid", "baseRefOid")
+                # hours, and then show main's tip although main stayed put. The job's first check still compares the
+                # base with the queue's read, as GitHub can show a move of main from before the job read its tip.
+                fields += ("headRefOid", "baseRefOid") if first or not self.main else ("headRefOid",)
             for key in fields:
                 if current[key] != self.pr[key]:
                     raise Stale(f"PR {key} changed")
             if self.pinned and current["headRefOid"] != self.pinned:
                 raise Stale(f"PR head moved from {self.pinned} to {current['headRefOid']} while GitHub shows an "
                             "older base than main; the next poll compares it with main's tip")
-            if check_revisions and self.main and (tip := self.origin_main()) != self.main:
+            if check_revisions and check_main and self.main and (tip := self.origin_main()) != self.main:
                 raise Stale(f"main moved from {self.main} to {tip}")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
@@ -80,12 +81,19 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if any(n in refs(p, self.repo_url) for p in prs):
             raise Stale("an open PR already closes this issue")
 
-    def label(self, kind, name):
-        require_homes(self.engine, self.reviewer)
+    def label(self, kind, name, *, homes_ready=False):
+        if not homes_ready:  # a caller that revalidates after these checks, which can take minutes, runs them first
+            require_homes(self.engine, self.reviewer)
         item = self.pr if kind == "pr" else self.issue
         run(["gh", kind, "edit", str(item["number"]), "--repo", self.remote, "--add-label", name],
             cwd=self.repo)
         self.record("label", f"{kind}#{item['number']} {name}")
+
+    def unlabel(self, name):
+        """Take a label off the PR. Unlike adding one, this spends nothing, so it needs no ready home."""
+        n = self.pr["number"]
+        run(["gh", "pr", "edit", str(n), "--repo", self.remote, "--remove-label", name], cwd=self.repo)
+        self.record("unlabel", f"pr#{n} {name}")
 
     def origin_main(self):
         """Read main's tip from origin. If that runs out of time, the next poll reads it again."""
@@ -143,8 +151,8 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             if self.approved:
                 self.approved = approved
 
-    def escalate(self, rounds):
-        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
+    def escalate(self, rounds, *, check_main=True):
+        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS, check_main=check_main)
         if rounds[-1] not in tags(pr):
             raise Stale(f"{rounds[-1]} label changed")
         if "needs-owner" not in tags(pr):
@@ -153,13 +161,16 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             self.label("issue", "needs-owner")
 
     def record_attempt(self, rounds):
+        # The label's checks of the worker homes can take minutes, so they run before the PR and main's tip are read
+        # again. A move of main until the fix round has its label stops the round, as it can make the PR conflict.
+        require_homes(self.engine, self.reviewer)
         # Invalid verdicts accrue to the PR even if a revision moved during review.
         _, current = self.live(check_revisions=rounds == FIX_LABELS)
         labels = tags(current)
         if rounds[-1] in labels:
             raise Stale(f"{rounds[-1]} already used")
         label = rounds[1] if rounds[0] in labels else rounds[0]
-        self.label("pr", label)
+        self.label("pr", label, homes_ready=True)
         return label
 
     def pause_fork(self):
@@ -184,7 +195,12 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if self.action == "needs-owner":
             self.escalate(INVALID_REVIEW_LABELS if INVALID_REVIEW_LABELS[-1] in tags(self.pr) else FIX_LABELS)
             return
-        self.live()
+        if self.action in {"update", "fix", "review", "merge"}:
+            # Read main's tip before the first check of the PR, which reads it again. A move of main, such as one that
+            # makes the PR conflict, can change the action that the queue chose, so it stops the job until a fix round
+            # takes its label.
+            self.main = self.origin_main()
+        self.live(first=True)
         if self.action == "launch":
             self.launch()
             return
@@ -192,9 +208,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             self.pause_fork()
             return
         details = ""
-        # Read main's tip before preparing the checkout. A move of main during the branch update or the reading of CI
-        # logs then stops the checkout.
-        self.main = self.origin_main()
         if self.action == "update":
             if self.update_branch():
                 return

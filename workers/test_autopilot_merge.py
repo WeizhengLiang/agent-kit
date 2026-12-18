@@ -1,5 +1,6 @@
 """Exercise the merge step: product rules at merge, a head or owner change after review, and main moving
 while an approved PR waits for its checks."""
+import dataclasses
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 
 import autopilot as ap
 import merge_pr
+import run_workers
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, inline_job,
                             issue, labels, pr, ready_worker_home, runner_hubs, world)
 
@@ -68,6 +70,48 @@ def test_rules_refusal_of_a_replaced_head_leaves_the_pr_to_the_queue(world, monk
     assert any(r[2] == "skip" and "missing enforcer" in r[3] and SECOND_COMMIT in r[3] for r in world.rows())
     assert len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
     assert world.prs[0]["state"] == "MERGED"
+
+
+@pytest.mark.parametrize("during", ["the rules check", "the readiness checks"])
+@pytest.mark.parametrize("shown", ["old base", "main's tip"])
+def test_rules_refusal_while_main_moves_leaves_the_pr_to_the_next_poll(world, monkeypatch, shown, during):
+    """Review round 3 of PR #113: the merge step read the PR, but not main's tip, before it paused a PR whose rules
+    table the checker refused. During the check another PR merged the missing enforcer into main. GitHub showed main's
+    tip as the PR's base, or not yet. The next poll updates the branch, and the update's rules pass.
+
+    Review of PR #122: the label checks that the worker homes are ready, which can take minutes, and main can move
+    during those checks too."""
+    pull = world.prs[0]
+    world.rules_revisions.add(HEAD)
+    refused = []
+
+    def move_main():
+        world.mains.append(MAIN)
+        pull["mergeStateStatus"] = "BEHIND"
+        if shown == "main's tip":
+            pull["baseRefOid"] = MAIN
+
+    def refuse(rules, head, remaining):
+        refused.append(head)
+        if head == HEAD:
+            if during == "the rules check":
+                move_main()
+            raise merge_pr.RulesRefused("missing enforcer", head)
+
+    for name, engine in run_workers.ENGINES.items():
+        def ready(*args, home_ready=engine.ready, **kw):
+            if during == "the readiness checks" and refused == [HEAD] and MAIN not in world.mains:
+                move_main()
+            return home_ready(*args, **kw)
+        monkeypatch.setitem(run_workers.ENGINES, name, dataclasses.replace(engine, ready=ready))
+    monkeypatch.setattr(merge_pr, "check_rules", refuse)
+    assert world.execute() == 0
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert rows[:3] == [["review", "head checks passed"], [
+        "wait", "up to 900 s for ci to pass on the PR head and a clean merge state"], [
+        "skip", f"missing enforcer; main moved from {BASE} to {MAIN}, so the next poll updates the branch"]], rows
+    assert refused[0] == HEAD and refused[-1] == COMMIT and world.has("gh", "pr", "update-branch")
+    assert pull["state"] == "MERGED" and "needs-owner" not in ap.tags(pull) and len(world.prompts) == 1
 
 
 def test_rules_check_that_outlasts_the_merge_wait_is_retried(world, monkeypatch):
