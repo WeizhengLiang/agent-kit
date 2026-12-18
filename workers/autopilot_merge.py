@@ -174,6 +174,10 @@ class MergeStep:
                 _, current = self.live(check_revisions=False)
                 if current["headRefOid"] != exc.head:  # the next poll reviews the replacement
                     raise Stale(f"{exc}; the PR head is now {current['headRefOid']}") from exc
+                # Main's new tip can bring what the rules miss, such as an enforcer. GitHub can show the move late.
+                if (tip := self.origin_main()) != self.main:
+                    raise Stale(f"{exc}; main moved from {self.main} to {tip}, so the next poll updates the "
+                                "branch") from exc
                 self.label("pr", "needs-owner")
                 self.record("needs-owner", str(exc))
                 return

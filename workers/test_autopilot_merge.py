@@ -70,6 +70,34 @@ def test_rules_refusal_of_a_replaced_head_leaves_the_pr_to_the_queue(world, monk
     assert world.prs[0]["state"] == "MERGED"
 
 
+@pytest.mark.parametrize("shown", ["old base", "main's tip"])
+def test_rules_refusal_while_main_moves_leaves_the_pr_to_the_next_poll(world, monkeypatch, shown):
+    """Review round 3 of PR #113: the merge step read the PR, but not main's tip, before it paused a PR whose rules
+    table the checker refused. During the check another PR merged the missing enforcer into main. GitHub showed main's
+    tip as the PR's base, or not yet. The next poll updates the branch, and the update's rules pass."""
+    pull = world.prs[0]
+    world.rules_revisions.add(HEAD)
+    refused = []
+
+    def refuse(rules, head, remaining):
+        refused.append(head)
+        if head == HEAD:
+            world.mains.append(MAIN)
+            pull["mergeStateStatus"] = "BEHIND"
+            if shown == "main's tip":
+                pull["baseRefOid"] = MAIN
+            raise merge_pr.RulesRefused("missing enforcer", head)
+
+    monkeypatch.setattr(merge_pr, "check_rules", refuse)
+    assert world.execute() == 0
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert rows[:3] == [["review", "head checks passed"], [
+        "wait", "up to 900 s for ci to pass on the PR head and a clean merge state"], [
+        "skip", f"missing enforcer; main moved from {BASE} to {MAIN}, so the next poll updates the branch"]], rows
+    assert refused[0] == HEAD and refused[-1] == COMMIT and world.has("gh", "pr", "update-branch")
+    assert pull["state"] == "MERGED" and "needs-owner" not in ap.tags(pull) and len(world.prompts) == 1
+
+
 def test_rules_check_that_outlasts_the_merge_wait_is_retried(world, monkeypatch):
     world.rules_revisions.add(COMMIT)  # the update brings main's rules table
     behind_after_review(world)

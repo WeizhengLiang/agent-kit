@@ -13,8 +13,8 @@ import pytest
 import autopilot as ap
 import run_workers
 import setup_claude_home
-from test_autopilot import (BASE, COMMIT, MAIN, SECOND_COMMIT, check, claude_world, labels, ready_claude_home,
-                            ready_worker_home, runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, SECOND_COMMIT, UPDATED_AGAIN, World, check, claude_world,
+                            labels, ready_claude_home, ready_worker_home, runner_hubs, world)
 from test_autopilot import issue as make_issue
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
 from test_setup_claude_home import (WORKERS, held_slots, local_claude_runs, undenied_store_outside_the_root,
@@ -26,6 +26,22 @@ from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache
 def fixed_git_settings(monkeypatch, tmp_path_factory):
     """Fixed git settings for every test home, including ready_worker_home's, which autouse fixtures precede."""
     local_claude_runs(monkeypatch, tmp_path_factory.mktemp("runs"))
+
+
+@pytest.fixture(autouse=True)
+def removable_labels(monkeypatch):
+    """The world only adds labels. A fix round that stops as stale takes its label off the PR again."""
+    world_run = World.run
+
+    def run(self, cmd, **kw):
+        if cmd[:3] != ["gh", "pr", "edit"] or "--remove-label" not in cmd:
+            return world_run(self, cmd, **kw)
+        self.calls.append(list(cmd))
+        name = cmd[cmd.index("--remove-label") + 1]
+        pull = next(p for p in self.prs if str(p["number"]) == cmd[3])
+        pull["labels"] = [label for label in pull["labels"] if label["name"] != name]
+        return subprocess.CompletedProcess(cmd, 0, "" if kw.get("text") else b"", "")
+    monkeypatch.setattr(World, "run", run)
 
 
 @pytest.mark.parametrize("kind", ["changes", "ci", "conflict"])
@@ -116,7 +132,8 @@ def test_conflict_fix_starts_resolves_and_pushes_while_github_shows_an_old_base(
 def test_conflict_fix_publishes_only_a_merge_of_mains_tip(world, monkeypatch, during):
     """GitHub still shows an older base of the conflicting PR. While the worker resolves the conflicts with main's tip,
     another PR merges, GitHub shows that tip as the PR's base at last, or the worker merges another commit. A move of
-    main stops the round, and the next round merges main's new tip. GitHub's late base costs no round."""
+    main stops the round, which gives its label back, and the next round merges main's new tip. GitHub's late base
+    costs no round."""
     pull = world.prs[0]
     pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
     world.mains.append(MAIN)
@@ -143,9 +160,10 @@ def test_conflict_fix_publishes_only_a_merge_of_mains_tip(world, monkeypatch, du
     world.execute("--hours", "0.01")
     rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
     if during == "main moves":  # the resolution of the older main is never pushed
-        assert [r[0] for r in rows] == ["update", "label", "skip", "update", "label", "push"], rows
-        assert rows[2][1] == f"main moved from {MAIN} to {later}"
-        assert merged == [MAIN, later] and rows[-1][1].startswith(f"autopilot-fix-2 {COMMIT},")
+        assert [r[0] for r in rows] == ["update", "label", "unlabel", "skip", "update", "label", "push"], rows
+        assert rows[2][1] == "pr#20 autopilot-fix-1" and rows[3][1] == f"main moved from {MAIN} to {later}"
+        assert merged == [MAIN, later] and rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},")
+        assert ap.tags(pull) == {"autopilot-fix-1"}
     elif during == "GitHub shows main's tip":
         assert [r[0] for r in rows] == ["update", "label", "push"], rows
         assert merged == [MAIN] and rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},")
@@ -153,6 +171,63 @@ def test_conflict_fix_publishes_only_a_merge_of_mains_tip(world, monkeypatch, du
         assert [r[1] for r in rows if r[0] == "failure"] == ["merge parent changed"] * 2
         assert merged == [MAIN] * 2 and not world.has("git", "commit") and not world.has("git", "push")
         assert "needs-owner" in ap.tags(pull)
+
+
+@pytest.mark.parametrize("when", ["while the worker runs", "before the push"])
+@pytest.mark.parametrize("kind", ["changes", "ci"])
+def test_fix_round_for_findings_or_failed_ci_pushes_its_work_while_main_moves(world, monkeypatch, kind, when):
+    """Autopilot run 4, 2026-12-18: PR #120's fix round 2 worked for 16 minutes, and the coordinator merged PR #119
+    just before the round pushed. The round discarded its work. Only a conflict fix merges main into the head. A round
+    for review findings or failed CI pushes its fix onto the head it read, and the next poll updates the branch."""
+    pull = world.prs[0]
+    world.update_heads = [UPDATED_AGAIN]  # the update of the round's push
+    if kind == "changes":
+        world.verdict = {"verdict": "changes", "findings": ["handle the empty list"]}
+    else:
+        world.checks = [check(conclusion="failure")]
+
+    def move_main():
+        if MAIN not in world.mains:
+            world.mains.append(MAIN)  # GitHub keeps showing BASE as the PR's base
+            pull["mergeStateStatus"] = "BEHIND"
+            world.verdict = {"verdict": "approve", "findings": []}
+    if when == "while the worker runs":
+        world.after_fix = move_main
+
+    def run(cmd, **kw):
+        if when == "before the push" and cmd[:2] == ["git", "commit"]:
+            move_main()
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    assert [r[1] for r in rows if r[0] == "push"][0].startswith(f"autopilot-fix-1 {COMMIT},"), rows
+    assert not any(r[0] == "skip" for r in rows), rows
+    assert [r[0] for r in rows].count("updated") == 1 and world.merged[UPDATED_AGAIN] == MAIN
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == UPDATED_AGAIN
+    assert ap.tags(pull) == {"autopilot-fix-1"}
+
+
+@pytest.mark.parametrize("round_", [1, 2])
+def test_fix_round_that_stops_as_stale_gives_its_label_back(world, round_):
+    """Autopilot run 4, 2026-12-18: a fix round stopped as stale and kept its label, which the coordinator removed by
+    hand. Here the author pushes while the worker fixes failed CI, so nothing of the round reaches the PR. The round
+    costs the PR no fix round, even when it was the last one, and the PR needs no owner."""
+    pull = world.prs[0]
+    pull["labels"] = labels(*ap.FIX_LABELS[:round_ - 1])
+    world.checks = [check(conclusion="failure")]
+
+    def author_pushes():
+        if pull["headRefOid"] == HEAD:
+            world.advance_head(SECOND_COMMIT)  # its checks pass
+    world.after_fix = author_pushes
+    assert world.execute() == 0
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    label = ap.FIX_LABELS[round_ - 1]
+    assert rows[:4] == [["fix", "failed checks on head"], ["label", f"pr#20 {label}"], ["unlabel", f"pr#20 {label}"],
+                        ["skip", "PR headRefOid changed"]], rows
+    assert not world.has("git", "push") and len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
+    assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS[:round_ - 1])
 
 
 @pytest.mark.parametrize("last_verdict", ["approve", "changes"])

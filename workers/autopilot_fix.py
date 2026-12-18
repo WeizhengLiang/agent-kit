@@ -43,6 +43,10 @@ class FixSteps:
         label = self.record_attempt(FIX_LABELS)
         try:
             yield label
+        except Stale:
+            # A change on GitHub, not the worker, kept the round from the PR, so the PR keeps its fix rounds.
+            self.unlabel(label)
+            raise
         except Exception:
             if label == FIX_LABELS[-1]:
                 self.escalate(FIX_LABELS)
@@ -54,7 +58,9 @@ class FixSteps:
             return
         allowed = launcher._allowed_paths(self.issue["body"])
         baseline = head = self.pr["headRefOid"]
-        if conflict:  # merge the main that the checkout verified. live() stops the round if main moves before the push.
+        # Only a conflict fix merges main, so only its round stops if main moves before the push. Another round pushes
+        # onto the head it read, and the next poll updates the branch.
+        if conflict:  # merge the main that the checkout verified
             merged = run(["git", "merge", "--no-ff", "--no-commit", self.main], cwd=wt, check=False)
             if merged.returncode:
                 conflicts = launcher._changed_paths(wt, run, "--diff-filter=U")
@@ -95,7 +101,7 @@ class FixSteps:
                     slot.close()
                 if engine.json:
                     launcher.claude_report(output)
-                self.live()
+                self.live(check_main=conflict)
                 branch = self.pr["headRefName"]
                 if run(["git", "branch", "--show-current"], cwd=wt).stdout.strip() != branch or (
                         run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip() != head):
@@ -113,7 +119,7 @@ class FixSteps:
                 run(["git", "commit", "-q", "-m", f"Address {label} for PR #{self.pr['number']}\n\n{model}"], cwd=wt)
                 commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
                 launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
-                self.live()
+                self.live(check_main=conflict)
                 run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
                 self.pr["headRefOid"] = commit
                 self.record("push", f"{label} {commit}, {model}")
