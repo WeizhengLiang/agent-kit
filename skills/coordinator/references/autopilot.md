@@ -26,8 +26,10 @@
 3. Start the approved run in the background. Record its PID and console log so the next session can locate it.
 4. Read the run's `<repo>-wt/logs/autopilot-*.tsv` through its final row. Follow its evidence paths for failures and skips.
    Each review keeps its parsed verdict in the `reviews/` folder beside the audit log, as `pr<N>-<first 12 characters of the head>.json`.
+   A later review of the same head gets a file of its own: `-2.json`, `-3.json` and so on. No review replaces an earlier one.
    The file holds the findings, the notes, the lens mode and the lens check ids. The `review` row names it as its evidence.
-   The file is missing if the reviewer returned no valid verdict. Grade the findings and notes as `review-lens.md` describes under "Measure the reviewer".
+   The file stays empty if the reviewer returned no valid verdict. If the verdict could not be kept, a `failure` row says so, and the verdict still applies.
+   Grade the findings and notes as `review-lens.md` describes under "Measure the reviewer".
    List issues **and** PRs with `--state all --label needs-owner --limit 1000000`.
    Read every labeled item. Report each decision, the reason, and the next action to the owner.
    Complete the named local real-data checks on merged changes because unattended reviewers use synthetic inputs.

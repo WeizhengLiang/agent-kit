@@ -109,21 +109,25 @@ def test_daily_reports_an_unusable_kit_checkout(runner_hubs, monkeypatch):
     assert "missing clone" in report and "autopilot" in report
 
 
-@pytest.mark.parametrize("project_logs", ["missing", "escapes-only", "invalid"])
+@pytest.mark.parametrize("project_logs", ["missing", "escapes-only", "unfilled", "invalid"])
 def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypatch, project_logs):
+    """An unfilled file is a review without a valid verdict, so it is no review."""
     import daily
     import review_grade
     owner, project = runner_hubs
     logs, other = owner / "agent-kit-wt/logs", project / "project-wt/logs"
     logs.mkdir(parents=True)
-    review_grade.store(logs, {"repository": "team/agent-kit", "pr": 7, "issue": 3, "head": "a" * 40,
-                              "reviewer": "codex", "verdict": "changes", "findings": ["Done check 1 is unmet."],
-                              "notes": ["L1: Consider a verb."], "lens_mode": "shadow", "lens_checks": ["L1"]})
+    review_grade.store(review_grade.reserve(logs, 7, "a" * 40), {
+        "repository": "team/agent-kit", "pr": 7, "issue": 3, "head": "a" * 40, "reviewer": "codex",
+        "verdict": "changes", "findings": ["Done check 1 is unmet."], "notes": ["L1: Consider a verb."],
+        "lens_mode": "shadow", "lens_checks": ["L1"]})
     assert review_grade.main(["--logs", str(logs), "grade", f"pr7-{'a' * 12}.json#f1", "useful"]) == 0
     assert review_grade.main(["--logs", str(logs), "escape", "--pr", "7", "--text", "Missed a typo."]) == 0
     if project_logs != "missing":
         other.mkdir(parents=True)
         assert review_grade.main(["--logs", str(other), "escape", "--pr", "4", "--text", "Missed."]) == 0
+    if project_logs == "unfilled":
+        review_grade.reserve(other, 4, "b" * 40)
     if project_logs == "invalid":
         (other / "reviews").mkdir()
         (other / "reviews" / f"pr4-{'b' * 12}.json").write_text("{", encoding="utf-8")

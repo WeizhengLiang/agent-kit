@@ -35,17 +35,29 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
     main: str = ""  # main's tip, read from origin before the job prepared its checkout. It must stay there.
     pinned: str = ""  # the only head that a merge publishes while GitHub shows an older base than main
+    kept: str = ""  # the file that the review row named, which the review fills with a valid verdict
 
     @property
     def item(self):
         return f"pr#{self.pr['number']}" if self.pr else f"issue#{self.issue['number']}"
 
     def record(self, action, reason, evidence=None):
+        unkept = None
         if action == "review" and self.pr and self.log and not evidence:
-            # The review of this head stores its verdict there once the reviewer returns a valid one. The checkout
-            # stops the job if the head moved.
-            evidence = review_grade.review_path(Path(self.log).parent, self.pr["number"], self.pr["headRefOid"])
+            # Each review of this head gets a file of its own, so the row's evidence stays its verdict. The checkout
+            # stops the job if the head moved. Without the file, the review still goes on.
+            try:
+                self.kept = evidence = str(review_grade.reserve(
+                    Path(self.log).parent, self.pr["number"], self.pr["headRefOid"]))
+            except (OSError, ValueError) as exc:
+                self.kept, unkept = "", exc
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
+        if unkept:
+            self.unkept("reserving a file for the verdict", unkept, Path(self.log).parent / review_grade.REVIEWS)
+
+    def unkept(self, step, exc, evidence):
+        self.record("failure", f"{step} failed, so review_grade.py cannot grade this review: {detail(exc)}",
+                    evidence)
 
     def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
         n = self.issue["number"]

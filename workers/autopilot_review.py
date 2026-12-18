@@ -233,11 +233,17 @@ class ReviewStep:
         return verdict
 
     def keep(self, verdict, lens):
-        """Store the parsed verdict in reviews/ beside the run's audit log, for review_grade.py. The review row names
-        the file. Without a lens, the reviewer was asked for no notes, so none are kept."""
-        review_grade.store(Path(self.log).parent, {
-            "repository": self.remote, "pr": self.pr["number"], "issue": self.issue["number"],
-            "head": self.pr["headRefOid"], "reviewer": self.reviewer, "verdict": verdict["verdict"],
-            "findings": verdict["findings"], "notes": verdict["notes"] if lens else [],
-            "lens_mode": lens.mode if lens else None,
-            "lens_checks": [check.id for check in lens.checks] if lens else []})
+        """Store the parsed verdict, for review_grade.py, in the file that the review row named. Without a lens, the
+        reviewer was asked for no notes, so none are kept. A failure to store it changes nothing that the verdict
+        does: a failure row reports it, and the review row's record() reported a file it could not reserve."""
+        if not self.kept:
+            return
+        try:
+            review_grade.store(self.kept, {
+                "repository": self.remote, "pr": self.pr["number"], "issue": self.issue["number"],
+                "head": self.pr["headRefOid"], "reviewer": self.reviewer, "verdict": verdict["verdict"],
+                "findings": verdict["findings"], "notes": verdict["notes"] if lens else [],
+                "lens_mode": lens.mode if lens else None,
+                "lens_checks": [check.id for check in lens.checks] if lens else []})
+        except (OSError, ValueError) as exc:
+            self.unkept("storing the verdict", exc, self.kept)

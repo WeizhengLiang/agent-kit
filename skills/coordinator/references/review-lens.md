@@ -50,8 +50,9 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 
 ## Measure the reviewer
 
-Each review keeps its verdict in `<repo>-wt/logs/reviews/`, one JSON file for each PR head. It holds the findings, the notes, the lens mode and the lens check ids.
-`python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs"` grades them. It reads and writes only that folder. It makes no network or GitHub call.
+Each review keeps its verdict in `<repo>-wt/logs/reviews/`, one JSON file for each review. It holds the findings, the notes, the lens mode and the lens check ids.
+A second review of the same PR head gets a file of its own, so a grade stays with the finding or note that it judged.
+`python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs"` grades them. It reads and writes only that folder, and never through a symlink. It makes no network or GitHub call.
 
 1. Each week, run `list`. It prints each finding and note without a grade, with its id.
    Grade about five of them with `grade ID useful|noise|wrong --why "<reason>"`.

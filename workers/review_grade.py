@@ -1,7 +1,9 @@
 """Measure the autopilot reviewer from the files beside a run's audit log, without any network or GitHub call.
 
-Each review stores its verdict in reviews/pr<N>-<head>.json. The coordinator grades its findings and notes in
-review-grades.tsv, and the owner records in review-escapes.tsv each problem that a merged PR's review missed.
+Each review stores its verdict in reviews/pr<N>-<head>.json. A later review of the same head gets its own file,
+pr<N>-<head>-2.json and so on. The coordinator grades the findings and notes in review-grades.tsv, and the owner
+records in review-escapes.tsv each problem that a merged PR's review missed. No file is read or written through a
+symlink.
 
   list                                  the findings and notes without a grade, each with its id
   grade ID useful|noise|wrong [--why]   grade a finding (<file>#f<n>) or a note (<file>#n<n>); a later grade replaces
@@ -11,17 +13,21 @@ review-grades.tsv, and the owner records in review-escapes.tsv each problem that
 """
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 from collections import Counter
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
 
 REVIEWS = "reviews"
 GRADES = "review-grades.tsv"
 ESCAPES = "review-escapes.tsv"
 KINDS = ("useful", "noise", "wrong")
-NAME = re.compile(r"pr[1-9]\d*-[0-9a-f]{12}\.json")
+NAME = re.compile(r"pr[1-9]\d*-[0-9a-f]{12}(?:-[1-9]\d*)?\.json")
 ITEM = re.compile(rf"({NAME.pattern})#([fn])([1-9]\d*)")
 FIELDS = {"f": "findings", "n": "notes"}
 # The tab between fields and each character that ends a line for str.splitlines().
@@ -48,28 +54,98 @@ def one_line(value):
     return BREAKS.sub(" ", value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
 
 
-def review_path(logs, pr, head):
-    return Path(logs) / REVIEWS / f"pr{pr}-{head[:12]}.json"
+def entry(path, at=None):
+    """The status of a folder entry itself, never of a symlink's target, or None if there is no entry."""
+    try:
+        return os.stat(path, dir_fd=at, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
 
 
-def store(logs, review):
-    """Store a review's parsed verdict, and return its path. A later review of the same head replaces it."""
-    path = review_path(logs, review["pr"], review["head"])
-    path.parent.mkdir(exist_ok=True)
-    part = path.with_name(path.name + ".part")  # a reader never sees half a review
-    part.write_text(json.dumps({**review, "reviewed_at": stamp()}, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-    part.replace(path)
+def opened(path, flags, at=None):
+    """Open a file or a folder of the logs folder. A symlink there could point anywhere, so it is refused."""
+    try:
+        return os.open(path, flags | os.O_NOFOLLOW, 0o644, dir_fd=at)
+    except OSError:
+        if (found := entry(path, at)) and stat.S_ISLNK(found.st_mode):
+            raise ValueError(f"refusing to follow the symlink {path}") from None
+        raise
+
+
+def read(path):
+    with os.fdopen(opened(path, os.O_RDONLY), encoding="utf-8") as file:
+        return file.read()
+
+
+@contextmanager
+def folder(path, create=False):
+    """The open reviews folder, or None if it is missing. Each write goes through it, so no symlink redirects one."""
+    if create:
+        with suppress(FileExistsError):
+            path.mkdir()
+    try:
+        fd = opened(path, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def reserve(logs, pr, head):
+    """Create the empty file for a review of a PR head, and return its path. The review row names it.
+
+    The first review of a head gets pr<N>-<head>.json, and each later one the next free name, pr<N>-<head>-2.json and
+    so on. So a review never replaces an earlier one, and a grade of an earlier finding never moves to a later one. A
+    review without a valid verdict leaves its file empty.
+    """
+    with folder(Path(logs) / REVIEWS, create=True) as fd:
+        for n in count(1):
+            name = f"pr{pr}-{head[:12]}{f'-{n}' if n > 1 else ''}.json"
+            try:
+                # O_EXCL takes the name of any entry, a symlink included, and follows none.
+                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd))
+            except FileExistsError:
+                continue
+            return Path(logs) / REVIEWS / name
+
+
+def store(path, review):
+    """Store a review's parsed verdict in the file that reserve() created, and return its path. A reader never sees
+    half a review, and a stored verdict is never replaced."""
+    path = Path(path)
+    data = (json.dumps({**review, "reviewed_at": stamp()}, ensure_ascii=False, indent=2) + "\n").encode()
+    with folder(path.parent, create=True) as fd:
+        if (found := entry(path.name, fd)) and not (stat.S_ISREG(found.st_mode) and found.st_size == 0):
+            raise ValueError(f"refusing to replace {path}: it holds a verdict or is not a file that reserve() created")
+        part = f".{path.name}.{os.urandom(8).hex()}.part"
+        out = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as file:
+                file.write(data)
+            os.replace(part, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(part, dir_fd=fd)
+            raise
     return path
 
 
 def stored(logs):
-    return sorted(path for path in (Path(logs) / REVIEWS).glob("*.json") if NAME.fullmatch(path.name))
+    """The files that hold a verdict. An empty file is a review without a valid verdict. A symlink is no review."""
+    with folder(Path(logs) / REVIEWS) as fd:
+        names = [] if fd is None else os.listdir(fd)
+        return sorted(Path(logs) / REVIEWS / name for name in names if NAME.fullmatch(name) and (
+            found := entry(name, fd)) and stat.S_ISREG(found.st_mode) and found.st_size)
 
 
 def load(path):
     try:
-        review = json.loads(path.read_text(encoding="utf-8"))
+        review = json.loads(read(path))
         if not isinstance(review, dict) or not all(isinstance(review.get(key), list) for key in FIELDS.values()):
             raise ValueError("it needs a list of findings and a list of notes")
         review["reviewed_at"] = moment(review["reviewed_at"])
@@ -87,7 +163,7 @@ def reviews(logs):
 def rows(path):
     """The rows of a file that append() wrote, each with its time parsed. A missing file has none."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = read(path).splitlines()
     except FileNotFoundError:
         return []
     found = []
@@ -103,7 +179,7 @@ def rows(path):
 
 
 def append(path, *fields):
-    with path.open("a", encoding="utf-8") as out:
+    with os.fdopen(opened(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT), "a", encoding="utf-8") as out:
         out.write("\t".join([stamp(), *map(one_line, fields)]) + "\n")
 
 
@@ -124,7 +200,7 @@ def ungraded(logs):
 def grade(logs, item, kind, why):
     match = ITEM.fullmatch(item)
     path = Path(logs) / REVIEWS / match[1] if match else None
-    if not path or not path.is_file() or int(match[3]) > len(load(path)[FIELDS[match[2]]]):
+    if not path or path not in stored(logs) or int(match[3]) > len(load(path)[FIELDS[match[2]]]):
         raise ValueError(f"no finding or note {item} in {Path(logs) / REVIEWS}")
     append(Path(logs) / GRADES, item, kind, why)
 

@@ -56,21 +56,129 @@ def summary(logs, capsys, *args):
     return out.strip()
 
 
+def keep(logs, stored):
+    """Reserve the file for a review of the head, as the review row does, and store the verdict in it."""
+    return review_grade.store(review_grade.reserve(logs, stored["pr"], stored["head"]), stored)
+
+
+@pytest.fixture
+def outside(tmp_path):
+    """A folder beside the logs folder, with an unrelated file that no symlink may redirect a write to."""
+    folder = tmp_path / "outside"
+    folder.mkdir()
+    (folder / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+    return folder
+
+
+def untouched(outside):
+    return {p.name: p.read_text(encoding="utf-8") for p in outside.iterdir()} == {"unrelated.txt": "unrelated\n"}
+
+
 def test_store_writes_the_review_where_its_name_says(logs):
-    path = review_grade.store(logs, review(findings=["Done check 1 is unmet."]))
-    assert path == logs / "reviews" / f"pr20-{HEAD[:12]}.json" == review_grade.review_path(logs, 20, HEAD)
+    reserved = review_grade.reserve(logs, 20, HEAD)
+    assert reserved == logs / "reviews" / f"pr20-{HEAD[:12]}.json" and reserved.read_bytes() == b""
+    path = review_grade.store(reserved, review(findings=["Done check 1 is unmet."]))
+    assert path == reserved
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert stored == {**review(findings=["Done check 1 is unmet."]), "reviewed_at": "2026-12-18T12:00:00+00:00"}
     assert [p.name for p in (logs / "reviews").iterdir()] == [path.name]  # no partial copy is left behind
 
 
+def test_each_review_of_a_head_keeps_its_own_verdict_and_grades(logs, monkeypatch, capsys):
+    """Review of PR #131: a failed fix or a restarted run reviews the same head again. The later review neither replaces
+    the earlier verdict nor takes the grades of its findings."""
+    at(monkeypatch, 1)
+    first = keep(logs, review(findings=["Done check 1 is unmet."]))
+    at(monkeypatch, 0)
+    second = keep(logs, review(findings=["Done check 2 is unmet."], notes=["L1: Consider a verb."]))
+    invalid = review_grade.reserve(logs, 20, HEAD)  # a review without a valid verdict leaves its file empty
+    third = keep(logs, review(findings=["Done check 3 is unmet."]))
+    assert [path.name for path in (first, second, invalid, third)] == [
+        f"pr20-{HEAD[:12]}.json", f"pr20-{HEAD[:12]}-2.json", f"pr20-{HEAD[:12]}-3.json", f"pr20-{HEAD[:12]}-4.json"]
+    assert json.loads(first.read_text(encoding="utf-8"))["findings"] == ["Done check 1 is unmet."]
+    assert invalid.read_bytes() == b"" and review_grade.stored(logs) == sorted([first, second, third])
+    assert cli(logs, "grade", f"{first.name}#f1", "useful") == 0
+    capsys.readouterr()
+    assert cli(logs, "list") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"{second.name}#f1\tDone check 2 is unmet.", f"{second.name}#n1\tL1: Consider a verb.",
+        f"{third.name}#f1\tDone check 3 is unmet."]
+    assert summary(logs, capsys) == (
+        "Last 7 days: reviews 3, findings 3, notes 1, grades useful 1 / noise 0 / wrong 0, escapes 0")
+    assert cli(logs, "grade", f"{invalid.name}#f1", "useful") == 1
+    assert f"no finding or note {invalid.name}#f1" in capsys.readouterr().err
+
+
+def test_store_never_replaces_a_stored_verdict(logs):
+    path = keep(logs, review(findings=["Done check 1 is unmet."]))
+    with pytest.raises(ValueError, match="holds a verdict"):
+        review_grade.store(path, review(findings=["Done check 2 is unmet."]))
+    assert json.loads(path.read_text(encoding="utf-8"))["findings"] == ["Done check 1 is unmet."]
+    assert [p.name for p in (logs / "reviews").iterdir()] == [path.name]
+
+
+def test_a_reviews_symlink_is_refused(logs, outside, capsys):
+    """Review of PR #131: mkdir(exist_ok=True) accepted a reviews/ symlink to another folder."""
+    name = f"pr20-{HEAD[:12]}.json"
+    elsewhere = json.dumps({**review(findings=["Done check 1 is unmet."]), "reviewed_at": NOW.isoformat()})
+    (outside / name).write_text(elsewhere, encoding="utf-8")
+    (logs / "reviews").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        review_grade.reserve(logs, 20, HEAD)
+    for command in (("list",), ("summary",), ("grade", f"{name}#f1", "useful")):
+        assert cli(logs, *command) == 1
+        assert "symlink" in capsys.readouterr().err
+    assert sorted(p.name for p in outside.iterdir()) == [name, "unrelated.txt"]
+    assert (outside / name).read_text(encoding="utf-8") == elsewhere
+    assert not (logs / "review-grades.tsv").exists()
+
+
+def test_a_planted_symlink_never_receives_a_review(logs, outside, capsys):
+    """Review of PR #131: write_text() followed a .part symlink and truncated its target. A symlink at a review's
+    name is taken, so the review gets the next name, and the readers skip the symlink."""
+    folder = logs / "reviews"
+    folder.mkdir()
+    (folder / f"pr20-{HEAD[:12]}.json").symlink_to(outside / "unrelated.txt")
+    (folder / f"pr20-{HEAD[:12]}-2.json.part").symlink_to(outside / "unrelated.txt")
+    (folder / f"pr20-{HEAD[:12]}-3.json").symlink_to(outside / "missing.json")
+    path = keep(logs, review(findings=["Done check 1 is unmet."]))
+    assert path.name == f"pr20-{HEAD[:12]}-2.json" and not path.is_symlink()
+    assert untouched(outside) and review_grade.stored(logs) == [path]
+    assert cli(logs, "list") == 0
+    assert capsys.readouterr().out.splitlines() == [f"{path.name}#f1\tDone check 1 is unmet."]
+    assert cli(logs, "grade", f"pr20-{HEAD[:12]}.json#f1", "useful") == 1
+
+
+def test_store_refuses_a_symlink_where_it_reserved_a_file(logs, outside):
+    path = review_grade.reserve(logs, 20, HEAD)
+    path.unlink()
+    path.symlink_to(outside / "unrelated.txt")
+    with pytest.raises(ValueError, match="holds a verdict"):
+        review_grade.store(path, review(findings=["Done check 1 is unmet."]))
+    assert path.is_symlink() and untouched(outside)
+
+
+@pytest.mark.parametrize(("name", "command"), [
+    ("review-grades.tsv", ("grade", f"pr20-{HEAD[:12]}.json#f1", "useful")),
+    ("review-grades.tsv", ("summary",)),
+    ("review-escapes.tsv", ("escape", "--pr", "20", "--text", "Missed a typo.")),
+    ("review-escapes.tsv", ("summary",)),
+], ids=["grade", "summary-of-grades", "escape", "summary-of-escapes"])
+def test_a_symlinked_tsv_is_refused(logs, outside, capsys, name, command):
+    """Review of PR #131: append() followed a symlink out of the logs folder."""
+    keep(logs, review(findings=["Done check 1 is unmet."]))
+    (logs / name).symlink_to(outside / "unrelated.txt")
+    assert cli(logs, *command) == 1
+    assert "symlink" in capsys.readouterr().err and untouched(outside)
+
+
 def test_list_names_each_finding_and_note_without_a_grade(logs, monkeypatch, capsys):
     at(monkeypatch, 2)
-    review_grade.store(logs, review(findings=["L1: The role\tis missing.", "Done check 2\nis unmet."],
+    keep(logs, review(findings=["L1: The role\tis missing.", "Done check 2\nis unmet."],
                                     notes=["L2: Consider a verb."]))
     at(monkeypatch, 1)
-    review_grade.store(logs, review(pr=21, head=OTHER, findings=[{"message": "an object finding"}]))
-    review_grade.store(logs, review(pr=22, head=OTHER))  # an approval without findings or notes lists nothing
+    keep(logs, review(pr=21, head=OTHER, findings=[{"message": "an object finding"}]))
+    keep(logs, review(pr=22, head=OTHER))  # an approval without findings or notes lists nothing
     assert cli(logs, "list") == 0
     first, second = f"pr20-{HEAD[:12]}.json", f"pr21-{OTHER[:12]}.json"
     assert capsys.readouterr().out.splitlines() == [
@@ -90,7 +198,7 @@ def test_list_names_each_finding_and_note_without_a_grade(logs, monkeypatch, cap
 
 
 def test_grade_appends_a_row_and_a_second_grade_replaces_the_first(logs, monkeypatch, capsys):
-    review_grade.store(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
+    keep(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
     item = f"pr20-{HEAD[:12]}.json#f1"
     at(monkeypatch, 0.5)
     assert cli(logs, "grade", item, "noise", "--why", "Says\tthe role\nis missing;\r\nit is not.") == 0
@@ -112,14 +220,14 @@ def test_grade_appends_a_row_and_a_second_grade_replaces_the_first(logs, monkeyp
 ], ids=["finding-past-the-end", "note-past-the-end", "zero", "unknown-kind", "no-item", "no-review", "path",
         "no-suffix"])
 def test_grade_refuses_an_id_without_a_finding_or_note(logs, capsys, item):
-    review_grade.store(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
+    keep(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
     assert cli(logs, "grade", item, "useful") == 1
     assert f"no finding or note {item}" in capsys.readouterr().err
     assert not (logs / "review-grades.tsv").exists()
 
 
 def test_grade_takes_only_useful_noise_or_wrong(logs):
-    review_grade.store(logs, review(findings=["L1: The role is missing."]))
+    keep(logs, review(findings=["L1: The role is missing."]))
     with pytest.raises(SystemExit) as exit:
         cli(logs, "grade", f"pr20-{HEAD[:12]}.json#f1", "great")
     assert exit.value.code == 2 and not (logs / "review-grades.tsv").exists()
@@ -154,12 +262,12 @@ def test_escape_needs_text(logs, capsys):
 def test_summary_counts_what_the_last_days_recorded(logs, monkeypatch, capsys):
     old, new = f"pr20-{HEAD[:12]}.json", f"pr21-{OTHER[:12]}.json"
     at(monkeypatch, 10)
-    review_grade.store(logs, review(findings=["a", "b", "c"], notes=["L1: n"]))
+    keep(logs, review(findings=["a", "b", "c"], notes=["L1: n"]))
     assert cli(logs, "grade", f"{old}#f1", "wrong") == 0
     assert cli(logs, "grade", f"{old}#f2", "noise") == 0
     assert cli(logs, "escape", "--pr", "19", "--text", "missed long ago") == 0
     at(monkeypatch, 3)
-    review_grade.store(logs, review(pr=21, head=OTHER, findings=["d"], notes=["L2: m", "L1: k"]))
+    keep(logs, review(pr=21, head=OTHER, findings=["d"], notes=["L2: m", "L1: k"]))
     assert cli(logs, "grade", f"{old}#f2", "useful") == 0  # replaces the noise grade
     assert cli(logs, "grade", f"{new}#n1", "noise") == 0
     assert cli(logs, "escape", "--pr", "21", "--text", "missed", "--check", "L2") == 0
@@ -190,12 +298,14 @@ def test_summary_takes_a_positive_whole_number_of_days(logs, days):
     "{", "[]", json.dumps({**review(), "findings": "none", "reviewed_at": NOW.isoformat()}),
     json.dumps({**review(), "notes": None, "reviewed_at": NOW.isoformat()}), json.dumps(review()),
     json.dumps({**review(), "reviewed_at": "yesterday"}),
-    json.dumps({**review(), "reviewed_at": "2026-12-18T12:00:00"}),
-], ids=["truncated", "not-an-object", "findings-not-a-list", "notes-not-a-list", "no-time", "bad-time", "naive-time"])
+    json.dumps({**review(), "reviewed_at": "2026-12-18T12:00:00"}), b"\xff{}",
+], ids=["truncated", "not-an-object", "findings-not-a-list", "notes-not-a-list", "no-time", "bad-time", "naive-time",
+        "not-utf-8"])
 @pytest.mark.parametrize("command", [("list",), ("summary",), ("grade", f"pr20-{HEAD[:12]}.json#f1", "useful")])
 def test_an_invalid_stored_review_is_an_error(logs, capsys, content, command):
     (logs / "reviews").mkdir()
-    (logs / "reviews" / f"pr20-{HEAD[:12]}.json").write_text(content, encoding="utf-8")
+    path = logs / "reviews" / f"pr20-{HEAD[:12]}.json"
+    path.write_bytes(content if isinstance(content, bytes) else content.encode())
     assert cli(logs, *command) == 1
     assert f"pr20-{HEAD[:12]}.json: invalid stored review" in capsys.readouterr().err
     assert not (logs / "review-grades.tsv").exists()
@@ -221,4 +331,5 @@ def test_review_grade_imports_nothing_that_reaches_the_network_or_github():
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert imported <= {"argparse", "collections", "datetime", "json", "os", "re", "sys", "pathlib", "tempfile"}
+    assert imported <= {"argparse", "collections", "contextlib", "datetime", "itertools", "json", "os", "re", "stat",
+                        "sys", "pathlib", "tempfile"}
