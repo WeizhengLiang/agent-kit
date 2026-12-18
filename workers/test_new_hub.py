@@ -291,8 +291,13 @@ def test_create_repo_seeds_main_before_protection_and_labels(offline, check, vis
     form = ".github/ISSUE_TEMPLATE/task.yml"
     files = remote_git("ls-tree", "-r", "--name-only", "main").decode().splitlines()
     workflow, = [path for path in files if path.startswith(".github/workflows/")]
-    assert set(files) == {form, workflow}
+    assert set(files) == {form, workflow, "CONTRIBUTING.md"}
     assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
+    # The template names the default check `ci`. The seeded guide names the hub's required check instead.
+    guide = (KIT / "templates/github/CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert guide.count("`ci`") >= 2
+    expected = guide if check == "ci" else guide.replace("`ci`", f"`{check}`")
+    assert remote_git("show", "main:CONTRIBUTING.md").decode() == expected
     text = remote_git("show", f"main:{workflow}").decode()
     config = yaml.load(text, Loader=yaml.BaseLoader)
     assert {"push", "pull_request"} <= set(config["on"])
@@ -374,6 +379,24 @@ def test_existing_repo_ends_with_ordered_fix_steps(offline, capsys, updates, ste
         for number, line in zip(step_numbers, steps):
             assert all(text in line for text in instructions[number])
     assert not any("PUT" in cmd or "edit" in cmd or "create" in cmd for cmd in calls(offline))
+
+
+@pytest.mark.parametrize("check", ["ci", "build"])
+def test_existing_repo_step_2_puts_contributing_at_the_repository_root(offline, capsys, check):
+    assert run(offline, "--repo", "team/product", "--required-check", check) == 0
+    repo_state(offline, form=False, protection={"strict": True, "contexts": [check]})
+    capsys.readouterr()
+    assert run(offline, "--check") == 1
+    step, = [line.strip() for line in capsys.readouterr().out.splitlines() if line.strip().startswith("2. ")]
+    assert f"CONTRIBUTING.md that names the {check!r} check" in step
+    assert "CONTRIBUTING.md goes at the repository root, not in .github/." in step
+    assert f"Copy missing files from {KIT / 'templates/github'}." in step
+
+
+def test_contributing_template_lists_every_automation_label():
+    import new_hub
+    guide = (KIT / "templates/github/CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert [label for label in new_hub.LABELS if f"`{label}`" not in guide] == []
 
 
 def test_existing_repo_read_error_reports_failure_without_first_setup(offline):
