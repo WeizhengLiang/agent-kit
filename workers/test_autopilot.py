@@ -217,6 +217,8 @@ class World:
                 rc = int(self.mains.index(tip) > self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
+            elif cmd[1:] == ["ls-tree", "main", "--", ".github/review-lens.md"]:
+                out = ""  # main has no review lens
             elif cmd[1] == "ls-tree":
                 assert cmd[-1] == "rules.toml"
                 out = "rules.toml\n" if self.rules_revisions.intersection(cmd) else ""
@@ -443,7 +445,8 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
     for name in ("autopilot.py", "autopilot_ci.py", "autopilot_fix.py", "autopilot_github.py", "autopilot_job.py",
                  "autopilot_merge.py", "autopilot_review.py", "run_workers.py", "setup_codex_home.py",
-                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py"):
+                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py",
+                 "review_lens.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -471,7 +474,7 @@ if tool == "git":
         print("a" * 40 + "\\n" + "b" * 40)
     elif args[0] == "ls-remote":
         print("b" * 40 + "\\trefs/heads/main")
-    else:
+    else:  # ls-tree prints nothing: main has no review lens
         assert args[0] in {"worktree", "fetch", "checkout", "ls-tree", "cat-file"}
 elif tool == "gh":
     if args[0] == "api":
@@ -525,6 +528,7 @@ else:
     assert result.returncode == 0, (result.stderr, rows)
     calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
     assert sum(c[:2] == ["codex", "exec"] for c in calls) == 1
+    assert ["git", "ls-tree", "main", "--", ".github/review-lens.md"] in calls and "\tlens\t" not in rows
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
     assert not list(logs.glob("item-*"))
 

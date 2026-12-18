@@ -7,6 +7,7 @@ from pathlib import Path
 
 from autopilot_github import Stale, run, tags
 from new_hub import INVALID_REVIEW_LABELS
+import review_lens
 import run_workers as launcher
 from setup_codex_home import REVIEW_PROFILE
 
@@ -19,17 +20,34 @@ VERDICT_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
+# A review with a lens asks for text findings and for optional text notes.
+LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
+    **VERDICT_SCHEMA["properties"],
+    "findings": {"type": "array", "items": {"type": "string"}},
+    "notes": {"type": "array", "items": {"type": "string"}},
+}}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
 
 
-def parse_review(raw, reviewer):
+def parse_review(raw, reviewer, lens=None):
+    """The reviewer's verdict. With a lens, a repeated field is invalid, and apply_lens can only make it stricter."""
     def reject_constant(token):
         raise ValueError(f"{token} is not a JSON number")
 
+    def unique_fields(pairs):
+        # json.loads keeps the last copy of a repeated field. An earlier copy could hide a finding from apply_lens.
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise ValueError(f"invalid reviewer {key}: a lens review repeats it")
+            seen.add(key)
+        return dict(pairs)
+
+    options = {"parse_constant": reject_constant, "object_pairs_hook": unique_fields if lens else None}
     comments = []
     if reviewer == "claude":
-        result = json.loads(raw, parse_constant=reject_constant)
+        result = json.loads(raw, **options)
         if not isinstance(result, dict) or result.get("is_error") or "structured_output" not in result:
             raise ValueError("Claude returned no successful structured output")
         review = result["structured_output"]
@@ -39,7 +57,7 @@ def parse_review(raw, reviewer):
         # verdict can end in "comments:", so the first such line starts the comments.
         body, *comments = re.split(r"(?im)^[^\n]*comments?:[ \t]*\r?\n", raw, maxsplit=1)
         block = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", body.strip(), re.DOTALL)
-        review = json.loads(block[1] if block else body, parse_constant=reject_constant)
+        review = json.loads(block[1] if block else body, **options)
 
     if not isinstance(review, dict):
         raise ValueError("review must be an object")
@@ -52,7 +70,7 @@ def parse_review(raw, reviewer):
     if comments:
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
-    return review
+    return apply_lens(review) if lens else review
 
 
 def review_diff(wt):
@@ -90,6 +108,45 @@ def review_diff(wt):
     return "".join(sections)
 
 
+def lens_prompt(lens):
+    """The review instructions that a lens with checks adds before the issue."""
+    first = {level: next((c.id for c in lens.checks if c.level == level), None) for level in review_lens.LEVELS}
+    lines = [f"Apply this review lens from main. Its mode is {lens.mode}.", f"Judge: {lens.judge}", "Checks:",
+             *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
+    if lens.ignore:
+        lines += ["Ignore:", *(f"- {item}" for item in lens.ignore)]
+    lines += ["Rules:", "- An unmet Done check item is always a finding, as without the lens. Write it without a lens "
+              "check id, also when it repeats a lens check. The rules below cover the other lens problems."]
+    if lens.mode == "shadow":
+        lines.append("- The mode is shadow, so a lens problem is a note that starts with the check id and a colon, "
+                     f'for example "{lens.checks[0].id}: ...".')
+    else:
+        if first["required"]:
+            lines.append("- A [required] check that the change fails is a finding that starts with the check id and "
+                         f'a colon, for example "{first["required"]}: ...".')
+        if first["advice"]:
+            lines.append("- A problem with an [advice] check is a note that starts with the check id and a colon, "
+                         f'for example "{first["advice"]}: ...".')
+    lines += ["- An item under Ignore is never a finding or a note.",
+              "- Each finding and each note is a plain string. Any finding requests changes. "
+              "Notes never change the verdict."]
+    return "\n".join(lines) + "\n\n"
+
+
+def apply_lens(review):
+    """Check a lens review's strings, and make its verdict stricter, never looser.
+
+    Each finding stays a finding, and the fix round reads only the findings. Any finding requests changes, even if the
+    reviewer approved. The rule reads no check id, so neither the mode nor the format of a finding can get around it.
+    Notes never change the verdict.
+    """
+    notes = review.get("notes", [])
+    for key, value in (("findings", review["findings"]), ("notes", notes)):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"invalid reviewer {key}: a lens review needs a list of strings")
+    return {**review, "verdict": "changes" if review["findings"] else review["verdict"], "notes": notes}
+
+
 def codex_review_cmd(instruction, result):
     """The Codex reviewer, under the worker home's read-only review profile.
 
@@ -104,12 +161,34 @@ def codex_review_cmd(instruction, result):
 
 
 class ReviewStep:
+    def review_lens(self, wt):
+        """The lens with checks on the review clone's main, or None to review as without a lens.
+
+        The PR head cannot change the lens that reviews it: checkout() verified that the clone's main is main's tip.
+        An invalid lens does not stop the review, which runs without it. A Git failure does stop it: git cat-file fails
+        alike for a missing path and an unreadable object, so only an empty ls-tree means that main has no lens.
+        """
+        listed = run(["git", "ls-tree", "main", "--", review_lens.PATH], cwd=wt).stdout
+        if not listed:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
+            return None
+        _, kind, oid = listed.partition("\t")[0].split()
+        try:
+            if kind != "blob":
+                raise ValueError(f"it is a {kind}, not a file")
+            lens = review_lens.parse_lens(run(["git", "cat-file", "blob", oid], cwd=wt, text=False).stdout.decode())
+        except ValueError as exc:
+            self.record("lens", f"reviewing without the invalid {review_lens.PATH} on main: {exc}")
+            return None
+        return lens if lens.checks else None
+
     def review(self, wt, scratch):
         head = self.pr["headRefOid"]
-        schema = json.dumps(VERDICT_SCHEMA)
+        lens = self.review_lens(wt)
+        schema = json.dumps(LENS_VERDICT_SCHEMA if lens else VERDICT_SCHEMA)
         prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
                   f"Return a verdict matching this JSON schema: {schema}. "
                   "Request changes for unmet requirements.\n\n"
+                  f"{lens_prompt(lens) if lens else ''}"
                   f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
         if self.reviewer == "claude":
             diff = review_diff(wt)
@@ -142,8 +221,11 @@ class ReviewStep:
                     slot.close()
                 raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
                 print(raw, flush=True)
-                return parse_review(raw, self.reviewer)
+                verdict = parse_review(raw, self.reviewer, lens)
             except (OSError, subprocess.SubprocessError, ValueError):
                 if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
                     self.escalate(INVALID_REVIEW_LABELS)
                 raise
+        if lens and verdict["notes"]:
+            self.record("notes", " | ".join(verdict["notes"]))
+        return verdict

@@ -11,5 +11,6 @@ Run this command from the session's start folder. Append the quoted folder, `--c
 uv run --directory "${CLAUDE_PROJECT_DIR}" --no-project --python '>=3.11' "${CLAUDE_SKILL_DIR}/run.py" "$repo"
 ```
 
-`--create-repo` creates a private repo, or a public one with `--public`. It seeds the task form, the CI workflow and `CONTRIBUTING.md` on `main`, configures squash merges and branch deletion, protects `main`, then adds labels. It refuses an existing repo. `CONTRIBUTING.md` sits at the repo root and names the required check. It explains the team workflow to teammates without the kit.
-For an existing repo, follow the printed order. Configure merge settings, open a first PR with the form, workflow and `CONTRIBUTING.md`, merge on green, protect `main`, then add labels. Report the script's launch step, failures and fix steps.
+`--create-repo` creates a private repo, or a public one with `--public`. It seeds the task form, the CI workflow, `.github/review-lens.md` and `CONTRIBUTING.md` on `main`, configures squash merges and branch deletion, protects `main`, then adds labels. It refuses an existing repo. `CONTRIBUTING.md` sits at the repo root and names the required check. It explains the team workflow to teammates without the kit.
+For an existing repo, follow the printed order. Configure merge settings, open a first PR with the form, workflow, review lens and `CONTRIBUTING.md`, merge on green, protect `main`, then add labels. Report the script's launch step, failures and fix steps.
+Then ask the owner: "Who judges this work in the real world, and which references do you have?" Plan the first lens issue from the answer, as the coordinator's [review lens reference](../coordinator/references/review-lens.md) describes.

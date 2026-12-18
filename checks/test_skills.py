@@ -10,7 +10,8 @@ from stack_check import CODE_SUFFIXES
 
 KIT = Path(__file__).resolve().parents[1]
 SKILLS = KIT / "skills"
-ACTIONS = {"start", "issues", "workers", "review", "merge", "autopilot", "milestone", "kit-change", "new-project"}
+ACTIONS = {"start", "issues", "review-lens", "workers", "review", "merge", "autopilot", "milestone", "kit-change",
+           "new-project"}
 SCRIPT_SUFFIX = "|".join(re.escape(ext) for ext in sorted(CODE_SUFFIXES))
 SCRIPT_PATH = re.compile(rf"(?<![\w.-])(?:[\w.-]+/)*[\w.-]+(?:{SCRIPT_SUFFIX})\b")
 

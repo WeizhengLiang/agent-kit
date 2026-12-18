@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import review_lens
 from test_setup_codex_home import MACHINE_SETTINGS, developer_settings, isolate_machine_settings, ready_worker_home
 
 KIT = Path(__file__).resolve().parents[1]
@@ -291,8 +293,11 @@ def test_create_repo_seeds_main_before_protection_and_labels(offline, check, vis
     form = ".github/ISSUE_TEMPLATE/task.yml"
     files = remote_git("ls-tree", "-r", "--name-only", "main").decode().splitlines()
     workflow, = [path for path in files if path.startswith(".github/workflows/")]
-    assert set(files) == {form, workflow, "CONTRIBUTING.md"}
+    assert set(files) == {form, workflow, "CONTRIBUTING.md", ".github/review-lens.md"}
     assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
+    lens = remote_git("show", "main:.github/review-lens.md")
+    assert lens == (KIT / "templates/github/review-lens.md").read_bytes()
+    assert review_lens.parse_lens(lens.decode()).checks == ()  # reviews stay as they were until the owner adds checks
     # The template names the default check `ci`. The seeded guide names the hub's required check instead.
     guide = (KIT / "templates/github/CONTRIBUTING.md").read_text(encoding="utf-8")
     assert guide.count("`ci`") >= 2
@@ -391,6 +396,27 @@ def test_existing_repo_step_2_puts_contributing_at_the_repository_root(offline, 
     assert f"CONTRIBUTING.md that names the {check!r} check" in step
     assert "CONTRIBUTING.md goes at the repository root, not in .github/." in step
     assert f"Copy missing files from {KIT / 'templates/github'}." in step
+    assert ".github/review-lens.md" in step and (KIT / "templates/github/review-lens.md").is_file()
+
+
+def test_check_does_not_require_a_review_lens(offline, capsys):
+    """A repository that exists can have no lens on main. Its reviews then run as without one."""
+    assert run(offline, "--repo", "team/product") == 0
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    assert "review-lens" not in capsys.readouterr().out
+    assert not any("review-lens" in arg for cmd in calls(offline) for arg in cmd)
+
+
+def test_private_review_references_stay_in_the_folder_that_no_repo_can_take():
+    """A hub can hold a repo named review-refs, whose checkout could commit $hub/review-refs. Codex review of PR #128."""
+    import new_hub
+    guide = (KIT / "skills/coordinator/references/review-lens.md").read_text(encoding="utf-8")
+    assert {path.split("/")[1] for path in re.findall(r"\$hub/[\w./-]+", guide)} == {"notes"}
+    assert "`$hub/notes/review-refs/`" in guide
+    new_hub.validate_config({"repos": {"team/review-refs": "ci"}, "kit": str(KIT), "kit_owner": False})
+    with pytest.raises(ValueError, match="conflicts with the hub layout"):
+        new_hub.validate_config({"repos": {"team/notes": "ci"}, "kit": str(KIT), "kit_owner": False})
 
 
 def test_contributing_template_lists_every_automation_label():

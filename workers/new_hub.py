@@ -385,7 +385,9 @@ def seed_files(check, public):
         content = re.sub(r"(?m)^(\s+runs-on:) .*$", r"\1 ubuntu-latest", content)
     # The contributing guide names the default check `ci`, which becomes the hub's required check.
     guide = (template / "CONTRIBUTING.md").read_text(encoding="utf-8").replace("`ci`", f"`{check}`")
+    # The lens has no checks, so reviews run as without one until the owner adds checks.
     return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode(),
+            ".github/review-lens.md": (template / "review-lens.md").read_bytes(),
             "CONTRIBUTING.md": guide.encode("utf-8")}
 
 
@@ -399,8 +401,8 @@ def seed_main(checkout, files):
         with path.open("xb") as out:
             out.write(content)
     command("git", "add", "--", *files, cwd=checkout)
-    command("git", "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost",
-            "commit", "-m", "Add the task issue form, starter CI workflow and contributing guide", "--", *files,
+    command("git", "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "commit", "-m",
+            "Add the task issue form, starter CI workflow, review lens and contributing guide", "--", *files,
             cwd=checkout)
     command("git", "-c", "credential.https://github.com.helper=",
             "-c", "credential.https://github.com.helper=!gh auth git-credential",
@@ -492,8 +494,8 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
             check_clone(hub, repo)
 
     if create_repo:
-        print(f"seed main with the task form, {check} workflow and CONTRIBUTING.md, configure merges, protect main "
-              "and add labels")
+        print(f"seed main with the task form, {check} workflow, review lens and CONTRIBUTING.md, configure merges, "
+              "protect main and add labels")
         if not dry:
             check_push_targets(checkout, repo, owners)
             seed_main(checkout, files)
@@ -663,8 +665,9 @@ def print_setup_steps(hub, repo, check, missing, public):
         # self-hosted runner.
         runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
                   if public else "")
-        print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml, a workflow running the {check!r} job and a "
-              f"CONTRIBUTING.md that names the {check!r} check. Copy missing files from {KIT / 'templates/github'}. "
+        print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml, a workflow running the {check!r} job, "
+              f".github/review-lens.md and a CONTRIBUTING.md that names the {check!r} check. "
+              f"Copy missing files from {KIT / 'templates/github'}. "
               "CONTRIBUTING.md goes at the repository root, not in .github/. The other files go into .github/. "
               f"{runner}If the repo is empty, initialize main with a README first.")
         print(f"  3. Squash merge the PR when {check!r} is green.")
