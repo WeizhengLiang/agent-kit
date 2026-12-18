@@ -63,6 +63,17 @@ ROOT_MARKERS = [".git"]
 # The largest checkout config that the check reads. The checkout controls the file.
 CHECKOUT_CONFIG_MAX = 1 << 20
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+# What toml_1_0() reads of TOML 1.1, which Codex reads, beyond the TOML 1.0 that tomllib reads. A string, from its
+# opening quote to its end, or to the end of its line or the text when it has none:
+TOML_STRING = re.compile("|".join([
+    r'"""(?:[^"\\]|\\.|""?(?!"))*(?:"{3,})?',  # multi-line basic, which may end with up to 2 quotes of its own
+    r"'''(?:[^']|''?(?!'))*(?:'{3,})?",  # multi-line literal, the same
+    r'"(?:[^"\\\n]|\\[^\n])*"?',  # basic
+    r"'[^'\n]*'?",  # literal
+]), re.S)
+TOML_ESCAPE = re.compile(r"\\(?:(e)|x([0-9A-Fa-f]{2})|.)", re.S)  # in a basic string: \e and \xHH, or another
+TOML_TIME = re.compile(r"\d\d:\d\d(?![\d:.])")  # a time without seconds, after a character that is not of a time
+TOML_PLAIN = re.compile(r"""[^"'#\r\n\[\]{},0-9]+|.""", re.S)  # a run that toml_1_0() copies, or a single character
 
 
 class HomeNotReady(ValueError):
@@ -437,15 +448,23 @@ def main_checkout(root: Path) -> Path:
 
 def trust_entries(projects: object) -> dict[Path, tuple[str, bool]]:
     """The folders that the [projects] of a home's config.toml name, each with its key and whether it is trusted.
-    Where several keys name one folder, a trusted one wins."""
+    Where several keys name one folder, a trusted one wins.
+
+    Codex runs with a key that names no folder: ~user/folder for an account that does not exist, for which Path raises
+    RuntimeError, or a path with a NUL, for which it raises ValueError. Such a key cannot name the run's folder.
+    """
     entries: dict[Path, tuple[str, bool]] = {}
     for key, settings in (projects.items() if isinstance(projects, dict) else ()):
         level = settings.get("trust_level") if isinstance(settings, dict) else None
-        path = Path(key).expanduser()
-        if level in ("trusted", "untrusted") and path.is_absolute():
-            folder = path.resolve()
-            if not entries.get(folder, ("", False))[1]:
-                entries[folder] = (key, level == "trusted")
+        if level not in ("trusted", "untrusted"):
+            continue
+        try:
+            path = Path(key).expanduser()
+            folder = path.resolve() if path.is_absolute() else None
+        except (RuntimeError, ValueError):
+            continue
+        if folder is not None and not entries.get(folder, ("", False))[1]:
+            entries[folder] = (key, level == "trusted")
     return entries
 
 
@@ -487,6 +506,78 @@ def loaded_configs(home_config: dict, folder: Path) -> list[tuple[Path, str]]:
     return loaded
 
 
+def toml_1_0(text: str) -> str:
+    """text, a TOML 1.1 document, as the TOML 1.0 document with the same content, which tomllib reads.
+
+    TOML 1.1 adds newlines, comments and a comma after the last pair in an inline table, the escapes \\e and \\xHH in
+    a basic string, and times without seconds. An inline table's newlines move to the end of its line, so the lines
+    after it keep their numbers. Each quote, bracket and brace stays. Where the result reads but Codex refuses the
+    text, such as for a control character in a comment in an inline table, Codex does not start.
+    """
+    def escape(match: re.Match) -> str:
+        return "\\u001b" if match[1] else f"\\u00{match[2]}" if match[2] else match[0]
+
+    def before(k: int) -> int:
+        """The index of the last element of out before k that is not a space or tab."""
+        k -= 1
+        while k >= 0 and not out[k].strip(" \t"):
+            k -= 1
+        return k
+
+    out: list[str] = []
+    brackets: list[str] = []  # the open arrays and inline tables, innermost last
+    tables = moved = 0  # the open inline tables, and the newlines taken from them on the current line
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'":
+            end = TOML_STRING.match(text, i).end()
+            out.append(TOML_ESCAPE.sub(escape, text[i:end]) if c == '"' else text[i:end])
+        elif c == "#":
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            if not tables:
+                out.append(text[i:end])
+        elif c == "\n" or text.startswith("\r\n", i):
+            end = i + 1 + (c == "\r")
+            if tables:
+                out.append(" ")
+                moved += 1
+            else:
+                out.append(text[i:end] + "\n" * moved)
+                moved = 0
+        elif c in "[{":
+            end = i + 1
+            brackets.append(c)
+            tables += c == "{"
+            out.append(c)
+        elif c in "]}":
+            end = i + 1
+            if brackets and brackets.pop() == "{":
+                tables -= 1
+                comma = before(len(out))
+                if c == "}" and out[comma] == "," and out[before(comma)] not in ("{", ","):
+                    out[comma] = ""
+            out.append(c)
+        elif (time := TOML_TIME.match(text, i)) and (i == 0 or text[i - 1] not in "0123456789:+-"):
+            end = time.end()
+            out.append(time[0] + ":00")
+        else:
+            end = TOML_PLAIN.match(text, i).end()
+            out.append(text[i:end])
+        i = end
+    return "".join(out) + "\n" * moved
+
+
+def loads_toml_1_1(text: str) -> dict:
+    """Parse TOML 1.1, which Codex reads. tomllib reads TOML 1.0, so text that it refuses it reads again as
+    toml_1_0() gives it, and an error is then that of the converted text."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return tomllib.loads(toml_1_0(text))
+
+
 def read_checkout_config(config: Path) -> dict:
     """Parse a .codex/config.toml that a checkout controls, without reading a file outside the checkout or more than
     CHECKOUT_CONFIG_MAX bytes.
@@ -505,7 +596,7 @@ def read_checkout_config(config: Path) -> dict:
     if len(data) > CHECKOUT_CONFIG_MAX:
         raise ValueError(f"it is larger than {CHECKOUT_CONFIG_MAX} bytes")
     try:
-        return tomllib.loads(data.decode("utf-8"))
+        return loads_toml_1_1(data.decode("utf-8"))
     except RecursionError as exc:  # tomllib recurses once for each nested array or inline table
         raise ValueError("it nests too deeply to parse") from exc
 
@@ -520,7 +611,9 @@ def require_profiles_apply(folder: Path, *checkouts: Path, home: Path | None = N
     try:
         home = worker_home() if home is None else home
         loaded = loaded_configs(tomllib.loads((home / "config.toml").read_text(encoding="utf-8")), folder)
-    except (OSError, ValueError, RecursionError) as exc:
+    # RuntimeError holds tomllib's RecursionError and, before Python 3.13, Path.resolve()'s error for a link loop. A
+    # launch removes its new worktree on HomeNotReady alone.
+    except (OSError, ValueError, RuntimeError) as exc:
         raise HomeNotReady(f"cannot check which configs the worker Codex home lets Codex load for a run in {folder}: "
                            f"{exc}\n{setup_command()}") from exc
     problems = []

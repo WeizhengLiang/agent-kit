@@ -17,7 +17,7 @@ from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
-from test_setup_codex_home import NESTED_ARRAYS, SANDBOX_MODE, codex_config_in, selected_profile, trust
+from test_setup_codex_home import NESTED_ARRAYS, SANDBOX_MODE, TOML_1_1, codex_config_in, selected_profile, trust
 
 REAL_RUN = subprocess.run
 
@@ -331,16 +331,19 @@ def test_codex_review_step_runs_the_review_command(world, monkeypatch, ready_wor
     assert cmd == autopilot_review.codex_review_cmd(instruction, Path(cmd[cmd.index("-o") + 1]))
 
 
-@pytest.mark.parametrize("case", ["trusted", "untrusted", "nested arrays"])
+@pytest.mark.parametrize("case", ["trusted", "untrusted", "nested arrays", "TOML 1.1", "harmless TOML 1.1"])
 def test_codex_review_never_runs_in_a_trusted_checkout_whose_codex_config_sets_sandbox_mode(world, monkeypatch,
                                                                                            ready_worker_home, case):
     """The PR can add .codex/config.toml. Codex loads it when the worker home trusts the review's checkout, and its
     sandbox_mode makes Codex ignore the review profile and read every file: the review could quote a credential in
     the comment that autopilot posts. -c default_permissions does not outrank it. Codex review of PR #108.
 
-    A config too deeply nested to parse stops autopilot in the same way. Codex review of PR #121."""
+    A config too deeply nested to parse stops autopilot in the same way. A config in TOML 1.1, which Codex reads, stops
+    it by its sandbox_mode, and without one lets the review run. Codex review of PR #121."""
     trusted = case != "untrusted"
-    text = NESTED_ARRAYS if case == "nested arrays" else SANDBOX_MODE
+    text = {"nested arrays": NESTED_ARRAYS, "TOML 1.1": TOML_1_1 + SANDBOX_MODE,
+            "harmless TOML 1.1": TOML_1_1}.get(case, SANDBOX_MODE)
+    runs = case in ("untrusted", "harmless TOML 1.1")
 
     def run(cmd, **kw):
         result = world.run(cmd, **kw)
@@ -350,9 +353,9 @@ def test_codex_review_never_runs_in_a_trusted_checkout_whose_codex_config_sets_s
             codex_config_in(Path(kw["cwd"]), text)
         return result
     monkeypatch.setattr(subprocess, "run", run)
-    assert world.execute("--reviewer", "codex") == int(trusted)
+    assert world.execute("--reviewer", "codex") == int(not runs)
     reviews = [c for c in world.calls if c[:3] == ["codex", "exec", "review"]]
-    if not trusted:
+    if runs:
         assert len(reviews) == 1 and world.has("gh", "pr", "merge")
         return
     stops = [r[3] for r in world.rows() if r[2] == "stop"]

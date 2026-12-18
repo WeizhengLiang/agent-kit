@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import math
 import os
@@ -774,7 +775,12 @@ SYNTHETIC = "synthetic-value-4f1c"
     (f'[permissions.agent-kit-worker.filesystem]\n"~/.ssh" = "read"\n"{SYNTHETIC}" = "write"\n',
      "permissions.agent-kit-worker"),
     (f'permissions.agent-kit-reviewer.extends = ":workspace"\nnote = "{SYNTHETIC}"\n', "permissions.agent-kit-reviewer"),
-], ids=["sandbox_mode", "profile", "profile sandbox_mode", "quoted profile", "worker profile", "review profile"])
+    # TOML 1.1, which Codex reads: an \xHH escape in a key, and an inline table over lines with trailing commas.
+    (f'"sandbox\\x5fmode" = "danger-full-access"\nmodel = "{SYNTHETIC}"\n', "sandbox_mode"),
+    (f'profiles = {{\n  quick = {{ sandbox_mode = "workspace-write", }}, # {SYNTHETIC}\n}}\n',
+     "profiles.quick.sandbox_mode"),
+], ids=["sandbox_mode", "profile", "profile sandbox_mode", "quoted profile", "worker profile", "review profile",
+        "TOML 1.1 escaped key", "TOML 1.1 inline profile"])
 def test_a_trusted_checkout_whose_codex_config_bypasses_the_profiles_is_refused(ready_worker_home, tmp_path, text,
                                                                                  key):
     """Codex loads a trusted checkout's .codex/config.toml. Its sandbox_mode, or that of the config profile it selects,
@@ -870,6 +876,10 @@ def test_trust_in_the_checkout_or_a_folder_above_it_counts(ready_worker_home, tm
 
 SANDBOX_MODE = 'sandbox_mode = "danger-full-access"\n'
 NESTED_ARRAYS = "x = " + "[" * 1000 + "]" * 1000 + "\n"  # tomllib raises RecursionError, not ValueError
+# TOML 1.1 that Codex 0.172.0 reads and tomllib, which reads TOML 1.0, refuses: a trailing comma in an inline table.
+TOML_1_1 = "features = { untrusted_as_tool_output = true, }\n"
+# A [projects] key that names no folder, with which Codex 0.172.0 runs: Path raises RuntimeError for it.
+UNKNOWN_USERS_FOLDER = "~agent-kit-no-such-user/elsewhere"
 
 
 @pytest.mark.parametrize(("markers", "loaded"), [
@@ -1003,6 +1013,93 @@ def test_a_trusted_checkout_config_that_the_check_cannot_read_safely_is_refused(
         setup.require_profiles_apply(checkout)
     assert f"\ncannot read {config}, trusted by [projects.{json.dumps(str(checkout))}]: " in str(error.value)
     assert str(outside) not in str(error.value) and SYNTHETIC not in str(error.value)
+
+
+@pytest.mark.parametrize("key", [UNKNOWN_USERS_FOLDER, "/elsewhere\0checkout"], ids=["unknown user", "NUL"])
+def test_a_project_entry_that_names_no_folder_is_skipped(ready_worker_home, tmp_path, key):
+    """Codex 0.172.0 runs with a [projects] key that names no folder: ~user/folder for an account that does not exist,
+    for which Path raises RuntimeError, or a path with a NUL, for which it raises ValueError. The check reads every
+    entry for every checkout, and a RuntimeError escaped the readiness contract, so a launch left its worktree and
+    branch behind. The check skips such an entry, and still refuses a trusted checkout. Codex review of PR #121."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    config = codex_config_in(checkout, SANDBOX_MODE)
+    trust(ready_worker_home, key)
+    assert setup.require_profiles_apply(checkout) is None
+    trust(ready_worker_home, checkout)
+    trusted = f"{config}, trusted by [projects.{json.dumps(str(checkout))}]"
+    with pytest.raises(setup.HomeNotReady, match=re.escape(trusted)):
+        setup.require_profiles_apply(checkout)
+
+
+def test_a_runtime_error_in_the_check_is_a_readiness_refusal(ready_worker_home, tmp_path, monkeypatch):
+    """A launch removes its new worktree and branch on HomeNotReady alone. Before Python 3.13, which the kit supports,
+    Path.resolve() raises RuntimeError for a link loop. Codex review of PR #121."""
+    def loop(*_):
+        raise RuntimeError("Symlink loop")
+    monkeypatch.setattr(setup, "project_root", loop)
+    with pytest.raises(setup.HomeNotReady, match="^cannot check which configs .*: Symlink loop\n"):
+        setup.require_profiles_apply(tmp_path)
+
+
+# TOML 1.1 that Codex 0.172.0 reads and tomllib refuses, without a key that bypasses the profiles.
+TOML_1_1_FORMS = {
+    "trailing comma": TOML_1_1,
+    "inline table over lines": 'shell_environment_policy = {\n  inherit = "core", # "}\n  set = { A = "1", },\n}\n',
+    "escapes": 'notify = ["printf", "\\e[1m\\x41"]\n',
+    "time without seconds": "x = 07:32\ny = 1979-05-27T07:32-07:00\n",
+    "CRLF": "features = {\r\n  untrusted_as_tool_output = true,\r\n}\r\n",
+}
+
+
+@pytest.mark.parametrize("text", TOML_1_1_FORMS.values(), ids=TOML_1_1_FORMS.keys())
+def test_a_trusted_checkout_config_in_toml_1_1_is_read(ready_worker_home, tmp_path, text):
+    """Codex 0.172.0 reads TOML 1.1, and tomllib reads TOML 1.0. Such a harmless setting must not stop autopilot, and
+    sandbox_mode beside it is refused by name, not as a file that the check cannot read. Codex review of PR #121."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    trust(ready_worker_home, checkout)
+    config = codex_config_in(checkout, text)
+    assert setup.require_profiles_apply(checkout) is None
+    codex_config_in(checkout, text + SANDBOX_MODE)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_profiles_apply(checkout)
+    assert f"\n{config}, trusted by " in str(error.value) and "\nsandbox_mode: " in str(error.value)
+    assert "danger-full-access" not in str(error.value)
+
+
+def test_toml_1_1_reads_as_codex_reads_it():
+    """Codex 0.172.0 reads this document. Quotes, braces and # keep their meaning in strings and comments, and a
+    tomllib error names the line of the file."""
+    text = ('a = { b = 1, c = [2,\n 3], # "}{\n}\n'
+            's = "\\e\\x41\\\\x41\\u00e9"\n'
+            'm = """\n\\x41"\\e"""\n'
+            "l = '\\x41'\n"
+            "t = 07:32\n"
+            "d = 1979-05-27T07:32-07:00\n"
+            "e = { f = \"#\", g = '}', }\r\n"
+            '# a comment with { and "\n'
+            "h = [{ i = 1,\n}, { j = 2 }]\n")
+    assert setup.loads_toml_1_1(text) == {
+        "a": {"b": 1, "c": [2, 3]}, "s": "\x1bA\\x41\u00e9", "m": 'A"\x1b', "l": "\\x41", "t": dt.time(7, 32),
+        "d": dt.datetime(1979, 5, 27, 7, 32, tzinfo=dt.timezone(dt.timedelta(hours=-7))),
+        "e": {"f": "#", "g": "}"}, "h": [{"i": 1}, {"j": 2}]}
+    with pytest.raises(tomllib.TOMLDecodeError, match="at line 4,"):
+        setup.loads_toml_1_1("x = {\n  a = 1,\n}\ny = \n")
+
+
+@pytest.mark.parametrize("text", ["x = { , }\n", "x = { a = 1,, }\n", "x = { a = 1,\n} y = 2\n", "x = 07:32:1\n",
+                                  "x = 07:32.5\n", "\u00fc = 1\n", 'x = "\\x4"\n'],
+                         ids=["lone comma", "double comma", "value after a table", "one-digit seconds",
+                              "fraction without seconds", "non-ASCII bare key", "short \\x escape"])
+def test_a_trusted_checkout_config_that_is_not_toml_1_1_is_refused(ready_worker_home, tmp_path, text):
+    """Codex 0.172.0 refuses to start with each of these. The check cannot know its keys, so it refuses too."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    config = codex_config_in(checkout, text)
+    trust(ready_worker_home, checkout)
+    with pytest.raises(setup.HomeNotReady, match=re.escape(f"\ncannot read {config}, trusted by ")):
+        setup.require_profiles_apply(checkout)
 
 
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):

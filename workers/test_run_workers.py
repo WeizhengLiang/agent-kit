@@ -31,9 +31,9 @@ import setup_codex_home  # noqa: E402
 from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
                                     local_claude_runs, ready_claude_home, synthetic_git_only,
                                     undenied_store_outside_the_root, watch_temp_folders)
-from test_setup_codex_home import (NESTED_ARRAYS, NEXT_MODEL, SANDBOX_MODE, TEST_MODELS, break_worker_home,
-                                   codex_config_in, ready_worker_home, refresh_command, selected_profile, trust,
-                                   write_models_cache)
+from test_setup_codex_home import (NESTED_ARRAYS, NEXT_MODEL, SANDBOX_MODE, TEST_MODELS, TOML_1_1, UNKNOWN_USERS_FOLDER,
+                                   break_worker_home, codex_config_in, ready_worker_home, refresh_command,
+                                   selected_profile, trust, write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
@@ -388,7 +388,8 @@ def switch_codex_home(home):
     return other
 
 
-@pytest.mark.parametrize("case", ["untrusted", "trusted", "nested arrays", "stack names another home"])
+@pytest.mark.parametrize("case", ["untrusted", "unknown user's folder", "trusted", "TOML 1.1", "nested arrays",
+                                  "stack names another home"])
 def test_codex_launch_removes_a_worktree_whose_trusted_codex_config_sets_sandbox_mode(tmp_path, monkeypatch, capsys,
                                                                                       ready_worker_home, case):
     """sandbox_mode in a loaded config makes Codex ignore the worker profile and read every file, and the launch's
@@ -396,15 +397,19 @@ def test_codex_launch_removes_a_worktree_whose_trusted_codex_config_sets_sandbox
     trusts the checkout, whose trust a linked worktree takes. Codex review of PR #108 (issue #89).
 
     A config too deeply nested to parse is refused too, and the check reads the home that the run's CODEX_HOME names,
-    even when stack.toml names another by then. Codex review of PR #121."""
+    even when stack.toml names another by then. A trusted config in TOML 1.1, which Codex reads, is refused by its key,
+    and a launch runs when the home also names a folder of an account that does not exist. Codex review of PR #121."""
     repo = (tmp_path / "repo").resolve()
     wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
     real_run = subprocess.run
     real_run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"],
              cwd=repo, check=True, capture_output=True)
-    if case != "untrusted":
+    runs = case in ("untrusted", "unknown user's folder")
+    if case == "unknown user's folder":
+        trust(ready_worker_home, UNKNOWN_USERS_FOLDER)
+    elif not runs:
         trust(ready_worker_home, repo)
-    text = NESTED_ARRAYS if case == "nested arrays" else SANDBOX_MODE
+    text = {"nested arrays": NESTED_ARRAYS, "TOML 1.1": TOML_1_1 + SANDBOX_MODE}.get(case, SANDBOX_MODE)
     run, calls = fake()
     homes = []
 
@@ -418,10 +423,10 @@ def test_codex_launch_removes_a_worktree_whose_trusted_codex_config_sets_sandbox
             homes.append(Path(kw["env"]["CODEX_HOME"]))
         return run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", worktree)
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == int(case != "untrusted")
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == int(not runs)
     out = capsys.readouterr().out
     added = calls.index(["git", "worktree", "add", "-q", "-b", "1-replay-a-hand-pokerkit", str(wt), SHA])
-    if case == "untrusted":
+    if runs:
         assert "failed" not in out and homes == [ready_worker_home]
         return
     assert out.startswith("#1: failed: ") and str(ready_worker_home / "config.toml") in out
