@@ -383,7 +383,10 @@ def seed_files(check, public):
         # A public repo runs the code of every PR branch. Its jobs name a GitHub-hosted runner, so no repository
         # or organization CI_RUNS_ON variable can send them to a self-hosted runner.
         content = re.sub(r"(?m)^(\s+runs-on:) .*$", r"\1 ubuntu-latest", content)
-    return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode()}
+    # The contributing guide names the default check `ci`, which becomes the hub's required check.
+    guide = (template / "CONTRIBUTING.md").read_text(encoding="utf-8").replace("`ci`", f"`{check}`")
+    return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode(),
+            "CONTRIBUTING.md": guide.encode("utf-8")}
 
 
 def seed_main(checkout, files):
@@ -397,7 +400,8 @@ def seed_main(checkout, files):
             out.write(content)
     command("git", "add", "--", *files, cwd=checkout)
     command("git", "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost",
-            "commit", "-m", "Add the task issue form and starter CI workflow", "--", *files, cwd=checkout)
+            "commit", "-m", "Add the task issue form, starter CI workflow and contributing guide", "--", *files,
+            cwd=checkout)
     command("git", "-c", "credential.https://github.com.helper=",
             "-c", "credential.https://github.com.helper=!gh auth git-credential",
             "push", "--set-upstream", "origin", "refs/heads/main", cwd=checkout)
@@ -488,7 +492,8 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
             check_clone(hub, repo)
 
     if create_repo:
-        print(f"seed main with the task form and {check} workflow, configure merges, protect main and add labels")
+        print(f"seed main with the task form, {check} workflow and CONTRIBUTING.md, configure merges, protect main "
+              "and add labels")
         if not dry:
             check_push_targets(checkout, repo, owners)
             seed_main(checkout, files)
@@ -658,9 +663,10 @@ def print_setup_steps(hub, repo, check, missing, public):
         # self-hosted runner.
         runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
                   if public else "")
-        print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml and a workflow running the {check!r} job. "
-              f"Copy missing files from {KIT / 'templates/github'} into .github/. {runner}"
-              "If the repo is empty, initialize main with a README first.")
+        print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml, a workflow running the {check!r} job and a "
+              f"CONTRIBUTING.md that names the {check!r} check. Copy missing files from {KIT / 'templates/github'}. "
+              "CONTRIBUTING.md goes at the repository root, not in .github/. The other files go into .github/. "
+              f"{runner}If the repo is empty, initialize main with a README first.")
         print(f"  3. Squash merge the PR when {check!r} is green.")
     if "protection" in missing:
         print(f"  4. Protect main with the strict {check!r} check, require a PR with 0 approvals and enforce admins.")
