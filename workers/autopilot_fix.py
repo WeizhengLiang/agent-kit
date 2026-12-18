@@ -4,7 +4,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from autopilot_github import Stale, blockers, gh, remaining, run, tags
-from new_hub import FIX_LABELS
+from new_hub import FIX_LABELS, detail
 import run_workers as launcher
 
 
@@ -39,6 +39,8 @@ class FixSteps:
 
     @contextmanager
     def fix_round(self, conflict):
+        """Reserve a fix round for the engine's run and the checks of its work, up to the push. Its commit can reach
+        the PR only through the push, which fix() runs after the round."""
         # Revalidate the PR and reserve the fix right before the engine starts, even if it then crashes.
         label = self.record_attempt(FIX_LABELS)
         try:
@@ -51,8 +53,7 @@ class FixSteps:
                 raise
         except Stale:
             # A change on GitHub, not the worker, kept the round from the PR, so the PR keeps its fix rounds. The
-            # escalation of a failed last round can find such a change too, such as an author's push that Git's
-            # refusal of the round's push reveals.
+            # escalation of a failed last round can find such a change too, such as an author's push.
             self.unlabel(label)
             raise
 
@@ -124,6 +125,20 @@ class FixSteps:
                 commit = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
                 launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
                 self.live(check_main=conflict)
-                run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
-                self.pr["headRefOid"] = commit
-                self.record("push", f"{label} {commit}, {model}")
+        # Git can publish the commit and still fail, as when it runs out of time before it reads origin's reply. So
+        # after a failed push the round keeps its label unless origin's branch shows that the commit is not there.
+        try:
+            run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+            note = ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            tip = self.branch_tip(branch)  # if origin does not answer either, the next poll finds out
+            if tip == head:  # Git did not publish the commit
+                if label == FIX_LABELS[-1]:  # a stop as stale keeps the label: Git can still publish a late push
+                    self.escalate(FIX_LABELS, check_main=conflict)
+                raise
+            if tip != commit:  # another push came first, and Git refused the round's, so the PR keeps its fix rounds
+                self.unlabel(label)
+                raise Stale(f"PR head moved from {head} to {tip} before the round's push") from exc
+            note = f"; origin has it although Git failed: {detail(exc)}"
+        self.pr["headRefOid"] = commit
+        self.record("push", f"{label} {commit}, {model}{note}")

@@ -1,4 +1,5 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
+import dataclasses
 import os
 import shutil
 import signal
@@ -209,6 +210,46 @@ def test_fix_round_for_findings_or_failed_ci_pushes_its_work_while_main_moves(wo
 
 
 @pytest.mark.parametrize("round_", [1, 2])
+@pytest.mark.parametrize("kind", ["changes", "ci"])
+def test_main_moving_while_the_fix_label_checks_the_homes_stops_the_round(world, monkeypatch, kind, round_):
+    """Review of PR #122: a round for review findings or failed CI read the PR and main's tip, and then its label
+    checked the worker homes, which can take minutes. Another PR merged during those checks and made this PR conflict.
+    The round took its label and pushed a fix that left the conflict, so after a last round the next poll asked for the
+    owner. Until the round has its label, a move of main stops it, and the next round resolves the conflicts."""
+    pull = world.prs[0]
+    pull["labels"] = labels(*ap.FIX_LABELS[:round_ - 1])
+    if kind == "changes":
+        world.verdict = {"verdict": "changes", "findings": ["handle the empty list"]}
+    else:
+        world.checks = [check(conclusion="failure")]
+    preparing = []  # the fix round has its command, and the label's checks of the worker homes come next
+
+    for name, engine in run_workers.ENGINES.items():
+        def ready(*args, home_ready=engine.ready, **kw):
+            if preparing and "deadline" in kw and MAIN not in world.mains:
+                world.mains.append(MAIN)  # GitHub keeps showing BASE as the PR's base
+                pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+            return home_ready(*args, **kw)
+        monkeypatch.setitem(run_workers.ENGINES, name, dataclasses.replace(engine, ready=ready))
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["uv", "cache", "dir"]:
+            preparing.append(cmd)
+        return world.run(cmd, **kw)
+    stop_after_push(world, monkeypatch, run)
+    world.execute("--hours", "0.01")
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    stop = rows.index(["skip", f"main moved from {BASE} to {MAIN}"])
+    assert rows[stop - 1][0] == "fix" and not any(r[0] == "label" for r in rows[:stop]), rows
+    assert [r[0] for r in rows[stop:]] == ["skip", "update", "label", "push"], rows
+    label = ap.FIX_LABELS[round_ - 1]
+    assert rows[-1][1].startswith(f"{label} {COMMIT},") and ap.tags(pull) == set(ap.FIX_LABELS[:round_]), rows
+    assert world.has("git", "merge", "--no-ff", "--no-commit", MAIN)
+    fixes = [p for p in world.prompts if "Review the diff" not in p]
+    assert len(fixes) == 1 and "Resolve the merge conflicts" in fixes[0]
+
+
+@pytest.mark.parametrize("round_", [1, 2])
 def test_fix_round_that_stops_as_stale_gives_its_label_back(world, round_):
     """Autopilot run 4, 2026-12-18: a fix round stopped as stale and kept its label, which the coordinator removed by
     hand. Here the author pushes while the worker fixes failed CI, so nothing of the round reaches the PR. The round
@@ -230,6 +271,17 @@ def test_fix_round_that_stops_as_stale_gives_its_label_back(world, round_):
     assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS[:round_ - 1])
 
 
+def origin_branch(world, cmd, answers=True):
+    """Answer a read of the PR branch's tip from origin, which the world's PR head shows. Return None for another
+    command."""
+    if cmd[:2] != ["git", "ls-remote"] or cmd[-1] != f"refs/heads/{world.prs[0]['headRefName']}":
+        return None
+    world.calls.append(list(cmd))
+    if not answers:
+        raise subprocess.TimeoutExpired(cmd, 60)
+    return subprocess.CompletedProcess(cmd, 0, f"{world.prs[0]['headRefOid']}\t{cmd[-1]}\n", "")
+
+
 @pytest.mark.parametrize("meanwhile", ["the author pushes", "main moves"])
 def test_last_fix_round_whose_push_fails_gives_its_label_back_only_if_the_pr_changed(world, monkeypatch, meanwhile):
     """Review of PR #122: the author pushed after the last fix round's final check of the PR, so Git refused the
@@ -249,14 +301,14 @@ def test_last_fix_round_whose_push_fails_gives_its_label_back_only_if_the_pr_cha
                 world.mains.append(MAIN)  # GitHub keeps showing BASE as the PR's base
                 pull["mergeStateStatus"] = "BEHIND"
             raise subprocess.CalledProcessError(1, cmd, stderr="error: failed to push some refs")
-        return world.run(cmd, **kw)
+        return origin_branch(world, cmd) or world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
     world.execute()
     rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
     label = ["label", f"pr#20 {ap.FIX_LABELS[-1]}"]
     if meanwhile == "the author pushes":
         assert rows[:4] == [["fix", "failed checks on head"], label, ["unlabel", label[1]],
-                            ["skip", "PR headRefOid changed"]], rows
+                            ["skip", f"PR head moved from {HEAD} to {SECOND_COMMIT} before the round's push"]], rows
         assert len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
         assert pull["state"] == "MERGED" and ap.tags(pull) == {ap.FIX_LABELS[0]}
     else:
@@ -265,6 +317,40 @@ def test_last_fix_round_whose_push_fails_gives_its_label_back_only_if_the_pr_cha
         assert {r[0] for r in rows[5:]} <= {"skip"}, rows  # later polls leave the PR to its owner
         assert len(world.prompts) == 1 and pull["state"] == "OPEN"
         assert ap.tags(pull) == {*ap.FIX_LABELS, "needs-owner"} and "needs-owner" in ap.tags(world.issues[0])
+
+
+@pytest.mark.parametrize("origin", ["answers", "does not answer"])
+def test_last_fix_round_whose_push_ran_out_of_time_after_origin_took_it_keeps_its_label(world, monkeypatch, origin):
+    """Review of PR #122: origin took the last fix round's commit, but Git ran out of time before it read origin's
+    reply. The escalation took the published commit for another push, stopped the job as stale and gave the label back,
+    so when the fix's check failed the next poll published a third fix. A round whose commit can be on the PR keeps its
+    label. If origin does not answer either, the next poll finds the PR with or without the commit."""
+    pull = world.prs[0]
+    pull["labels"] = labels(ap.FIX_LABELS[0])
+    world.checks = [check(conclusion="failure")]
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "push"] and pull["headRefOid"] == HEAD:
+            world.run(cmd, **kw)
+            world.checks = [check(head=COMMIT, conclusion="failure")]  # the fix does not pass its check
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return origin_branch(world, cmd, answers=origin == "answers") or world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute()
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    label = ap.FIX_LABELS[-1]
+    assert rows[:2] == [["fix", "failed checks on head"], ["label", f"pr#20 {label}"]], rows
+    if origin == "answers":
+        assert rows[2][0] == "push" and rows[2][1].startswith(f"{label} {COMMIT},"), rows
+        assert "Git failed" in rows[2][1] and "timed out after 60 seconds" in rows[2][1], rows
+    else:
+        assert rows[2][0] == "failure", rows
+    assert rows[3:6] == [["needs-owner", "two fix rounds used"], ["label", "pr#20 needs-owner"],
+                         ["label", "issue#1 needs-owner"]], rows
+    assert not any(r[0] == "unlabel" for r in rows), rows
+    assert len([c for c in world.calls if c[:2] == ["git", "push"]]) == 1 and len(world.prompts) == 1
+    assert pull["state"] == "OPEN" and pull["headRefOid"] == COMMIT
+    assert ap.tags(pull) == {*ap.FIX_LABELS, "needs-owner"} and "needs-owner" in ap.tags(world.issues[0])
 
 
 @pytest.mark.parametrize("last_verdict", ["approve", "changes"])

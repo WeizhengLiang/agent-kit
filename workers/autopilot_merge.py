@@ -56,7 +56,11 @@ def comparison_timed_out(exc):
 class MergeStep:
     def main_tip(self):
         """Read main's tip from origin. GitHub can show a move of main late in a PR's base and merge state."""
-        tip = run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], cwd=self.repo).stdout
+        return self.branch_tip("main")
+
+    def branch_tip(self, branch):
+        """Read branch's tip from origin, which a push updates before GitHub shows it."""
+        tip = run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"], cwd=self.repo).stdout
         return tip.split()[0]
 
     def contains(self, wt, head, tip):

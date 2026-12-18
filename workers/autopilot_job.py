@@ -161,13 +161,16 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             self.label("issue", "needs-owner")
 
     def record_attempt(self, rounds):
+        # The label's checks of the worker homes can take minutes, so they run before the PR and main's tip are read
+        # again. A move of main until the fix round has its label stops the round, as it can make the PR conflict.
+        require_homes(self.engine, self.reviewer)
         # Invalid verdicts accrue to the PR even if a revision moved during review.
         _, current = self.live(check_revisions=rounds == FIX_LABELS)
         labels = tags(current)
         if rounds[-1] in labels:
             raise Stale(f"{rounds[-1]} already used")
         label = rounds[1] if rounds[0] in labels else rounds[0]
-        self.label("pr", label)
+        self.label("pr", label, homes_ready=True)
         return label
 
     def pause_fork(self):
