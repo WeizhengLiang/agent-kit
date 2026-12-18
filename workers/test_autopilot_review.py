@@ -384,9 +384,9 @@ def test_claude_review_frees_its_slot_before_it_reads_or_records_the_verdict(cla
     """Recording an invalid review makes GitHub requests and checks the homes again. Other hubs share the slots."""
     parsed = []
 
-    def parse(raw, reviewer):
+    def parse(*args):
         parsed.append(held_slots(claude_world.claude_home))
-        return parse_review(raw, reviewer)
+        return parse_review(*args)
     monkeypatch.setattr(autopilot_review, "parse_review", parse)
     if failure == "invalid-verdict":
         claude_world.verdict = {"verdict": "maybe", "findings": []}
@@ -509,11 +509,18 @@ def json_schema(world):
 TEMPLATE_LENS = (Path(__file__).resolve().parents[1] / "templates/github/review-lens.md").read_text(encoding="utf-8")
 
 
+NO_SECTIONS = "expected the sections ## Mode, ## Judge, ## Checks, ## Ignore, ## Sources in this order, got none"
+
+
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
-@pytest.mark.parametrize("main_lens", [None, "", TEMPLATE_LENS, test_review_lens.lens(checks=""),
-                                       test_review_lens.lens(mode="warn")],
-                         ids=["none", "empty", "template", "no-checks", "invalid"])
-def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch, tmp_path, reviewer, main_lens):
+@pytest.mark.parametrize(("main_lens", "error"), [
+    (None, None), (TEMPLATE_LENS, None), (test_review_lens.lens(checks=""), None),
+    (test_review_lens.lens(mode="warn"), "unknown mode 'warn'; use shadow or block"),
+    # A truncated lens is invalid, not absent: it would silently drop its checks. Codex review of PR #128.
+    ("", NO_SECTIONS), (" \n\n", NO_SECTIONS),
+], ids=["none", "template", "no-checks", "invalid", "empty", "blank"])
+def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch, tmp_path, reviewer, main_lens,
+                                                              error):
     lens_on_main(world, monkeypatch, tmp_path, main_lens)
     assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
     assert world.prompts == [prompt_before_lenses(world, reviewer)]
@@ -521,9 +528,9 @@ def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch
         assert json_schema(world) == SCHEMA_BEFORE_LENSES
     assert not lens_rows(world, "notes")
     invalid = lens_rows(world, "lens")
-    if main_lens and "warn" in main_lens:  # the review runs without the lens and logs why
+    if error:  # the review runs without the lens and logs why
         [row] = invalid
-        assert row[1] == "pr#20" and "unknown mode 'warn'; use shadow or block" in row[3]
+        assert row[1] == "pr#20" and row[3] == f"reviewing without the invalid .github/review-lens.md on main: {error}"
     else:
         assert not invalid
 
@@ -592,6 +599,12 @@ def fix_ends_the_run(world, monkeypatch):
     pytest.param(LENS, "changes", ["L2: A bullet has no result."], ["L1: Also check page one."],
                  id="block-advice-only-approves"),
     pytest.param(LENS, "approve", [], ["L1: Consider a summary line."], id="block-notes-keep-approval"),
+    # A required check's finding in block mode requests changes, though the reviewer approved, and the notes stay
+    # notes. Codex review of PR #128.
+    pytest.param(LENS, "approve", ["L1: The role is missing."], [], id="block-required-finding-overrides-approval"),
+    pytest.param(LENS, "approve", ["L1: The role is missing.", "L2: A bullet has no result."], ["L1: Also page one."],
+                 id="block-required-finding-overrides-approval-with-notes"),
+    pytest.param(SHADOW_LENS, "approve", ["L1: The role is missing."], [], id="shadow-required-finding-approves"),
 ])
 def test_lens_levels_move_findings_to_notes_that_never_reach_a_fix(world, monkeypatch, tmp_path, lens, verdict,
                                                                      findings, notes):
@@ -603,8 +616,8 @@ def test_lens_levels_move_findings_to_notes_that_never_reach_a_fix(world, monkey
     kept = [f for f in findings if not (f.startswith(("L1:", "L2:")) and (shadow or f.startswith("L2:")))]
     moved = notes + [f for f in findings if f not in kept]
     assert world.has("gh", "pr", "merge") == (not kept)
-    [row] = lens_rows(world, "notes")
-    assert row[1] == "pr#20" and row[3] == " | ".join(moved)
+    rows = lens_rows(world, "notes")
+    assert [(row[1], row[3]) for row in rows] == ([("pr#20", " | ".join(moved))] if moved else [])
     fixes = lens_rows(world, "fix")
     if kept:
         assert [row[3] for row in fixes] == ["Review requested changes: " + json.dumps(kept)]
@@ -645,3 +658,70 @@ def test_apply_lens_matches_whole_check_ids_and_only_text_findings():
     # A request for changes without findings stays one, as today.
     assert autopilot_review.apply_lens({"verdict": "changes", "findings": []}, lens) == {
         "verdict": "changes", "findings": [], "notes": []}
+
+
+def test_apply_lens_requests_changes_only_for_a_required_finding_in_block_mode():
+    lens = parse_lens(LENS)
+    other = {"verdict": "approve", "findings": ["Check CI."]}
+    assert autopilot_review.apply_lens(other, lens) == {**other, "notes": []}
+    required = {"verdict": "approve", "findings": ["Check CI.", "[P1] L1: The role is missing."], "notes": ["L1: x"]}
+    assert autopilot_review.apply_lens(required, lens) == {**required, "verdict": "changes"}
+
+
+# Codex appends its native comments after the verdict: a priority, a title and the place, then an indented body.
+NATIVE_ADVICE = "- [P2] L2: Missing a result — src/resume.md:3-3\n  The second bullet has no measured result."
+NATIVE_REQUIRED = "- [P1] L1: The role is on page two — src/resume.md:9-9\n  The first screen names no role."
+NATIVE_DONE = "- [P1] Add the page title — src/resume.md:1-1\n  Done check 1 asks for a title."
+
+
+def codex_output(verdict, *comments, heading="Full review comments:"):
+    return json.dumps(verdict) + f"\n\n{heading}\n\n" + "\n\n".join(comments) + "\n"
+
+
+@pytest.mark.parametrize(("lens", "raw", "review"), [
+    pytest.param(LENS, codex_output({"verdict": "changes", "findings": ["L2: Missing a result"]}, NATIVE_ADVICE),
+                 {"verdict": "approve", "findings": [], "notes": ["L2: Missing a result", NATIVE_ADVICE]},
+                 id="advice-comment-with-priority-moves"),
+    pytest.param(LENS, codex_output({"verdict": "approve", "findings": []}, "- L2: Missing a result", NATIVE_DONE,
+                                    heading="Review comment:"),
+                 {"verdict": "changes", "findings": [NATIVE_DONE], "notes": ["- L2: Missing a result"]},
+                 id="done-comment-after-a-lens-comment-stays"),
+    pytest.param(LENS, codex_output({"verdict": "approve", "findings": []}, NATIVE_REQUIRED),
+                 {"verdict": "changes", "findings": [NATIVE_REQUIRED], "notes": []}, id="block-required-comment-stays"),
+    pytest.param(SHADOW_LENS, codex_output({"verdict": "approve", "findings": []}, NATIVE_REQUIRED, NATIVE_ADVICE),
+                 {"verdict": "approve", "findings": [], "notes": [NATIVE_REQUIRED, NATIVE_ADVICE]},
+                 id="shadow-comments-move"),
+    pytest.param(SHADOW_LENS, codex_output({"verdict": "approve", "findings": []}, NATIVE_DONE),
+                 {"verdict": "changes", "findings": [NATIVE_DONE], "notes": []}, id="other-comment-requests-changes"),
+])
+def test_lens_sorts_each_native_codex_comment_by_its_own_level(lens, raw, review):
+    """Codex review of PR #128: the whole comments section was one finding, so its first line decided for all of it,
+    and a priority prefix hid the check id."""
+    assert parse_review(raw, "codex", parse_lens(lens)) == review
+
+
+def test_native_codex_comments_stay_one_finding_without_a_lens():
+    raw = codex_output({"verdict": "approve", "findings": []}, "- L2: Missing a result", NATIVE_DONE)
+    assert parse_review(raw, "codex") == {"verdict": "changes",
+                                          "findings": ["- L2: Missing a result\n\n" + NATIVE_DONE]}
+
+
+def test_native_codex_lens_comments_never_reach_a_fix(world, monkeypatch, tmp_path):
+    lens_on_main(world, monkeypatch, tmp_path, LENS)
+
+    def run(cmd, **kw):
+        result = previous(cmd, **kw)
+        if cmd[:3] == ["codex", "exec", "review"]:
+            file = Path(cmd[cmd.index("-o") + 1])
+            file.write_text(file.read_text() + "\n\nFull review comments:\n\n" + NATIVE_ADVICE + "\n\n" + NATIVE_DONE)
+        return result
+    previous = subprocess.run
+    monkeypatch.setattr(subprocess, "run", run)
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = {"verdict": "changes", "findings": ["L2: Missing a result"]}
+    assert world.execute() == 0 and not world.has("gh", "pr", "merge")
+    [row] = lens_rows(world, "notes")
+    assert row[3] == " ".join(f"L2: Missing a result | {NATIVE_ADVICE}".split())
+    [fix] = lens_rows(world, "fix")
+    assert fix[3] == " ".join(("Review requested changes:\n" + json.dumps([NATIVE_DONE], ensure_ascii=False)).split())
+    assert "Add the page title" in world.prompts[-1] and "Missing a result" not in world.prompts[-1]

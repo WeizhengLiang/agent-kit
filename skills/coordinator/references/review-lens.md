@@ -7,7 +7,7 @@ A product repository can hold a review lens at `.github/review-lens.md`. The len
 1. Read the references that the owner gives.
 2. Turn each point that matters to the judge into a check that a reviewer can test on a diff.
 3. Give each check an id (`L1`, `L2`, ...) and a level: `[required]` or `[advice]`.
-4. End each check with its source ids, such as `(source: R1, R3)`.
+4. End each check with its source ids, such as `(source: R1, R3)`. A long check can go on over indented lines. Start each item at the start of its line: an indented item is an error.
 5. Under `## Ignore`, list what the judge does not care about. Reviewers never raise these items.
 6. Check a draft with `python3 "$kit/workers/review_lens.py" "$draft"`. It prints `OK` or each error.
 
@@ -49,6 +49,6 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 ## What the reviewer does with it
 
 - Without a lens on `main`, or with a lens without checks, the review is the same as before lenses.
-- With an invalid lens, the review runs without it. The autopilot log gets a `lens` row with the error.
+- With an invalid lens, the review runs without it. The autopilot log gets a `lens` row with the error. An empty lens file is invalid.
 - With a valid lens, the reviewer returns notes beside its findings. The log gets a `notes` row for the PR.
 - Notes never change the verdict. A fix round gets only the findings.

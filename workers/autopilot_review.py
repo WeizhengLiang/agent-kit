@@ -28,9 +28,12 @@ LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
 }}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
+# A lens finding starts with its check id, perhaps after markup and a Codex priority such as "- [P2] ".
+LENS_ID = re.compile(r"\W*(?:\[P\d+\]\W*)?(L\d+)\b")
 
 
-def parse_review(raw, reviewer):
+def parse_review(raw, reviewer, lens=None):
+    """The reviewer's verdict. With a lens, apply_lens enforces its levels on each finding and native Codex comment."""
     def reject_constant(token):
         raise ValueError(f"{token} is not a JSON number")
 
@@ -56,6 +59,10 @@ def parse_review(raw, reviewer):
         value = review.get(key)
         if not isinstance(value, types[field["type"]]) or ("enum" in field and value not in field["enum"]):
             raise ValueError(f"invalid reviewer {key}")
+    if lens:
+        # Each native comment starts with "- " at the start of a line, and its body is indented.
+        native = [c.strip() for c in re.split(r"(?m)^(?=- )", comments[0]) if c.strip()] if comments else []
+        return apply_lens(review, lens, native)
     if comments:
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
@@ -120,23 +127,34 @@ def lens_prompt(lens):
     return "\n".join(lines) + "\n\n"
 
 
-def apply_lens(review, lens):
-    """Enforce the lens levels on a parsed review, whatever the reviewer chose.
+def apply_lens(review, lens, native=()):
+    """Enforce the lens levels on a parsed review and its native Codex comments, whatever the reviewer chose.
 
     In shadow mode, a finding that starts with a lens check id moves to the notes. In block mode, only a finding that
-    starts with an advice check's id does. A request for changes whose findings all moved becomes an approval. Notes
-    never change the verdict, and the fix round reads only the findings.
+    starts with an advice check's id does. A native comment or a required check's finding that stays requests
+    changes, even if the reviewer approved. Otherwise a request for changes whose findings all moved becomes an
+    approval. Notes never change the verdict, and the fix round reads only the findings.
     """
     notes = review.get("notes", [])
     if not isinstance(notes, list):
         raise ValueError("invalid reviewer notes")
     levels = {check.id: check.level for check in lens.checks}
-    findings, moved = [], []
-    for finding in review["findings"]:
-        named = isinstance(finding, str) and re.match(r"\W*(L\d+)\b", finding)
-        level = levels.get(named[1]) if named else None
-        (moved if level and (lens.mode == "shadow" or level == "advice") else findings).append(finding)
-    verdict = "approve" if moved and not findings else review["verdict"]
+
+    def level(finding):
+        named = isinstance(finding, str) and LENS_ID.match(finding)
+        return levels.get(named[1]) if named else None
+
+    def note(finding):
+        return level(finding) == "advice" or (level(finding) and lens.mode == "shadow")
+
+    every = [*review["findings"], *native]
+    findings, moved = [f for f in every if not note(f)], [f for f in every if note(f)]
+    if any(level(f) == "required" for f in findings) or not all(map(note, native)):
+        verdict = "changes"
+    elif moved and not findings:
+        verdict = "approve"
+    else:
+        verdict = review["verdict"]
     return {**review, "verdict": verdict, "findings": findings, "notes": [*notes, *moved]}
 
 
@@ -161,7 +179,7 @@ class ReviewStep:
         An invalid lens does not stop the review, which runs without it.
         """
         shown = run(["git", "cat-file", "blob", f"main:{review_lens.PATH}"], cwd=wt, text=False, check=False)
-        if shown.returncode or not shown.stdout.strip():  # main has no lens, or an empty one
+        if shown.returncode:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
             return None
         try:
             lens = review_lens.parse_lens(shown.stdout.decode())
@@ -210,9 +228,7 @@ class ReviewStep:
                     slot.close()
                 raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
                 print(raw, flush=True)
-                verdict = parse_review(raw, self.reviewer)
-                if lens:
-                    verdict = apply_lens(verdict, lens)
+                verdict = parse_review(raw, self.reviewer, lens)
             except (OSError, subprocess.SubprocessError, ValueError):
                 if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
                     self.escalate(INVALID_REVIEW_LABELS)

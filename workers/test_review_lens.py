@@ -119,6 +119,21 @@ def test_malformed_lens(text, error):
     assert error in errors(text)
 
 
+@pytest.mark.parametrize("marker", ["-", "*", "+", "1."])
+def test_indented_list_item_is_an_error_and_never_continues_the_item_above(marker):
+    """Joined to L1, the second item would hide L1's unlisted R9, its own level and the duplicate id. Codex review of
+    PR #128."""
+    text = lens(checks=f"- L1 [required] One. (source: R9)\n  {marker} L1 [must] Two. (source: R1)")
+    assert errors(text) == [f"## Checks: indented list item {marker + ' L1 [must] Two. (source: R1)'!r}; start each "
+                            "item at the start of its line", "L1 cites R9, which ## Sources does not list"]
+
+
+def test_a_check_cites_its_sources_once():
+    text = lens(checks="- L1 [required] One. (source: R9) Two. (source: R1)")
+    assert errors(text) == ["## Checks: expected '- L<n> [required] <check> (source: R<n>)' or [advice], got "
+                            "'- L1 [required] One. (source: R9) Two. (source: R1)'"]
+
+
 def test_every_error_is_reported():
     text = lens(mode="warn", checks="- L1 [must] One. (source: R9)\n- L1 [advice] Two. (source: R1)")
     assert errors(text) == ["unknown mode 'warn'; use shadow or block",

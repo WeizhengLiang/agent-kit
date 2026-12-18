@@ -14,7 +14,8 @@ MODES = ("shadow", "block")
 LEVELS = ("required", "advice")
 PRIVATE = "private copy in the hub"
 JUDGE_PLACEHOLDER = "Replace this line with one sentence about who judges this work in the real world."
-CHECK = re.compile(r"- (L[1-9]\d*) \[([^\]]*)\] (.+) \(source: ([^()]+)\)")
+CHECK = re.compile(r"- (L[1-9]\d*) \[([^\]]*)\] ((?:(?!\(source:).)+) \(source: ([^()]+)\)")
+NESTED = re.compile(r"\s+(?:[-*+]|\d+[.)])(?:\s|$)")
 SOURCE = re.compile(rf"- (R[1-9]\d*) (.+): ({re.escape(PRIVATE)}|\S+); license: (.+?); used for: (.+)")
 
 
@@ -51,11 +52,13 @@ class LensError(ValueError):
 
 
 def items(name, body, errors):
-    """The section's list items. An indented line continues the item above it."""
+    """The section's list items. An indented line continues the item above it, unless it starts a list item."""
     found = []
     for line in body.splitlines():
         if line.startswith("- "):
             found.append(line.strip())
+        elif NESTED.match(line):
+            errors.append(f"## {name}: indented list item {line.strip()!r}; start each item at the start of its line")
         elif line.strip() and line[0].isspace() and found:
             found[-1] += " " + line.strip()
         elif line.strip():
