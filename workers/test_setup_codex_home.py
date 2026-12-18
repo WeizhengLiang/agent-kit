@@ -1,9 +1,12 @@
 import json
 import math
 import os
+import re
 import secrets
 import shlex
+import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -37,8 +40,51 @@ def write_toml(path, config):
     path.write_text("".join(setup.toml_lines(config)))
 
 
+def no_git_settings(folder="/", env=None, deadline=math.inf):
+    """git's settings as test homes read them: none. A developer's own settings, such as a credential helper that
+    readiness refuses, then never break a test. A test that needs git's settings arranges them itself."""
+    return []
+
+
+REAL_GIT_CONFIG = setup_claude_home.git_config
+REAL_GIT = shutil.which("git")
+# The variables with which a machine gives git more settings, or git and gh other folders of logins. The Claude home's
+# settings deny the stores that git's settings name and the folders of XDG_CONFIG_HOME and GH_CONFIG_DIR, and refuse a
+# folder that a Read rule cannot name as it is.
+MACHINE_SETTINGS = ("XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+# And those with which a machine makes git use another repository than the folder's own, such as GIT_DIR, GIT_WORK_TREE
+# and GIT_COMMON_DIR in a git hook's environment: git then reads that repository's settings, and the tests' git init
+# and git remote change it. git lists them, with some of those above.
+MACHINE_SETTINGS += tuple(key for key in subprocess.run([REAL_GIT, "rev-parse", "--local-env-vars"],
+                                                        capture_output=True, text=True, check=True).stdout.split()
+                          if key not in MACHINE_SETTINGS)
+
+
+def isolate_machine_settings(directory, monkeypatch):
+    """Give the Claude home's settings, and the repositories that a test makes, the environment of the test homes in
+    directory, without the machine's settings.
+
+    HOME is a folder in directory that holds no git settings, the MACHINE_SETTINGS variables are unset, so git uses the
+    repository of the folder that it runs in, and git reads no system file. The kit reads no git settings in this
+    process either. A test that needs one of them sets it itself. Fixtures that make repositories before a ready home
+    exists, such as runner_hubs, call it first, so that all of a test's repositories get the same settings.
+    """
+    monkeypatch.setenv("HOME", str(directory / "test home"))
+    for key in MACHINE_SETTINGS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(setup_claude_home, "git_config", no_git_settings)
+
+
 def write_test_stack(directory, default="codex"):
-    """Write a stack with ready Codex and Claude worker homes. Return the Codex home."""
+    """Write a stack with ready Codex and Claude worker homes. Return the Codex home.
+
+    The Claude home's settings come from the environment that use_test_stack() gives readiness
+    (isolate_machine_settings()). The Codex home's profiles deny the stores of the test's own environment: Codex
+    readiness also accepts them in that environment, which names fewer, and a test that starts the kit without
+    use_test_stack() checks the Codex home in its own.
+    """
     home = directory / "worker home"
     home.mkdir()
     (home / "auth.json").touch()
@@ -72,7 +118,9 @@ version = "1.2.3"
 source = "https://example.org/cursor-plugins.git"
 marketplace_ref = "{'a' * 40}"
 ''')
-    policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_machine_settings(directory, patch)
+        policy = setup_claude_home.policy(tomllib.loads(stack.read_text()))
     (claude / "settings.json").write_text(json.dumps(policy))
     write_toml(home / "config.toml", {"model": "test-model", "model_reasoning_effort": "high"}
                | setup.worker_permissions(tomllib.loads(stack.read_text()), home))
@@ -99,9 +147,21 @@ def selected_profile(cmd):
 
 
 def use_test_stack(directory, monkeypatch):
-    """Point both setup modules at the test stack. Fake each CLI's view of a ready home."""
+    """Point both setup modules at the test stack. Fake each CLI's view of a ready home.
+
+    The kit, and the kit's commands that the test starts, such as new_hub.py --check, get the environment in which
+    write_test_stack() wrote the homes: no settings of the machine's (isolate_machine_settings()).
+    """
     codex_home, claude_home = directory / "worker home", directory / "claude worker home"
     monkeypatch.setattr(setup, "STACK_PATH", directory / "stack.toml")
+    isolate_machine_settings(directory, monkeypatch)
+    # The kit also reads git's settings as a worker run's git does, which keeps PATH but not GIT_CONFIG_NOSYSTEM. A git
+    # first on PATH that skips the system file keeps it out of those reads too, in the commands that a test starts.
+    tools = directory / "test bin"
+    tools.mkdir(exist_ok=True)
+    (tools / "git").write_text(f'#!/bin/sh\nGIT_CONFIG_NOSYSTEM=1 exec {shlex.quote(REAL_GIT)} "$@"\n')
+    (tools / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
 
     def plugins(home, *args, deadline=math.inf):
         assert home == codex_home and args == ("list", "--marketplace", "cursor-plugins")
@@ -125,6 +185,90 @@ def ready_worker_home(tmp_path_factory, monkeypatch):
     home = write_test_stack(directory)
     use_test_stack(directory, monkeypatch)
     return home
+
+
+DEVELOPER_SETTINGS = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_DIR",
+                      "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"]
+SYNTHETIC_HEADER = "AUTHORIZATION: basic c3ludGhldGljOnRva2Vu"
+
+
+def developer_settings(kind, folder, monkeypatch):
+    """Give the environment one kind of setting that a developer's machine can have, with synthetic values in folder.
+
+    Return the git setting that it adds, as (key, value): a store that the test homes do not deny, or an extra header
+    in a file, which readiness refuses. GIT_DIR adds the store in the settings of a repository that it selects in
+    every folder, as a git hook's environment can. HOME, XDG_CONFIG_HOME and GH_CONFIG_DIR also name a folder that a
+    Read rule cannot name as it is.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    setting = ("credential.helper", f"store --file {folder / 'credentials'}")
+    if kind == "GIT_CONFIG_COUNT":
+        for key, value in {kind: "1", "GIT_CONFIG_KEY_0": setting[0], "GIT_CONFIG_VALUE_0": setting[1]}.items():
+            monkeypatch.setenv(key, value)
+    elif kind == "GIT_CONFIG_PARAMETERS":
+        monkeypatch.setenv(kind, "'{}'='{}'".format(*setting))
+    elif kind in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        subprocess.run(["git", "config", "--file", str(folder / "gitconfig"), *setting], check=True)
+        monkeypatch.setenv(kind, str(folder / "gitconfig"))
+        if kind == "GIT_CONFIG_SYSTEM":
+            monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    elif kind == "GIT_DIR":
+        subprocess.run(["git", "init", "-q", "--bare", str(folder / "repository.git")], check=True)
+        subprocess.run(["git", "config", "--file", str(folder / "repository.git/config"), *setting], check=True)
+        monkeypatch.setenv(kind, str(folder / "repository.git"))
+    elif kind == "HOME":
+        setting = ("http.extraheader", SYNTHETIC_HEADER)
+        (folder / "home[1]").mkdir()
+        subprocess.run(["git", "config", "--file", str(folder / "home[1]/.gitconfig"), *setting], check=True)
+        monkeypatch.setenv(kind, str(folder / "home[1]"))
+    elif kind == "XDG_CONFIG_HOME":
+        (folder / "config[1]/git").mkdir(parents=True)
+        subprocess.run(["git", "config", "--file", str(folder / "config[1]/git/config"), *setting], check=True)
+        monkeypatch.setenv(kind, str(folder / "config[1]"))
+    else:
+        assert kind == "GH_CONFIG_DIR"
+        setting = None
+        monkeypatch.setenv(kind, str(folder / "gh[1]"))
+    return setting
+
+
+# A new interpreter's check of the Claude home's files, which reads git's settings itself, as new_hub.py --check does.
+CHECK_IN_A_NEW_INTERPRETER = """import sys, tomllib
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import setup_claude_home
+stack = tomllib.loads(Path(sys.argv[2]).read_text())
+try:
+    print(setup_claude_home.check_files(setup_claude_home.worker_home(stack), stack))
+except ValueError as exc:
+    print(exc)
+"""
+
+
+@pytest.mark.parametrize("default", ["codex", "claude"])
+@pytest.mark.parametrize("kind", DEVELOPER_SETTINGS)
+def test_test_homes_never_read_the_machines_git_settings(tmp_path, monkeypatch, default, kind):
+    """A developer's machine can give git a setting that readiness refuses, or a store that the test homes do not deny,
+    in its own files or a repository that it selects, and give git and gh a folder that a Read rule cannot name as it
+    is. The homes that write_test_stack() writes for ready_worker_home, ready_claude_home and the launcher, hub and
+    autopilot tests must still be ready, both in the test and in a new interpreter that it starts, as hub tests start
+    new_hub.py --check."""
+    isolate_machine_settings(tmp_path / "machine", monkeypatch)  # so the setting below is the only one
+    setting = developer_settings(kind, tmp_path / "developer", monkeypatch)
+    if setting:
+        assert setting in [(key, value) for _, key, value in REAL_GIT_CONFIG()]
+    if kind in ("HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
+        with pytest.raises(ValueError, match=re.escape("a Read rule cannot name")):
+            setup_claude_home.read_denies({})
+    home = write_test_stack(tmp_path, default)
+    use_test_stack(tmp_path, monkeypatch)
+    assert setup.require_ready_home() == home
+    assert setup_claude_home.require_ready_home() == tmp_path / "claude worker home"
+    # A worker run's git keeps PATH but not GIT_CONFIG_NOSYSTEM. Neither it nor the launcher's reads the system file.
+    assert REAL_GIT_CONFIG() == REAL_GIT_CONFIG(env=setup_claude_home.passed_environ()) == []
+    checked = subprocess.run([sys.executable, "-c", CHECK_IN_A_NEW_INTERPRETER, str(Path(setup.__file__).parent),
+                              str(tmp_path / "stack.toml")], capture_output=True, text=True, check=True)
+    assert checked.stdout == "[]\n", checked.stdout + checked.stderr
 
 
 def break_worker_home(home, fault, monkeypatch):
@@ -415,6 +559,8 @@ def test_codex_workers_cannot_read_what_claude_workers_cannot(tmp_path, monkeypa
     (tmp_path / "xdg/git/credentials").touch()
     codex, claude = tmp_path / ".codex-workers", tmp_path / ".claude-workers"
     stack = {"worker_codex_home": str(codex), "worker_claude_home": str(claude)}
+    # The stores that git's settings name are the Claude home's alone, so the machine's settings stay out.
+    monkeypatch.setattr(setup_claude_home, "git_config", no_git_settings)
     # A Claude rule is Read(<path>) or Read(<folder>/**). A leading // marks an absolute path.
     claude_denied = {rule[len("Read("):-1].removesuffix("/**").replace("//", "/", 1)
                      for rule in setup_claude_home.read_denies(stack)}

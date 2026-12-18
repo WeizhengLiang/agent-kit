@@ -103,6 +103,10 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
         run(["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", self.repo,
              "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=self.repo)
+        # The fetch reads the clone's settings while main is checked out, so an includeIf "onbranch:main" can name a
+        # store that the review's and the fix's checks, on the PR branch, do not see. Check for each engine of the job.
+        for engine in dict.fromkeys((self.reviewer, self.engine)):
+            launcher.ENGINES[engine].folder_ready(wt)
         run(["git", "fetch", "--quiet", "origin", f"refs/pull/{self.pr['number']}/head"], cwd=wt)
         head, main = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
         if head != self.pr["headRefOid"]:

@@ -63,6 +63,13 @@ QUOTED = re.compile(r"""\\(.)|'([^']*)'|"([^"]*)"|([^\\'"])""", re.DOTALL)
 UNCLEAR_HELPER = ("the kit cannot tell where this credential helper keeps logins, such as a file of its own that a "
                   "worker could read. It knows only git's store as store --file <absolute path>, osxkeychain or "
                   "!gh auth git-credential, each as one command without git aliases or shell syntax other than quotes")
+# Why the kit refuses an http.extraHeader in a file of git's settings. It never quotes the header.
+HEADER_IN_FILE = ("git sends this header with each request, so it can hold a login, such as an Authorization header, "
+                  "and a worker can read the file. Remove it and keep the login in a credential helper")
+# What the path of a Read rule cannot hold as it is. Claude Code reads it as a gitignore pattern, in which * ? [ and \
+# stand for other characters, and the Bash sandbox reads the same rules with its own patterns, which can add ] { and }.
+# A rule ends at a parenthesis, and a pattern at a line break, and drops the spaces at its end.
+UNRULY = re.compile(r"[*?\[\]{}\\()\x00-\x1f\x7f]|\s$")
 SANDBOX = {
     "enabled": True,
     "failIfUnavailable": True,
@@ -192,30 +199,44 @@ def credential_stores(folder: str | Path = "/", deadline: float = math.inf) -> l
 
     Both the launcher's git and a worker run's git count. A worker run's git lacks the launcher's other variables,
     such as GIT_CONFIG_GLOBAL, so it can read other files. Raise ValueError for a helper that store_file() refuses,
-    naming its setting and where git read it, but not its value.
+    and for an http.extraHeader that a file of git's settings holds, for any host: a worker can read the file. A
+    header that only the launcher's environment sets never reaches a worker run. The error names the setting and
+    where git read it, but not its value.
     """
     files = []
     for env in (None, passed_environ()):
         entries = git_config(folder, env, deadline)
         aliases = {key.removeprefix("alias.") for _, key, _ in entries if key.startswith("alias.")}
         for origin, key, value in entries:
+            # A URL in the key can hold a password too.
+            setting = f"{re.sub(r'(?<=://)[^/@]*@', '…@', key)} ({origin.removesuffix(':')})"
+            if key.startswith("http.") and key.endswith(".extraheader") and value and origin.startswith("file:"):
+                raise ValueError(f"{setting}: {HEADER_IN_FILE}")  # an empty value drops the headers before it
             if key.startswith("credential.") and key.endswith(".helper"):
                 try:
                     files.append(store_file(value, aliases))
                 except ValueError as exc:
-                    # A URL in the key can hold a password too.
-                    setting = re.sub(r"(?<=://)[^/@]*@", "…@", key)
-                    raise ValueError(f"{setting} ({origin.removesuffix(':')}): {exc}") from None
+                    raise ValueError(f"{setting}: {exc}") from None
     return list(dict.fromkeys(file for file in files if file))
 
 
-def rooted(path: str) -> str:
-    """The absolute path as the target of a Read rule, which starts it with //."""
-    return f"/{Path(path).expanduser().absolute()}"
+def rooted(path: str | Path) -> str:
+    """The absolute path as the target of a Read rule, which starts it with //.
+
+    Raise ValueError for a path that the rule cannot hold as it is. Claude Code's file tools and the Bash sandbox
+    read the rule's path as a pattern, so the kit refuses it rather than write escapes that one of them could read
+    in another way.
+    """
+    absolute = str(Path(path).expanduser().absolute())
+    if UNRULY.search(absolute):
+        raise ValueError(f"a Read rule cannot name {absolute!r} as it is: its characters * ? [ ] {{ }} \\ ( ), a "
+                         "control character or a space at its end could make the rule miss it. Use a path without them")
+    return f"/{absolute}"
 
 
 def require_denied_stores(*folders: Path, deadline: float = math.inf) -> None:
-    """Refuse a worker run when git in one of folders names a credential store that the worker home does not deny.
+    """Refuse a worker run when git in one of folders names a credential store that the worker home does not deny, or
+    reads an extra header from a file (credential_stores()).
 
     The folders are the run's own and the checkout in which the coordinator fetches. The home's settings deny the
     stores that git names outside any repository. In a folder git also reads the repository's own settings and the
@@ -251,6 +272,7 @@ def read_denies(stack: dict, deadline: float = math.inf) -> list[str]:
     git's store helper keeps logins in the file that its --file names. So a home set up under other values or
     other git settings fails the readiness check. require_denied_stores() checks a run's folder.
     """
+    rooted("~")  # Claude Code puts HOME in place of the ~ that starts a rule
     folders = [f"~/{name}" for name in SECRET_DIRS]
     files = [f"~/{name}" for name in SECRET_FILES]
     if config := os.environ.get("XDG_CONFIG_HOME"):
@@ -259,7 +281,7 @@ def read_denies(stack: dict, deadline: float = math.inf) -> list[str]:
     if gh := os.environ.get("GH_CONFIG_DIR"):
         folders.append(rooted(gh))
     if "worker_codex_home" in stack:
-        folders.append(f"/{stack_home.worker_home(stack)}")
+        folders.append(rooted(stack_home.worker_home(stack)))
     files += [rooted(store) for store in credential_stores(deadline=deadline)]
     return [f"Read({folder}/**)" for folder in folders] + [f"Read({name})" for name in files]
 
