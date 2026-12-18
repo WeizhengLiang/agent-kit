@@ -591,7 +591,7 @@ def test_review_reads_the_lens_on_main_and_never_the_prs(world, monkeypatch, tmp
         '- A problem with an [advice] check is a note that starts with the check id and a colon, '
         'for example "L2: ...".',
         "- An item under Ignore is never a finding or a note.",
-        "- Each finding and each note is a plain string. Notes never change the verdict.",
+        "- Each finding and each note is a plain string. Any finding requests changes. Notes never change the verdict.",
         "",
     ]
     schema = json.loads(re.search(r"JSON schema: (\{.*\})\. Request", prompt)[1])
@@ -634,13 +634,18 @@ def fix_ends_the_run(world, monkeypatch):
                  ["L2: Also page one."], "changes", id="block-required-after-list-markup-and-priority"),
     pytest.param(LENS, "approve", ["- [ ] [P1] L1: Missing the role."], [], "changes",
                  id="block-required-after-task-list-markup"),
+    # Codex review of PR #128: an approval with any finding merged when no required check id led the finding.
+    pytest.param(LENS, "approve", ["• [P1] L1: Missing."], [], "changes", id="block-bullet-overrides-approval"),
+    pytest.param(LENS, "approve", ["Done check 1 is unmet."], [], "changes", id="block-plain-text-overrides-approval"),
+    pytest.param(SHADOW_LENS, "approve", ["L1: Missing."], ["L2: Consider a verb."], "changes",
+                 id="shadow-finding-overrides-approval"),
+    pytest.param(SHADOW_LENS, "approve", ["Done check 1 is unmet."], [], "changes",
+                 id="shadow-plain-text-overrides-approval"),
     pytest.param(LENS, "changes", ["L2-L4: The bullets repeat."], [], "changes", id="block-line-range-stays"),
     pytest.param(LENS, "changes", ["L2: A bullet has no result."], ["L1: Also page one."], "changes",
                  id="block-advice-finding-stays"),
     pytest.param(SHADOW_LENS, "changes", ["L1: The role is on page two.", "L2: A bullet has no result."], [],
                  "changes", id="shadow-lens-findings-stay"),
-    pytest.param(SHADOW_LENS, "approve", ["L1: The role is missing."], ["L2: Consider a verb."], "approve",
-                 id="shadow-finding-keeps-approval"),
     pytest.param(LENS, "approve", [], ["L1: Consider a summary line."], "approve", id="notes-keep-approval"),
     pytest.param(LENS, "changes", ["Done check 1 is unmet."], ["L1: Also page one."], "changes",
                  id="notes-keep-changes"),
@@ -656,7 +661,7 @@ def test_lens_only_makes_a_verdict_stricter_and_notes_never_reach_a_fix(world, m
     assert [(row[1], row[3]) for row in rows] == ([("pr#20", " | ".join(notes))] if notes else [])
     fixes = lens_rows(world, "fix")
     if result == "changes":
-        assert [row[3] for row in fixes] == ["Review requested changes: " + json.dumps(findings)]
+        assert [row[3] for row in fixes] == ["Review requested changes: " + json.dumps(findings, ensure_ascii=False)]
         fix_prompt = world.prompts[-1]
         assert all(f in fix_prompt for f in findings) and not any(note in fix_prompt for note in notes)
     else:
@@ -705,34 +710,36 @@ def test_parse_review_with_a_lens_accepts_a_verdict_with_or_without_notes(review
         assert parse_review(raw, reviewer, parse_lens(LENS)) == {"notes": [], **review}
 
 
-@pytest.mark.parametrize(("finding", "verdict"), [
-    ("L1: The role is missing.", "changes"),
-    ("- L1: The role is missing.", "changes"),
-    ("* [P1] L1: The role is missing.", "changes"),
-    ("1. [P1] L1: The role is missing.", "changes"),
-    ("12) L1: The role is missing.", "changes"),
-    ("[P0] L1: The role is missing.", "changes"),
-    ("  - [P2] L1: The role is missing.", "changes"),
-    # Codex review of PR #128: GitHub task-list markup hid the check id, and the approval could merge.
-    ("- [ ] [P1] L1: Missing the role.", "changes"),
-    ("* [x] L1: The role is missing.", "changes"),
-    ("2. [X] [P2] L1: The role is missing.", "changes"),
-    ("- [ ] L2-L4: The bullets repeat.", "approve"),
-    ("- [ ] L1 The role is missing.", "approve"),
-    # Codex review of PR #128: a line range is not a check id.
-    ("L1-L4: The bullets repeat.", "approve"),
-    ("L2-L4: The bullets repeat.", "approve"),
-    ("L1 The role is missing.", "approve"),
-    ("L10: Not a check of this lens.", "approve"),
-    ("L2: An advice check never blocks.", "approve"),
-    ("Not L1: the id must come first.", "approve"),
+@pytest.mark.parametrize("finding", [
+    "L1: The role is missing.",
+    "- L1: The role is missing.",
+    "* [P1] L1: The role is missing.",
+    "• [P1] L1: Missing.",
+    "1. - [P1] L1: Missing.",
+    "12) L1: The role is missing.",
+    "[P0] L1: The role is missing.",
+    "- [ ] [P1] L1: Missing the role.",
+    "**L1**: The role is missing.",
+    "L1 - The role is missing.",
+    "L1-L4: The bullets repeat.",
+    "L2-L4: The bullets repeat.",
+    "L10: Not a check of this lens.",
+    "L2: An advice check.",
+    "Not L1: the id comes later.",
+    "Done check 1 is unmet.",
+    "",
 ])
-def test_block_lens_matches_the_exact_prefix_of_a_required_check(finding, verdict):
-    raw = json.dumps({"verdict": "approve", "findings": [finding]})
-    assert parse_review(raw, "codex", parse_lens(LENS)) == {"verdict": verdict, "findings": [finding], "notes": []}
-    # In shadow mode, the finding stays a finding, and the verdict stays the reviewer's.
-    assert parse_review(raw, "codex", parse_lens(SHADOW_LENS)) == {
-        "verdict": "approve", "findings": [finding], "notes": []}
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_lens_turns_an_approval_with_any_finding_into_changes(reviewer, finding):
+    """The rule reads no check id, so no format of a finding lets an approval through, in either mode. Codex review
+    of PR #128: an approval merged past a finding that no required check id led, and past any finding in shadow mode.
+    Without a lens, the verdict stays the reviewer's, as today."""
+    review = {"verdict": "approve", "findings": [finding]}
+    raw = json.dumps(review if reviewer == "codex" else {"type": "result", "structured_output": review})
+    for lens in (LENS, SHADOW_LENS):
+        assert parse_review(raw, reviewer, parse_lens(lens)) == {
+            "verdict": "changes", "findings": [finding], "notes": []}
+    assert parse_review(raw, reviewer) == review
 
 
 @pytest.mark.parametrize("lens", [LENS, SHADOW_LENS], ids=["block", "shadow"])

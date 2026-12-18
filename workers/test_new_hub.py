@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -405,6 +406,17 @@ def test_check_does_not_require_a_review_lens(offline, capsys):
     assert run(offline, "--check") == 0
     assert "review-lens" not in capsys.readouterr().out
     assert not any("review-lens" in arg for cmd in calls(offline) for arg in cmd)
+
+
+def test_private_review_references_stay_in_the_folder_that_no_repo_can_take():
+    """A hub can hold a repo named review-refs, whose checkout could commit $hub/review-refs. Codex review of PR #128."""
+    import new_hub
+    guide = (KIT / "skills/coordinator/references/review-lens.md").read_text(encoding="utf-8")
+    assert {path.split("/")[1] for path in re.findall(r"\$hub/[\w./-]+", guide)} == {"notes"}
+    assert "`$hub/notes/review-refs/`" in guide
+    new_hub.validate_config({"repos": {"team/review-refs": "ci"}, "kit": str(KIT), "kit_owner": False})
+    with pytest.raises(ValueError, match="conflicts with the hub layout"):
+        new_hub.validate_config({"repos": {"team/notes": "ci"}, "kit": str(KIT), "kit_owner": False})
 
 
 def test_contributing_template_lists_every_automation_label():

@@ -172,6 +172,43 @@ def test_a_comment_that_shares_a_line_with_text_is_text(checks, error):
     assert error in errors(lens(checks=checks))
 
 
+BLANK_FIELDS = lens(checks="- L1 [required]  \t  (source: R1)",
+                    sources="- R1   : https://example.org/guide; license:   ; used for: L1")
+
+
+@pytest.mark.parametrize(("text", "error"), [
+    (lens(checks="- L1 [required]    (source: R1)"), "L1 has a blank check text"),
+    (lens(checks="- L1 [required] \u00a0\t (source: R1)"), "L1 has a blank check text"),
+    (lens(sources="- R1    : https://example.org/guide; license: MIT; used for: L1"), "R1 has a blank title"),
+    (lens(sources="- R1 Guide: https://example.org/guide; license:    ; used for: L1"), "R1 has a blank license"),
+], ids=["check-spaces", "check-other-whitespace", "source-title", "source-license"])
+def test_whitespace_only_fields_are_blank(text, error):
+    """The patterns took spaces as content, and the CLI printed OK. Codex review of PR #128."""
+    assert error in errors(text)
+
+
+@pytest.mark.parametrize("checks", ["- L1 [required] (source: R1)", "- L1 [required]  (source: R1)"])
+def test_check_without_text_is_malformed(checks):
+    assert errors(lens(checks=checks)) == ["## Checks: expected '- L<n> [required] <check> (source: R<n>)' or "
+                                           f"[advice], got {checks!r}"]
+
+
+def test_cli_rejects_whitespace_only_fields(tmp_path):
+    path = tmp_path / "lens.md"
+    path.write_text(BLANK_FIELDS, encoding="utf-8")
+    result = cli(path)
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == ["L1 has a blank check text", "R1 has a blank title", "R1 has a blank license"]
+
+
+def test_fields_keep_no_outer_whitespace():
+    text = lens(checks="- L1 [required]   One.   (source: R1)",
+                sources="- R1   Guide  : https://example.org/guide; license:   MIT  ; used for: L1")
+    parsed = parse_lens(text)
+    assert parsed.checks == (Check("L1", "required", "One.", ("R1",)),)
+    assert parsed.sources == (Source("R1", "Guide", "https://example.org/guide", "MIT", "L1"),)
+
+
 def test_every_error_is_reported():
     text = lens(mode="warn", checks="- L1 [must] One. (source: R9)\n- L1 [advice] Two. (source: R1)")
     assert errors(text) == ["unknown mode 'warn'; use shadow or block",

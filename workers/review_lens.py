@@ -100,9 +100,11 @@ def parse_lens(text):
             source_errors.append(f"## Sources: expected '- R<n> <title>: <link, or \"{PRIVATE}\">; license: <text>; "
                                  f"used for: <text>', got {item!r}")
             continue
-        source = Source(*match.groups())
+        source = Source(*(field.strip() for field in match.groups()))
         if source.link != PRIVATE and not re.fullmatch(r"https?://\S+", source.link):
             source_errors.append(f"{source.id} link must be an http(s) URL or {PRIVATE!r}, got {source.link!r}")
+        source_errors += [f"{source.id} has a blank {name}" for name in ("title", "license")
+                          if not getattr(source, name)]
         sources.append(source)
     listed = {source.id for source in sources}
 
@@ -113,9 +115,12 @@ def parse_lens(text):
             errors.append(f"## Checks: expected '- L<n> [required] <check> (source: R<n>)' or [advice], got {item!r}")
             continue
         check_id, level, check, cited = match.groups()
+        check = check.strip()
         new_id(check_id)
         if level not in LEVELS:
             errors.append(f"{check_id} has level {level!r}; use required or advice")
+        if not check:
+            errors.append(f"{check_id} has a blank check text")
         cited = tuple(source.strip() for source in cited.split(","))
         for source in cited:
             if not re.fullmatch(r"R[1-9]\d*", source):

@@ -26,7 +26,8 @@ A task reference, such as one job description, goes in its issue under "What we 
 ## Keep private files out of git
 
 Many product repositories are public. So `## Sources` holds only each source's title, link, license and what the checks use it for.
-Private or copyrighted files stay in `$hub/review-refs/`, outside git. Examples are a real person's resume and a paid course.
+Private or copyrighted files stay in `$hub/notes/review-refs/`, outside git. Examples are a real person's resume and a paid course.
+Hub setup reserves `notes`, so no repository checkout can take that folder.
 For such a source, write `private copy in the hub` in place of the link.
 The lens names no person, account or machine path.
 
@@ -52,6 +53,7 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 - With an invalid lens, the review runs without it. The autopilot log gets a `lens` row with the error. An empty lens file is invalid.
 - With a valid lens, the reviewer returns notes beside its findings. The log gets a `notes` row for the PR.
 - An unmet Done item is always a finding, also when it repeats a lens check.
+- In `block` mode, a failed `[required]` check is a finding that starts with the check id and a colon, such as `L3:`.
 - The code only makes a verdict stricter. It never moves a finding to the notes.
-- In `block` mode, a finding that starts with a `[required]` check's id and a colon, such as `L3:`, requests changes.
+- With a lens, any finding requests changes, in both modes. This rule reads no check id, so no format gets around it.
 - Notes never change the verdict. A fix round gets only the findings.

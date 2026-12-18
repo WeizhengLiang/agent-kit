@@ -20,7 +20,7 @@ VERDICT_SCHEMA = {
     },
     "required": ["verdict", "findings"],
 }
-# A review with a lens asks for text findings, so that their check ids can be read, and for optional notes.
+# A review with a lens asks for text findings and for optional text notes.
 LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
     **VERDICT_SCHEMA["properties"],
     "findings": {"type": "array", "items": {"type": "string"}},
@@ -28,9 +28,6 @@ LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
 }}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
-# A lens finding starts with its check id and a colon. List markup, a task-list box and a priority can come first, as in
-# "- [ ] [P2] L1:". A line range such as "L2-L4:" names no check.
-LENS_ID = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s*)?(?:\[P\d+\]\s*)?(L\d+):")
 
 
 def parse_review(raw, reviewer, lens=None):
@@ -63,7 +60,7 @@ def parse_review(raw, reviewer, lens=None):
     if comments:
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
-    return apply_lens(review, lens) if lens else review
+    return apply_lens(review) if lens else review
 
 
 def review_diff(wt):
@@ -121,23 +118,23 @@ def lens_prompt(lens):
             lines.append("- A problem with an [advice] check is a note that starts with the check id and a colon, "
                          f'for example "{first["advice"]}: ...".')
     lines += ["- An item under Ignore is never a finding or a note.",
-              "- Each finding and each note is a plain string. Notes never change the verdict."]
+              "- Each finding and each note is a plain string. Any finding requests changes. "
+              "Notes never change the verdict."]
     return "\n".join(lines) + "\n\n"
 
 
-def apply_lens(review, lens):
+def apply_lens(review):
     """Check a lens review's strings, and make its verdict stricter, never looser.
 
-    Each finding stays a finding, and the fix round reads only the findings. In block mode, a finding that starts
-    with a required check's id requests changes, even if the reviewer approved. Notes never change the verdict.
+    Each finding stays a finding, and the fix round reads only the findings. Any finding requests changes, even if the
+    reviewer approved. The rule reads no check id, so neither the mode nor the format of a finding can get around it.
+    Notes never change the verdict.
     """
     notes = review.get("notes", [])
     for key, value in (("findings", review["findings"]), ("notes", notes)):
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError(f"invalid reviewer {key}: a lens review needs a list of strings")
-    required = {c.id for c in lens.checks if c.level == "required"} if lens.mode == "block" else set()
-    blocks = any((named := LENS_ID.match(f)) and named[1] in required for f in review["findings"])
-    return {**review, "verdict": "changes" if blocks else review["verdict"], "notes": notes}
+    return {**review, "verdict": "changes" if review["findings"] else review["verdict"], "notes": notes}
 
 
 def codex_review_cmd(instruction, result):
