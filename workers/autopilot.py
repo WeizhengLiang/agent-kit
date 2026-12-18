@@ -32,6 +32,10 @@ import run_workers as launcher
 HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
 
 
+class LaunchBusy(Exception):
+    """Another launch of run_workers.py holds the repository's launch lock."""
+
+
 def worker(job, scratch):
     """Run one item. A launch that opens a PR names it in an "opened" file, which keeps the issue reserved."""
     record = job.record
@@ -144,22 +148,28 @@ class Queue:
         A worker runs in its worktree until the launch pushes the branch with git push -u. That records the branch it
         pushed to, whatever branches the remote's fetch refspec maps. The record outlives a branch that cleanup
         deletes, so a launch in progress that claims the issue, or a worker process in its worktree, also shows a
-        worker that runs. The PR from the branch then keeps the issue's paths until GitHub shows it closed, also before
-        GitHub lists it or links it to the issue. A new launch can reuse the branch name of a closed PR, so a closed PR
-        ends the reservation only if it published the worktree's HEAD. Return the issues whose worker runs, and the
-        others that keep their paths, each with its open PR, or None while GitHub shows no PR from the branch.
+        worker that runs. A launch keeps its claim until its last worker ends: an issue whose new PR it holds already
+        has no worker that runs. The PR from the branch then keeps the issue's paths until GitHub shows it closed, also
+        before GitHub lists it or links it to the issue. A new launch can reuse the branch name of a closed PR, so a
+        closed PR ends the reservation only if it published the worktree's HEAD. Return the issues whose worker runs,
+        each with the bodies that launches in progress claim it with, and the others that keep their paths, each with
+        its open PR, or None while GitHub shows no PR from the branch. Raise LaunchBusy while another launch holds the
+        launch lock.
         """
         heads = {p["headRefName"]: p["number"] for p in prs if not p["isCrossRepository"]}
         merges = run(["git", "config", "--get-regexp", r"^branch\..*\.merge$"],
                      cwd=self.repo, check=False).stdout  # which exits 1 if no branch has one
         pushed = {b for b, ref in re.findall(r"(?m)^branch\.(.+)\.merge refs/heads/(.+)$", merges) if b == ref}
-        live = functools.cache(lambda: self.live_issues(remote))
-        working, kept = set(), {}
+        launches = functools.cache(self.launches)
+        processes = functools.cache(lambda: issue_check.running_issues(remote))
+        working, kept = {}, {}
         for branch, n, head in loose:
             if branch in heads:
                 kept[n] = heads[branch]
-            elif branch not in pushed or n in live():
-                working.add(n)
+                continue
+            claimed, with_prs = launches()
+            if branch not in pushed or (n in claimed and n not in with_prs) or n in processes():
+                working[n] = claimed.get(n, [])
             else:
                 found = [p for p in gh(self.repo, "pr", "list", "--repo", remote, "--head", branch, "--state", "all",
                                        "--limit", LIST_LIMIT, "--json", "number,state,headRefOid,isCrossRepository")
@@ -169,12 +179,31 @@ class Queue:
                     kept[n] = kept.get(n) or next((p["number"] for p in found if p["state"] == "OPEN"), None)
         return working, kept
 
-    def live_issues(self, remote):
-        """The issues that a launch in progress of run_workers.py claims, or whose worker process ps shows."""
+    def launches(self):
+        """What launches of run_workers.py hold: the issues that launches in progress claim, each with the bodies their
+        workers start from, and the issues whose new PRs they hold.
+
+        A launch writes these under the launch lock, which it also holds while it reads and checks its issues on
+        GitHub. Share the lock as launch_lock previews do, but raise LaunchBusy rather than wait past the run's
+        deadline."""
         folder = launcher.launch_folder(Path(self.repo))
-        with launcher.launch_lock(folder, preview=True):  # a launch writes its claim under the lock
-            claimed = {n for n, _, _, pr in launcher.reservations(folder, None, clean=False) if pr is None}
-        return claimed | issue_check.running_issues(remote)
+        with ExitStack() as stack:
+            if os.path.lexists(folder / "lock"):  # there is none before the repository's first launch
+                fd = os.open(folder / "lock", os.O_RDONLY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise LaunchBusy(
+                        "another launch in this repository holds the launch lock to check its issues") from None
+            held = launcher.reservations(folder, None, clean=False)
+        claimed, with_prs = {}, set()
+        for n, _, body, pr in held:
+            if pr is None:
+                claimed.setdefault(n, []).append(body)
+            else:
+                with_prs.add(n)
+        return claimed, with_prs
 
     def published(self, remote, local, head):
         """Whether a PR head contains local, the HEAD of the launch's worktree, as cleanup_worktrees.py checks before
@@ -234,28 +263,34 @@ class Queue:
         bodies = {n: job.issue["body"] for n, (job, _, _) in self.running.items()}
         loose = [(b, n, head) for b, n, head in branches
                  if n in issues and n not in bodies.keys() | linked | retained | self.opened.keys()]
-        working, kept = self.launch_worktrees(remote, prs, loose) if loose else (set(), {})
+        try:
+            working, kept = self.launch_worktrees(remote, prs, loose) if loose else ({}, {})
+        except LaunchBusy as exc:  # what the launch claims can change until it releases the lock
+            self.record("wait", f"{exc}; nothing starts until the next poll")
+            return True
         # Workers take capacity: running jobs, and worktrees of launches whose worker runs.
-        occupied = set(bodies) | working
+        occupied = set(bodies) | working.keys()
         # An open PR keeps its issue's paths from launches whatever it does this tick, also before GitHub lists it.
         # A launch's worktree keeps them for any issue, as its worker did, until GitHub shows the PR from it closed.
         held = {n for n in linked | self.opened.keys() if n in issues and "autopilot" in tags(issues[n])} | kept.keys()
         unlinked = {**{n: number for n, number in kept.items() if number}, **self.opened}
+        # The owner can edit an issue's Allowed paths while a step of its open PR runs.
+        current = held | {n for n, (job, _, _) in self.running.items() if job.pr and n in issues}
 
-        def reservations(numbers, current=()):
-            """The paths of the body that each issue's running job started from, or else of its current body. An issue
-            in current reserves both: the owner can edit its Allowed paths while its open PR's job runs."""
+        def reservations(numbers):
+            """The paths of the body that each issue's running job started from, or else of its current body and of
+            those that launches in progress claim it with. An issue in current reserves its current body's paths too."""
             def scopes(n):
                 if n not in bodies:
-                    return [issues[n]["body"]]
-                return dict.fromkeys([bodies[n], issues[n]["body"]]) if n in current else [bodies[n]]
+                    return [*working.get(n, ()), issues[n]["body"]]
+                return [bodies[n], issues[n]["body"]] if n in current else [bodies[n]]
             return list(dict.fromkeys(p for n in sorted(numbers) for body in scopes(n) for p in reserved(n, body)))
 
         # Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
         # A step that runs goes first, then the PRs that can take a step this tick, lowest number first. A PR that
         # waits, is paused or skipped, or goes to the owner is not in line, so it keeps no other PR waiting.
-        line = sorted((job.pr["number"], n, job.issue["body"]) for n, (job, _, _) in self.running.items()
-                      if job.pr and job.action not in HANDOFFS)  # (PR number, issue number, issue body)
+        line = sorted(((job.pr["number"], reservations([n])) for n, (job, _, _) in self.running.items()
+                       if job.pr and job.action not in HANDOFFS), key=lambda step: step[0])  # (PR, its paths)
         # A running handoff keeps its worker slot, and its issue's paths from launches only.
         paths = reservations(occupied - {n for n, (job, _, _) in self.running.items() if job.action in HANDOFFS})
         active = bool(self.running)
@@ -268,9 +303,9 @@ class Queue:
                 launcher._check_paths(n, body, [])
             except ValueError:
                 return ""  # the path check skips its issue until the owner gives it usable Allowed paths
-            for number, other, reserved_body in line:
+            for number, taken in line:
                 try:
-                    launcher._check_paths(n, body, reserved(other, reserved_body))
+                    launcher._check_paths(n, body, list(taken))  # which adds n's paths to the list
                 except ValueError as exc:
                     return f"PR #{number} goes first: {exc}"
             return ""
@@ -299,7 +334,7 @@ class Queue:
             active = True
             occupied.add(n)
             if job.pr and changes:
-                line.append((job.pr["number"], n, job.issue["body"]))
+                line.append((job.pr["number"], reserved(n, job.issue["body"])))
             if self.args.dry_run:
                 return
             if job.action == "launch":
@@ -398,7 +433,7 @@ class Queue:
         for job, reason in handoffs:
             schedule(job, reason)
 
-        paths[:] = reservations(occupied | held, held)  # also the PRs that are not in line or listed yet
+        paths[:] = reservations(occupied | held)  # also the PRs that are not in line or listed yet
         states = {str(n): i["state"] for n, i in issues.items()}
         for n, issue in sorted(issues.items()):
             if "autopilot" not in tags(issue):

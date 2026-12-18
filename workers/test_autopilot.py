@@ -7,6 +7,7 @@ import json
 import shutil
 import signal
 import subprocess
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -811,10 +812,11 @@ def test_running_step_goes_first_whatever_its_pr_number(world):
 
 @pytest.mark.parametrize(("scope", "reserved"), [("src/** docs/**", "docs/**"), ("/src/**", "**")],
                          ids=["widened", "unreadable"])
-def test_pr_step_that_runs_keeps_its_issues_current_paths_from_launches(world, scope, reserved):
-    """Codex review of PR #102, round 3. Two ticks. PR #20's review starts in the first one and still runs in the
-    second. Meanwhile the owner edits #1's Allowed paths, and approves #2 for a launch on a path that only the edit
-    names. The open PR can change the paths of either scope, and a scope that cannot be read reserves every path."""
+def test_pr_step_that_runs_keeps_its_issues_current_paths_from_launches_and_pr_steps(world, scope, reserved):
+    """Codex review of PR #102, round 3, and of PR #119. Two ticks. PR #20's review starts in the first one and still
+    runs in the second. Meanwhile the owner edits #1's Allowed paths, approves #2 for a launch on a path that only the
+    edit names, and #3's PR #21 opens on another such path. The open PR can change the paths of either scope, and a
+    scope that cannot be read reserves every path."""
     started = []
 
     def start(job, scratch):
@@ -822,11 +824,13 @@ def test_pr_step_that_runs_keeps_its_issues_current_paths_from_launches(world, s
         if job.item != "pr#20":
             return SimpleNamespace(poll=lambda: 0)
         world.issues[0]["body"] = issue(1, scope)["body"]
-        world.issues.append(issue(2, "docs/guide.md"))
+        world.issues += [issue(2, "docs/guide.md"), issue(3, "docs/api.md")]
+        world.prs.append(pr(21, 3))
         return still_running()
     two_ticks(world, start)
     assert started == ["pr#20"]
-    assert [r[1:4] for r in world.rows() if r[1] == "issue#2"] == [
+    assert [r[1:4] for r in world.rows() if r[1] in {"pr#21", "issue#2"}] == [
+        ["pr#21", "wait", f"PR #20 goes first: allowed path docs/api.md overlaps #1's {reserved}"],
         ["issue#2", "skip", f"allowed path docs/guide.md overlaps #1's {reserved}"]]
 
 
@@ -1014,23 +1018,36 @@ def test_closed_pr_releases_a_pushed_launch_only_if_it_published_the_worktrees_h
     assert world.has("gh", "api", f"repos/{REPO}/compare/{local}...{HEAD}") == (ancestor == 128)
 
 
-@pytest.mark.parametrize("worker", ["unpushed", "claimed", "running"])
-def test_worktree_whose_worker_runs_keeps_its_slot_and_paths_after_the_pr_closed(world, capsys, worker):
+def launch_claim(stack, world, bodies, opened=None):
+    """Claim issues, {issue: the body its worker starts from}, as a launch of run_workers.py does, which keeps its claim
+    locked until its last worker ends. Hold the new PRs in opened, {PR: issue}, as the launch does once a worker's PR
+    opens."""
+    folder = world.repo.parent / "project-wt/logs/launches"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "lock").touch()
+    claim = folder / "claim-running.json"
+    claim.write_text(json.dumps({"pid": 4242, "issues": {str(n): body for n, body in bodies.items()}}))
+    fcntl.flock(stack.enter_context(claim.open()), fcntl.LOCK_EX)
+    for number, n in (opened or {}).items():
+        (folder / f"opened-{number}.json").write_text(json.dumps({"issue": n, "body": bodies[n]}))
+
+
+@pytest.mark.parametrize(("pushed", "evidence"), [(False, None), (False, "claim"), (True, "claim"), (True, "process")],
+                         ids=["unpushed", "unpushed-claimed", "claimed", "running"])
+def test_worktree_whose_worker_runs_keeps_its_slot_and_paths_after_the_pr_closed(world, capsys, pushed, evidence):
     """Codex review of PR #114, round 3: cleanup deleted the branch of #76's launch, whose PR #107 closed, and kept the
     record of its git push -u. A new launch of #76 that runs on a branch of the same name lost its worker slot and
-    paths. A launch in progress claims #76, or ps shows its worker process."""
+    paths. A launch in progress claims #76, or ps shows its worker process. Codex review of PR #119: the owner then
+    narrowed #76's Allowed paths, and #110 launched on a path that the claimed worker started from."""
     overlapping_prs(world)
     world.prs[1]["state"] = "CLOSED"
-    launch_worktree(world, pushed=worker != "unpushed")
+    launch_worktree(world, pushed=pushed)
     wt = world.repo.parent / "project-wt/76-task-76"
     with ExitStack() as stack:
-        if worker == "claimed":  # as run_workers.py claims an issue, and keeps the claim locked until the launch ends
-            folder = wt.parent / "logs/launches"
-            folder.mkdir(parents=True)
-            claim = folder / "claim-running.json"
-            claim.write_text(json.dumps({"pid": 4242, "issues": {"76": world.issues[0]["body"]}}))
-            fcntl.flock(stack.enter_context(claim.open()), fcntl.LOCK_EX)
-        elif worker == "running":
+        if evidence == "claim":
+            launch_claim(stack, world, {76: world.issues[0]["body"]})
+            world.issues[0]["body"] = issue(76, "workers/run_workers.py")["body"]
+        elif evidence == "process":
             (wt / ".git").mkdir(parents=True)
             world.processes = f"/opt/bin/codex exec --json -C {wt} -o {wt.parent}/logs/76.result.md -\n"
         rows = dry_rows(world, capsys)
@@ -1038,6 +1055,53 @@ def test_worktree_whose_worker_runs_keeps_its_slot_and_paths_after_the_pr_closed
     assert ["pr#108", "skip", "allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"] in rows
     assert ["issue#76", "wait", "worker already running"] in rows
     assert LAUNCH_OVERLAP in rows
+
+
+def test_published_member_of_a_live_launch_keeps_its_paths_and_no_worker_slot(world, capsys):
+    """Codex review of PR #119: run_workers.py keeps one claim for all its issues until its last worker ends. #76's
+    worker published PR #107, which GitHub shows nowhere yet, while #90's worker still ran. With two workers, #76
+    kept a worker slot, so unrelated #81 waited at capacity."""
+    world.issues = [issue(76, "workers/run_workers.py"), issue(77, "workers/run_workers.py"), issue(81, "docs/**"),
+                    issue(90, "workers/autopilot.py")]
+    world.prs = []
+    launch_worktree(world, pushed=True)
+    world.worktrees += f"worktree /tmp/project-wt/90-task-90\nHEAD {HEAD}\nbranch refs/heads/90-task-90\n\n"
+    with ExitStack() as stack:
+        launch_claim(stack, world, {76: world.issues[0]["body"], 90: world.issues[3]["body"]}, opened={107: 76})
+        rows = dry_rows(world, capsys, "--max-workers", "2")
+    assert [r for r in rows if r[0].startswith("issue#")] == [
+        LEFT, ["issue#77", "skip", "allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"],
+        ["issue#81", "launch", "open, approved and unblocked"], ["issue#90", "wait", "worker already running"]]
+
+
+def test_poll_that_reads_the_launch_claims_never_waits_for_the_launch_lock(world, monkeypatch):
+    """Codex review of PR #119: another launch holds the launch lock while it reads GitHub, and a poll that read the
+    claims under it waited past the run's deadline. Two ticks. The launch holds the lock in the first one, which
+    starts nothing. It releases the lock before the second."""
+    overlapping_prs(world)
+    world.prs[1]["state"] = "CLOSED"
+    launch_worktree(world, pushed=True)
+    folder = world.repo.parent / "project-wt/logs/launches"
+    folder.mkdir(parents=True)
+    started = []
+
+    def start(job, scratch):
+        started.append(job.item)
+        return SimpleNamespace(poll=lambda: 0)
+    with ExitStack() as stack:
+        lock = stack.enter_context((folder / "lock").open("w"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        release = threading.Timer(5, fcntl.flock, (lock, fcntl.LOCK_UN))  # a poll that waits ends, and fails
+        release.start()
+        stack.callback(release.cancel)
+        sleep = ap.sleep
+        monkeypatch.setattr(ap, "sleep", lambda s: (fcntl.flock(lock, fcntl.LOCK_UN), sleep(s)))
+        two_ticks(world, start)
+    assert started == ["pr#108", "issue#110"]
+    rows = [r[1:4] for r in world.rows() if r[2] not in {"create-label", "stop"}]
+    assert rows[0] == ["queue", "wait", "another launch in this repository holds the launch lock to check its issues; "
+                                        "nothing starts until the next poll"]
+    assert [r[0] for r in rows[1:]] == ["pr#108", "issue#76", "issue#89", "issue#110"]
 
 
 def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):
