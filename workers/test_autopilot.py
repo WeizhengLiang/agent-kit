@@ -443,7 +443,8 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
     for name in ("autopilot.py", "autopilot_ci.py", "autopilot_fix.py", "autopilot_github.py", "autopilot_job.py",
                  "autopilot_merge.py", "autopilot_review.py", "run_workers.py", "setup_codex_home.py",
-                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py"):
+                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py",
+                 "review_lens.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -525,6 +526,7 @@ else:
     assert result.returncode == 0, (result.stderr, rows)
     calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
     assert sum(c[:2] == ["codex", "exec"] for c in calls) == 1
+    assert ["git", "cat-file", "blob", "main:.github/review-lens.md"] in calls
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
     assert not list(logs.glob("item-*"))
 
