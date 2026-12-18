@@ -31,8 +31,9 @@ import setup_codex_home  # noqa: E402
 from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
                                     local_claude_runs, ready_claude_home, synthetic_git_only,
                                     undenied_store_outside_the_root, watch_temp_folders)
-from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, codex_config_in, ready_worker_home,
-                                   refresh_command, selected_profile, trust, write_models_cache)
+from test_setup_codex_home import (NESTED_ARRAYS, NEXT_MODEL, SANDBOX_MODE, TEST_MODELS, break_worker_home,
+                                   codex_config_in, ready_worker_home, refresh_command, selected_profile, trust,
+                                   write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
@@ -374,37 +375,78 @@ def test_home_lost_during_fetch_refuses_worker(tmp_path, monkeypatch, capsys, re
     assert not any(cmd[:2] == ["codex", "exec"] for cmd in calls)
 
 
-@pytest.mark.parametrize("trusted", [True, False])
+def switch_codex_home(home):
+    """Point the test stack at a copy of home's config.toml that trusts no checkout, as an edit of stack.toml can while
+    a run holds its slot. Return the new home."""
+    other = home.parent / "other worker home"
+    other.mkdir()
+    config = tomllib.loads((home / "config.toml").read_text())
+    config.pop("projects", None)
+    (other / "config.toml").write_text("".join(setup_codex_home.toml_lines(config)))
+    stack = home.parent / "stack.toml"
+    stack.write_text(stack.read_text().replace(f'worker_codex_home = "{home}"', f'worker_codex_home = "{other}"'))
+    return other
+
+
+@pytest.mark.parametrize("case", ["untrusted", "trusted", "nested arrays", "stack names another home"])
 def test_codex_launch_removes_a_worktree_whose_trusted_codex_config_sets_sandbox_mode(tmp_path, monkeypatch, capsys,
-                                                                                      ready_worker_home, trusted):
+                                                                                      ready_worker_home, case):
     """sandbox_mode in a loaded config makes Codex ignore the worker profile and read every file, and the launch's
     -c default_permissions does not outrank it. Codex loads the worktree's .codex/config.toml when the worker home
-    trusts the checkout, whose trust a linked worktree takes. Codex review of PR #108 (issue #89)."""
+    trusts the checkout, whose trust a linked worktree takes. Codex review of PR #108 (issue #89).
+
+    A config too deeply nested to parse is refused too, and the check reads the home that the run's CODEX_HOME names,
+    even when stack.toml names another by then. Codex review of PR #121."""
     repo = (tmp_path / "repo").resolve()
     wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
     real_run = subprocess.run
     real_run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"],
              cwd=repo, check=True, capture_output=True)
-    if trusted:
+    if case != "untrusted":
         trust(ready_worker_home, repo)
+    text = NESTED_ARRAYS if case == "nested arrays" else SANDBOX_MODE
     run, calls = fake()
+    homes = []
 
     def worktree(cmd, **kw):
         if cmd[:3] == ["git", "worktree", "add"]:  # a real linked worktree, as if main held the setting
             real_run(["git", "worktree", "add", "-q", "-b", cmd[5], cmd[6]], cwd=repo, check=True, capture_output=True)
-            codex_config_in(Path(cmd[6]), 'sandbox_mode = "danger-full-access"\n')
+            codex_config_in(Path(cmd[6]), text)
+            if case == "stack names another home":
+                homes.append(switch_codex_home(ready_worker_home))
+        elif cmd[:2] == ["codex", "exec"]:
+            homes.append(Path(kw["env"]["CODEX_HOME"]))
         return run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", worktree)
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == int(trusted)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == int(case != "untrusted")
     out = capsys.readouterr().out
     added = calls.index(["git", "worktree", "add", "-q", "-b", "1-replay-a-hand-pokerkit", str(wt), SHA])
-    if not trusted:
-        assert "failed" not in out and any(c[:2] == ["codex", "exec"] for c in calls[added:])
+    if case == "untrusted":
+        assert "failed" not in out and homes == [ready_worker_home]
         return
-    assert out.startswith("#1: failed: ") and f"{wt}/.codex/config.toml" in out and "\nsandbox_mode: " in out
-    assert "danger-full-access" not in out
+    assert out.startswith("#1: failed: ") and str(ready_worker_home / "config.toml") in out
+    assert (f"\ncannot read {wt}/" if case == "nested arrays" else f"\n{wt}/.codex/config.toml, trusted by ") in out
+    assert ("\nsandbox_mode: " in out) is (case != "nested arrays") and "danger-full-access" not in out
+    assert not any(str(home) in out for home in homes)
     assert calls[added + 1:] == [["git", "worktree", "remove", "--force", str(wt)],
                                  ["git", "branch", "-D", "1-replay-a-hand-pokerkit"]]
+
+
+def test_a_codex_folder_check_in_a_run_slot_reads_the_slots_home(tmp_path, ready_worker_home):
+    """A fix round and a review call the folder check after they take their run slot, whose CODEX_HOME is the home
+    that the slot checked. stack.toml can name another home by then. Outside the slot the check reads the stack's.
+    Codex review of PR #121."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    codex_config_in(checkout, SANDBOX_MODE)
+    trust(ready_worker_home, checkout)
+    check = run_workers.ENGINES["codex"].folder_ready
+    with run_workers.run_slot(tmp_path / "gh", "codex") as (_, env):
+        switch_codex_home(ready_worker_home)
+        assert env["CODEX_HOME"] == str(ready_worker_home)
+        with pytest.raises(run_workers.HomeNotReady, match=re.escape(str(ready_worker_home / "config.toml"))):
+            check(checkout)
+    assert check(checkout) is None  # the stack's home trusts no checkout
 
 
 @pytest.mark.parametrize("change", ["closed", "blocker added", "blocker reopened"])

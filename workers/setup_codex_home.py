@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -56,6 +57,11 @@ CHECKOUT_KEYS = {
     "profile": "it selects a config profile, and a config profile's sandbox_mode makes Codex ignore the permission "
                "profiles",
 }
+# Codex looks for .codex folders up to the nearest folder that holds one of these, unless the home's config.toml sets
+# project_root_markers, which setup keeps.
+ROOT_MARKERS = [".git"]
+# The largest checkout config that the check reads. The checkout controls the file.
+CHECKOUT_CONFIG_MAX = 1 << 20
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -400,8 +406,18 @@ def bypassing_keys(config: dict) -> dict[str, str]:
 
 
 def checkout_root(folder: Path) -> Path | None:
-    """The nearest folder at or above folder that holds .git, from which Codex loads a trusted checkout's config."""
+    """The nearest folder at or above folder that holds .git: the checkout, whose main checkout's trust Codex takes."""
     return next((directory for directory in (folder, *folder.parents) if (directory / ".git").exists()), None)
+
+
+def project_root(folder: Path, markers: list[str]) -> Path:
+    """The folder at which Codex ends its search above folder for .codex folders: the nearest at or above folder that
+    holds one of markers, or folder itself.
+
+    os.path.exists() follows links, so where Codex could stop at a broken link, the check looks further up.
+    """
+    return next((directory for directory in (folder, *folder.parents)
+                 if any(os.path.exists(directory / marker) for marker in markers)), folder)
 
 
 def main_checkout(root: Path) -> Path:
@@ -419,61 +435,110 @@ def main_checkout(root: Path) -> Path:
     return gitdir.resolve().parent
 
 
-def trusting_project(home: Path, folder: Path) -> str | None:
-    """The project of the home's config.toml that makes Codex trust a run in folder, or None.
+def trust_entries(projects: object) -> dict[Path, tuple[str, bool]]:
+    """The folders that the [projects] of a home's config.toml name, each with its key and whether it is trusted.
+    Where several keys name one folder, a trusted one wins."""
+    entries: dict[Path, tuple[str, bool]] = {}
+    for key, settings in (projects.items() if isinstance(projects, dict) else ()):
+        level = settings.get("trust_level") if isinstance(settings, dict) else None
+        path = Path(key).expanduser()
+        if level in ("trusted", "untrusted") and path.is_absolute():
+            folder = path.resolve()
+            if not entries.get(folder, ("", False))[1]:
+                entries[folder] = (key, level == "trusted")
+    return entries
 
-    Codex trusts the checkout that a project names and its linked worktrees. A trusted folder above either counts too,
-    so the check errs toward a refusal.
+
+def trusting_key(entries: dict[Path, tuple[str, bool]], places: list[Path]) -> str | None:
+    """The [projects] key that makes Codex trust a config in places[0], or None.
+
+    places are the config's folder, the project root and the main checkout. Codex takes the first that the home names,
+    trusted or not. Where it names none of them, the trust of the nearest named folder above one counts, so the check
+    errs toward a refusal.
     """
-    projects = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("projects")
-    root = checkout_root(folder)
-    places = [folder.resolve(), *([main_checkout(root).resolve()] if root else [])]
-    for project, settings in (projects.items() if isinstance(projects, dict) else ()):
-        path = Path(project).expanduser()
-        if (isinstance(settings, dict) and settings.get("trust_level") == "trusted" and path.is_absolute()
-                and any(place.is_relative_to(path.resolve()) for place in places)):
-            return project
-    return None
+    named = next((entries[place] for place in places if place in entries), None)
+    if named is None:
+        above = (next((entries[d] for d in place.parents if d in entries), None) for place in places)
+        named = next((entry for entry in above if entry and entry[1]), None)
+    return named[0] if named and named[1] else None
 
 
-def require_profiles_apply(folder: Path, *checkouts: Path) -> None:
-    """Refuse a Codex run in folder whose checkout the worker home trusts, when a .codex/config.toml that Codex then
-    loads sets a key of bypassing_keys(). The message names each file and key, and no value.
+def loaded_configs(home_config: dict, folder: Path) -> list[tuple[Path, str]]:
+    """The .codex/config.toml files that Codex loads for a run in folder under a home's config, each with the
+    [projects] key that trusts it.
 
-    Codex loads .codex/config.toml from each folder between the checkout's root and the run's folder, the worktree of a
-    launch or fix round or the clone of a review. checkouts are the folders in which the coordinator runs git: Codex
-    loads nothing there.
+    Codex looks in each folder from the project root down to folder (project_root()), and trusts a config by its
+    folder, the project root or the main checkout (trusting_key()).
     """
-    root = checkout_root(folder) or folder
-    configs = [directory / ".codex/config.toml" for directory in reversed((folder, *folder.parents))
-               if directory.is_relative_to(root)]
-    configs = [config for config in configs if os.path.lexists(config)]
-    if not configs:
-        return
+    markers = home_config.get("project_root_markers", ROOT_MARKERS)
+    if not isinstance(markers, list) or not all(isinstance(marker, str) for marker in markers):
+        raise ValueError("project_root_markers must be a list of strings")
+    folder = folder.resolve()  # Codex looks above the run's real folder
+    root = project_root(folder, markers)
+    checkout = checkout_root(folder)
+    main = [main_checkout(checkout).resolve()] if checkout else []
+    entries = trust_entries(home_config.get("projects"))
+    loaded = []
+    for directory in reversed((folder, *folder.parents)):
+        config = directory / ".codex/config.toml"
+        if directory.is_relative_to(root) and os.path.lexists(config):
+            if key := trusting_key(entries, [directory, root, *main]):
+                loaded.append((config, key))
+    return loaded
+
+
+def read_checkout_config(config: Path) -> dict:
+    """Parse a .codex/config.toml that a checkout controls, without reading a file outside the checkout or more than
+    CHECKOUT_CONFIG_MAX bytes.
+
+    The coordinator runs outside any sandbox. A PR can make .codex or the file a link to any file of the machine, whose
+    keys would reach the refusal, or to a pipe, whose read could wait forever. Raise ValueError, naming none of the
+    content, for a link, a file that is not regular, a larger one, or one that nests too deeply to parse.
+    """
+    if config.parent.is_symlink() or config.is_symlink():
+        raise ValueError("it is a symbolic link")
+    # Opening a pipe without O_NONBLOCK waits for a writer.
+    with open(os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("it is not a regular file")
+        data = file.read(CHECKOUT_CONFIG_MAX + 1)
+    if len(data) > CHECKOUT_CONFIG_MAX:
+        raise ValueError(f"it is larger than {CHECKOUT_CONFIG_MAX} bytes")
     try:
-        home = worker_home()
-        project = trusting_project(home, folder)
-    except (OSError, ValueError) as exc:
-        raise HomeNotReady(f"cannot check whether the worker Codex home trusts the checkout of {folder}: {exc}\n"
-                           f"{setup_command()}") from exc
-    if project is None:
-        return
+        return tomllib.loads(data.decode("utf-8"))
+    except RecursionError as exc:  # tomllib recurses once for each nested array or inline table
+        raise ValueError("it nests too deeply to parse") from exc
+
+
+def require_profiles_apply(folder: Path, *checkouts: Path, home: Path | None = None) -> None:
+    """Refuse a Codex run in folder when a .codex/config.toml that Codex loads for it, under the worker home that the
+    run uses, sets a key of bypassing_keys(). The message names each file and key, and no value.
+
+    folder is the worktree of a launch or fix round or the clone of a review. checkouts are the folders in which the
+    coordinator runs git: Codex loads nothing there. Without home, the check reads the home that stack.toml names.
+    """
+    try:
+        home = worker_home() if home is None else home
+        loaded = loaded_configs(tomllib.loads((home / "config.toml").read_text(encoding="utf-8")), folder)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HomeNotReady(f"cannot check which configs the worker Codex home lets Codex load for a run in {folder}: "
+                           f"{exc}\n{setup_command()}") from exc
     problems = []
-    for config in configs:
+    for config, project in loaded:
+        trusted = f"trusted by [projects.{json.dumps(project)}]"
         try:
-            found = bypassing_keys(tomllib.loads(config.read_text(encoding="utf-8")))
+            found = bypassing_keys(read_checkout_config(config))
         except (OSError, ValueError) as exc:
-            problems.append(f"cannot read {config}: {exc}")
+            problems.append(f"cannot read {config}, {trusted}: {exc}")
             continue
         if found:
-            problems += [f"{config} sets:", *(f"{key}: {reason}" for key, reason in found.items())]
+            problems += [f"{config}, {trusted}, sets:", *(f"{key}: {reason}" for key, reason in found.items())]
     if problems:
         raise HomeNotReady("\n".join([
-            f"The worker Codex home trusts the checkout of {folder} in [projects.{json.dumps(project)}] of "
-            f"{home / 'config.toml'}, so Codex would load the checkout's own config. It must not keep the run from the "
-            f"{PROFILE} and {REVIEW_PROFILE} permission profiles.",
+            f"The worker Codex home's {home / 'config.toml'} lets Codex load these configs for a run in {folder}. "
+            f"They must not keep the run from the {PROFILE} and {REVIEW_PROFILE} permission profiles.",
             *problems,
-            "Remove these keys from the checkout, or its trust from the worker home's config.toml."]))
+            "Remove these keys or files, or the trust from the worker home's config.toml."]))
 
 
 def prepare(stack: dict) -> Path:

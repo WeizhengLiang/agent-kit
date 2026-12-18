@@ -17,7 +17,7 @@ from autopilot_review import parse_review
 from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
-from test_setup_codex_home import codex_config_in, selected_profile, trust
+from test_setup_codex_home import NESTED_ARRAYS, SANDBOX_MODE, codex_config_in, selected_profile, trust
 
 REAL_RUN = subprocess.run
 
@@ -331,18 +331,23 @@ def test_codex_review_step_runs_the_review_command(world, monkeypatch, ready_wor
     assert cmd == autopilot_review.codex_review_cmd(instruction, Path(cmd[cmd.index("-o") + 1]))
 
 
-@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize("case", ["trusted", "untrusted", "nested arrays"])
 def test_codex_review_never_runs_in_a_trusted_checkout_whose_codex_config_sets_sandbox_mode(world, monkeypatch,
-                                                                                           ready_worker_home, trusted):
+                                                                                           ready_worker_home, case):
     """The PR can add .codex/config.toml. Codex loads it when the worker home trusts the review's checkout, and its
     sandbox_mode makes Codex ignore the review profile and read every file: the review could quote a credential in
-    the comment that autopilot posts. -c default_permissions does not outrank it. Codex review of PR #108."""
+    the comment that autopilot posts. -c default_permissions does not outrank it. Codex review of PR #108.
+
+    A config too deeply nested to parse stops autopilot in the same way. Codex review of PR #121."""
+    trusted = case != "untrusted"
+    text = NESTED_ARRAYS if case == "nested arrays" else SANDBOX_MODE
+
     def run(cmd, **kw):
         result = world.run(cmd, **kw)
         if cmd[:2] == ["git", "clone"] and trusted:
             trust(ready_worker_home, Path(cmd[-1]))
         elif cmd[:2] == ["git", "checkout"]:  # the PR head
-            codex_config_in(Path(kw["cwd"]), 'sandbox_mode = "danger-full-access"\n')
+            codex_config_in(Path(kw["cwd"]), text)
         return result
     monkeypatch.setattr(subprocess, "run", run)
     assert world.execute("--reviewer", "codex") == int(trusted)
@@ -351,7 +356,8 @@ def test_codex_review_never_runs_in_a_trusted_checkout_whose_codex_config_sets_s
         assert len(reviews) == 1 and world.has("gh", "pr", "merge")
         return
     stops = [r[3] for r in world.rows() if r[2] == "stop"]
-    assert stops and all(".codex/config.toml" in stop and "sandbox_mode: " in stop for stop in stops)
+    found = "cannot read " if case == "nested arrays" else "sandbox_mode: "
+    assert stops and all(".codex/config.toml" in stop and found in stop for stop in stops)
     assert not any("danger-full-access" in stop for stop in stops)
     assert not reviews and not world.has("gh", "pr", "merge")
     assert not any(label.startswith("autopilot-invalid-review") for label in ap.tags(world.prs[0]))

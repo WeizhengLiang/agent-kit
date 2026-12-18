@@ -46,14 +46,16 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 from time import monotonic
+from types import MappingProxyType
 
 if __package__:
     from .new_hub import ERRORS, detail, owned_repo, worktree_root
@@ -213,10 +215,21 @@ class Engine:
     scratch: Callable[[], AbstractContextManager[tuple[tuple[int, ...], dict[str, str]]]]
     # (run folder, checkout): raises HomeNotReady when the run must not start there. For Claude, git in either names a
     # credential store that the home lets the run read: the coordinator fetches in the checkout. For Codex, the home
-    # trusts the run folder's checkout, whose .codex/config.toml keeps the run from the permission profiles.
+    # of the run slot that the caller holds lets Codex load a .codex/config.toml that keeps the run from the permission
+    # profiles.
     folder_ready: Callable[..., None]
     command: Callable[..., list[str]]  # (worktree, result, uv cache, fast=False) -> argv
     json: bool  # prints stream-json events on stdout
+
+
+# The worker homes of the run slots that this thread holds, by engine: each the home that its slot checked, which its
+# run's environment names. stack.toml can name another home by the time a caller checks the run's folder.
+SLOT_HOMES: ContextVar[Mapping[str, Path]] = ContextVar("slot_homes", default=MappingProxyType({}))
+
+
+def codex_folder_ready(folder: Path, *checkouts: Path) -> None:
+    """Check folder for a Codex run in the home of the Codex run slot that this thread holds, else in the stack's."""
+    codex_home.require_profiles_apply(folder, *checkouts, home=SLOT_HOMES.get().get("codex"))
 
 
 ENGINES = {
@@ -225,7 +238,7 @@ ENGINES = {
                      claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
                     codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext(((), {})),
-                    codex_home.require_profiles_apply, codex_cmd, json=False),
+                    codex_folder_ready, codex_cmd, json=False),
 }
 
 
@@ -328,10 +341,10 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, **kw)
 
 
-def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
-    """Check the worker home and return the run's environment, with no GitHub login."""
+def worker_env(gh_config: str | Path, engine: str, home: Path | None = None) -> dict[str, str]:
+    """The environment of a run in home, by default the worker home after its check, with no GitHub login."""
     spec = ENGINES[engine]
-    env = spec.environ(spec.ready())
+    env = spec.environ(spec.ready() if home is None else home)
     env["GH_CONFIG_DIR"] = str(gh_config)
     for key in TOKEN_VARS:
         env.pop(key, None)
@@ -343,15 +356,21 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
     """Wait for a run slot. Yield the descriptors to pass to the run and the run's environment, with a temp folder of
     the run's own. The descriptors keep the slot and the folder while the run goes on after this process ends.
 
-    The home can change during the wait, so worker_env() checks it after the wait. At the end the slot is freed
-    before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
+    The home can change during the wait, so the slot checks it after the wait. A folder check during the slot reads
+    that home (SLOT_HOMES). At the end the slot is freed before the temp folder goes: other hubs share the slots, and a
+    large folder takes a while to remove.
     """
     spec = ENGINES[engine]
     with ExitStack() as tmp:
         with spec.slot() as fds:
-            env = worker_env(gh_config, engine)
+            home = spec.ready()
+            env = worker_env(gh_config, engine, home)
             kept, variables = tmp.enter_context(spec.scratch())
-            yield fds + kept, env | variables
+            held = SLOT_HOMES.set(SLOT_HOMES.get() | {engine: home})
+            try:
+                yield fds + kept, env | variables
+            finally:
+                SLOT_HOMES.reset(held)
 
 
 class IssueChanged(ValueError):

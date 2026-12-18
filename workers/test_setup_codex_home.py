@@ -5,9 +5,11 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -730,12 +732,20 @@ def test_profile_check_catches_every_sandbox_override(cmd):
         selected_profile(cmd)
 
 
-def trust(home, folder, level="trusted"):
-    """Record the worker home's trust in folder, as Codex does when someone trusts a project in that home."""
+def configure_home(home, key, value):
+    """Set a top-level key of the worker home's config.toml, or remove it for None."""
     path = home / "config.toml"
     config = tomllib.loads(path.read_text())
-    config.setdefault("projects", {})[str(folder)] = {"trust_level": level}
-    write_toml(path, config)
+    config[key] = value
+    write_toml(path, {k: v for k, v in config.items() if v is not None})
+
+
+def trust(home, folder, level="trusted"):
+    """Record the worker home's trust in folder, as Codex does when someone trusts a project in that home. A level of
+    None removes the entry."""
+    projects = tomllib.loads((home / "config.toml").read_text()).get("projects", {})
+    projects[str(folder)] = {"trust_level": level}
+    configure_home(home, "projects", {k: v for k, v in projects.items() if v["trust_level"] is not None})
 
 
 def codex_config_in(folder, text):
@@ -746,8 +756,9 @@ def codex_config_in(folder, text):
 
 
 def test_codex_runs_check_the_checkout_through_the_folder_hook():
-    """Launches, fix rounds and reviews call the engine's folder_ready hook before each Codex run."""
-    assert run_workers.ENGINES["codex"].folder_ready is setup.require_profiles_apply
+    """Launches, fix rounds and reviews call the engine's folder_ready hook before each Codex run. It checks the home
+    of the run slot that the caller holds."""
+    assert run_workers.ENGINES["codex"].folder_ready is run_workers.codex_folder_ready
 
 
 # A value that no refusal may print.
@@ -855,6 +866,143 @@ def test_trust_in_the_checkout_or_a_folder_above_it_counts(ready_worker_home, tm
     trust(ready_worker_home, checkout if trusted == "checkout" else tmp_path / "hub")
     with pytest.raises(setup.HomeNotReady, match=re.escape(str(config))):
         setup.require_profiles_apply(checkout / "src")
+
+
+SANDBOX_MODE = 'sandbox_mode = "danger-full-access"\n'
+NESTED_ARRAYS = "x = " + "[" * 1000 + "]" * 1000 + "\n"  # tomllib raises RecursionError, not ValueError
+
+
+@pytest.mark.parametrize(("markers", "loaded"), [
+    (None, ["checkout"]), ([".git"], ["checkout"]), (["hub.toml"], ["hub", "checkout"]),
+    (["hub.toml", ".git"], ["checkout"]), ([], []),
+], ids=["default", ".git", "hub marker", "nearest marker", "no markers"])
+def test_the_check_looks_up_to_the_homes_project_root_markers(ready_worker_home, tmp_path, markers, loaded):
+    """Codex loads .codex/config.toml from each folder between the run's folder and the nearest folder at or above it
+    that holds one of the home's project_root_markers, by default .git. Without markers it looks in the run's folder
+    alone. Setup keeps the setting, so a trusted hub's own config can reach a run in a checkout below it.
+    Codex review of PR #121."""
+    hub = tmp_path / "hub"
+    folder = hub / "checkout/src"
+    folder.mkdir(parents=True)
+    (hub / "checkout/.git").mkdir()
+    (hub / "hub.toml").touch()
+    configs = {"hub": codex_config_in(hub, SANDBOX_MODE), "checkout": codex_config_in(hub / "checkout", SANDBOX_MODE)}
+    trust(ready_worker_home, hub)
+    configure_home(ready_worker_home, "project_root_markers", markers)
+    if not loaded:
+        assert setup.require_profiles_apply(folder) is None
+        return
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_profiles_apply(folder)
+    assert [name for name, config in configs.items() if f"\n{config}, trusted by " in str(error.value)] == loaded
+    assert f'[projects.{json.dumps(str(hub))}]' in str(error.value)
+
+
+@pytest.mark.parametrize("markers", [".git", [".git", 1]], ids=["string", "not all strings"])
+def test_project_root_markers_that_codex_cannot_use_are_refused(ready_worker_home, tmp_path, markers):
+    """Without the markers the check cannot know which configs Codex loads."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    configure_home(ready_worker_home, "project_root_markers", markers)
+    with pytest.raises(setup.HomeNotReady, match="project_root_markers must be a list of strings"):
+        setup.require_profiles_apply(checkout)
+
+
+@pytest.mark.parametrize("order", ["hub first", "checkout first"])
+@pytest.mark.parametrize("run", ["checkout", "linked worktree"])
+def test_an_untrusted_entry_for_the_checkout_outranks_a_trusted_hub(ready_worker_home, tmp_path, order, run):
+    """Codex takes the trust of the first folder that the home names among the config's folder, the project root and
+    the main checkout of a linked worktree. So an untrusted entry for the checkout keeps its config out in a trusted
+    hub, whatever the order of the entries. Without that entry, trust of the hub counts. Codex review of PR #121."""
+    hub = tmp_path / "hub"
+    main = hub / "project"
+    main.mkdir(parents=True)
+    git("init", "-q", cwd=main)
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=main)
+    folder = main if run == "checkout" else hub / "project-wt/1-task"
+    if run == "linked worktree":
+        git("worktree", "add", "-q", "-b", "1-task", str(folder), cwd=main)
+    config = codex_config_in(folder, SANDBOX_MODE)
+    entries = [(hub, "trusted"), (main, "untrusted")]
+    for path, level in entries if order == "hub first" else entries[::-1]:
+        trust(ready_worker_home, path, level)
+    assert setup.require_profiles_apply(folder, main) is None
+    trust(ready_worker_home, main, None)
+    with pytest.raises(setup.HomeNotReady, match=re.escape(f"{config}, trusted by [projects.{json.dumps(str(hub))}]")):
+        setup.require_profiles_apply(folder, main)
+
+
+def test_the_check_reads_the_home_that_it_is_given(ready_worker_home, tmp_path):
+    """A run's CODEX_HOME names the home that its slot checked, and stack.toml can name another home by the folder
+    check. The check reads the home that the caller gives it, and the stack's only without one. Codex review of
+    PR #121."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    codex_config_in(checkout, SANDBOX_MODE)
+    other = tmp_path / "other home"
+    other.mkdir()
+    shutil.copy(ready_worker_home / "config.toml", other / "config.toml")
+    trust(other, checkout)
+    assert setup.require_profiles_apply(checkout) is None
+    with pytest.raises(setup.HomeNotReady, match=re.escape(str(other / "config.toml"))):
+        setup.require_profiles_apply(checkout, home=other)
+    trust(ready_worker_home, checkout)
+    trust(other, checkout, None)
+    assert setup.require_profiles_apply(checkout, home=other) is None
+
+
+@contextmanager
+def within(seconds):
+    """Fail the block with TimeoutError if it runs longer than seconds, as when a read waits on a pipe."""
+    def stop(*_):
+        raise TimeoutError(f"the block ran longer than {seconds} s")
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize("target", ["link to a file", "link to a folder", "link to a pipe", "pipe", "folder",
+                                    "large file", "nested arrays", "not UTF-8"])
+def test_a_trusted_checkout_config_that_the_check_cannot_read_safely_is_refused(ready_worker_home, tmp_path, target):
+    """The coordinator runs outside any sandbox, and a PR can make .codex or its config.toml a link to any file of the
+    machine, whose keys would reach the message, or to a pipe, whose read could wait forever. A large file could fill
+    the coordinator's memory, and tomllib raises RecursionError for deeply nested arrays, which a launch would not
+    take for a refusal, so it would leave its new worktree behind. The check refuses each, and prints neither the
+    target nor its content. Codex review of PR #121."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config.toml").write_text(f'[profiles."{SYNTHETIC}"]\n{SANDBOX_MODE}')
+    os.mkfifo(outside / "pipe")
+    config = checkout / ".codex/config.toml"
+    config.parent.mkdir()
+    if target == "link to a file":
+        config.symlink_to(outside / "config.toml")
+    elif target == "link to a folder":
+        config.parent.rmdir()
+        config.parent.symlink_to(outside)
+    elif target == "link to a pipe":
+        config.symlink_to(outside / "pipe")
+    elif target == "pipe":
+        os.mkfifo(config)
+    elif target == "folder":  # as a submodule gives
+        config.mkdir()
+    elif target == "large file":
+        config.write_text(f'model = "{SYNTHETIC}"\n' + "#" * setup.CHECKOUT_CONFIG_MAX)
+    elif target == "nested arrays":
+        config.write_text(NESTED_ARRAYS)
+    else:
+        config.write_bytes(f'model = "{SYNTHETIC}\xff"\n'.encode("latin-1"))
+    trust(ready_worker_home, checkout)
+    with within(10), pytest.raises(setup.HomeNotReady) as error:
+        setup.require_profiles_apply(checkout)
+    assert f"\ncannot read {config}, trusted by [projects.{json.dumps(str(checkout))}]: " in str(error.value)
+    assert str(outside) not in str(error.value) and SYNTHETIC not in str(error.value)
 
 
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
