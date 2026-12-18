@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -32,7 +33,8 @@ WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
 PLUGIN_TIMEOUT = 120
 # The permission profiles of Codex workers and Codex reviews. Each run selects its profile with -c
 # default_permissions. Codex ignores every profile when a run passes --sandbox or a loaded config sets
-# sandbox_mode, and then uses its older sandbox, which can read every file.
+# sandbox_mode, and then uses its older sandbox, which can read every file. The readiness check refuses it in the
+# home, and require_profiles_apply() in a checkout's config that the home lets Codex load.
 PROFILE = "agent-kit-worker"
 REVIEW_PROFILE = "agent-kit-reviewer"
 # Credential stores under ~ that no worker command may read. The login keychain holds the gh token.
@@ -48,7 +50,30 @@ UNSET_KEYS = {
     # An earlier setup wrote a warning here while workers ran in the older sandbox. Every worker run gets the value.
     "developer_instructions": "workers take their instructions from the brief",
 }
+# Top-level keys of a checkout's .codex/config.toml, which Codex loads when the home trusts the checkout, that keep a
+# run from the kit's profiles, with the reason. A run's -c default_permissions outranks the checkout's own, not these.
+CHECKOUT_KEYS = {
+    "sandbox_mode": UNSET_KEYS["sandbox_mode"],
+    "profile": "it selects a config profile, and a config profile's sandbox_mode makes Codex ignore the permission "
+               "profiles",
+}
+# Codex looks for .codex folders up to the nearest folder that holds one of these, unless the home's config.toml sets
+# project_root_markers, which setup keeps.
+ROOT_MARKERS = [".git"]
+# The largest checkout config that the check reads. The checkout controls the file.
+CHECKOUT_CONFIG_MAX = 1 << 20
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+# What toml_1_0() reads of TOML 1.1, which Codex reads, beyond the TOML 1.0 that tomllib reads. A string, from its
+# opening quote to its end, or to the end of its line or the text when it has none:
+TOML_STRING = re.compile("|".join([
+    r'"""(?:[^"\\]|\\.|""?(?!"))*(?:"{3,})?',  # multi-line basic, which may end with up to 2 quotes of its own
+    r"'''(?:[^']|''?(?!'))*(?:'{3,})?",  # multi-line literal, the same
+    r'"(?:[^"\\\n]|\\[^\n])*"?',  # basic
+    r"'[^'\n]*'?",  # literal
+]), re.S)
+TOML_ESCAPE = re.compile(r"\\(?:(e)|x([0-9A-Fa-f]{2})|.)", re.S)  # in a basic string: \e and \xHH, or another
+TOML_TIME = re.compile(r"\d\d:\d\d(?![\d:.])")  # a time without seconds, after a character that is not of a time
+TOML_PLAIN = re.compile(r"""[^"'#\r\n\[\]{},0-9]+|.""", re.S)  # a run that toml_1_0() copies, or a single character
 
 
 class HomeNotReady(ValueError):
@@ -370,6 +395,243 @@ def require_ready_home(stack: dict | None = None, *, deadline: float = math.inf)
     except (OSError, KeyError, ValueError) as exc:
         raise HomeNotReady(f"Worker Codex home is not ready: {exc}\n{setup}\n{login_command(home)}") from exc
     return home
+
+
+def bypassing_keys(config: dict) -> dict[str, str]:
+    """The keys of a checkout's Codex config that keep a run from the kit's permission profiles, with the reasons.
+
+    A non-bare key is quoted, so no key can add a line to a message.
+    """
+    def key(name: str) -> str:
+        return name if TOML_BARE_KEY.fullmatch(name) else json.dumps(name)
+    found = {name: reason for name, reason in CHECKOUT_KEYS.items() if name in config}
+    profiles = config.get("profiles")
+    found |= {f"profiles.{key(name)}.sandbox_mode": f"a run that selects this config profile gets its sandbox_mode, "
+                                                     f"and {UNSET_KEYS['sandbox_mode']}"
+              for name, profile in (profiles.items() if isinstance(profiles, dict) else ())
+              if isinstance(profile, dict) and "sandbox_mode" in profile}
+    permissions = config.get("permissions")
+    found |= {f"permissions.{name}": f"it changes the {name} permission profile of the worker home"
+              for name in (PROFILE, REVIEW_PROFILE) if isinstance(permissions, dict) and name in permissions}
+    return found
+
+
+def checkout_root(folder: Path) -> Path | None:
+    """The nearest folder at or above folder that holds .git: the checkout, whose main checkout's trust Codex takes."""
+    return next((directory for directory in (folder, *folder.parents) if (directory / ".git").exists()), None)
+
+
+def project_root(folder: Path, markers: list[str]) -> Path:
+    """The folder at which Codex ends its search above folder for .codex folders: the nearest at or above folder that
+    holds one of markers, or folder itself.
+
+    os.path.exists() follows links, so where Codex could stop at a broken link, the check looks further up.
+    """
+    return next((directory for directory in (folder, *folder.parents)
+                 if any(os.path.exists(directory / marker) for marker in markers)), folder)
+
+
+def main_checkout(root: Path) -> Path:
+    """The main checkout of a linked worktree at root, whose .git file names its git folder in the main checkout's
+    worktrees folder. root itself for any other checkout."""
+    dot_git = root / ".git"
+    if not dot_git.is_file():
+        return root
+    named = dot_git.read_text(encoding="utf-8").strip()
+    if not named.startswith("gitdir:"):
+        raise ValueError(f"{dot_git} names no git folder")
+    gitdir = root / named.removeprefix("gitdir:").strip()
+    if (gitdir / "commondir").is_file():
+        gitdir /= (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    return gitdir.resolve().parent
+
+
+def trust_entries(projects: object) -> dict[Path, tuple[str, bool]]:
+    """The folders that the [projects] of a home's config.toml name, each with its key and whether it is trusted.
+    Where several keys name one folder, a trusted one wins.
+
+    Codex runs with a key that names no folder: ~user/folder for an account that does not exist, for which Path raises
+    RuntimeError, or a path with a NUL, for which it raises ValueError. Such a key cannot name the run's folder.
+    """
+    entries: dict[Path, tuple[str, bool]] = {}
+    for key, settings in (projects.items() if isinstance(projects, dict) else ()):
+        level = settings.get("trust_level") if isinstance(settings, dict) else None
+        if level not in ("trusted", "untrusted"):
+            continue
+        try:
+            path = Path(key).expanduser()
+            folder = path.resolve() if path.is_absolute() else None
+        except (RuntimeError, ValueError):
+            continue
+        if folder is not None and not entries.get(folder, ("", False))[1]:
+            entries[folder] = (key, level == "trusted")
+    return entries
+
+
+def trusting_key(entries: dict[Path, tuple[str, bool]], places: list[Path]) -> str | None:
+    """The [projects] key that makes Codex trust a config in places[0], or None.
+
+    places are the config's folder, the project root and the main checkout. Codex takes the first that the home names,
+    trusted or not. Where it names none of them, the trust of the nearest named folder above one counts, so the check
+    errs toward a refusal.
+    """
+    named = next((entries[place] for place in places if place in entries), None)
+    if named is None:
+        above = (next((entries[d] for d in place.parents if d in entries), None) for place in places)
+        named = next((entry for entry in above if entry and entry[1]), None)
+    return named[0] if named and named[1] else None
+
+
+def loaded_configs(home_config: dict, folder: Path) -> list[tuple[Path, str]]:
+    """The .codex/config.toml files that Codex loads for a run in folder under a home's config, each with the
+    [projects] key that trusts it.
+
+    Codex looks in each folder from the project root down to folder (project_root()), and trusts a config by its
+    folder, the project root or the main checkout (trusting_key()).
+    """
+    markers = home_config.get("project_root_markers", ROOT_MARKERS)
+    if not isinstance(markers, list) or not all(isinstance(marker, str) for marker in markers):
+        raise ValueError("project_root_markers must be a list of strings")
+    folder = folder.resolve()  # Codex looks above the run's real folder
+    root = project_root(folder, markers)
+    checkout = checkout_root(folder)
+    main = [main_checkout(checkout).resolve()] if checkout else []
+    entries = trust_entries(home_config.get("projects"))
+    loaded = []
+    for directory in reversed((folder, *folder.parents)):
+        config = directory / ".codex/config.toml"
+        if directory.is_relative_to(root) and os.path.lexists(config):
+            if key := trusting_key(entries, [directory, root, *main]):
+                loaded.append((config, key))
+    return loaded
+
+
+def toml_1_0(text: str) -> str:
+    """text, a TOML 1.1 document, as the TOML 1.0 document with the same content, which tomllib reads.
+
+    TOML 1.1 adds newlines, comments and a comma after the last pair in an inline table, the escapes \\e and \\xHH in
+    a basic string, and times without seconds. An inline table's newlines move to the end of its line, so the lines
+    after it keep their numbers. Each quote, bracket and brace stays. Where the result reads but Codex refuses the
+    text, such as for a control character in a comment in an inline table, Codex does not start.
+    """
+    def escape(match: re.Match) -> str:
+        return "\\u001b" if match[1] else f"\\u00{match[2]}" if match[2] else match[0]
+
+    def before(k: int) -> int:
+        """The index of the last element of out before k that is not a space or tab."""
+        k -= 1
+        while k >= 0 and not out[k].strip(" \t"):
+            k -= 1
+        return k
+
+    out: list[str] = []
+    brackets: list[str] = []  # the open arrays and inline tables, innermost last
+    tables = moved = 0  # the open inline tables, and the newlines taken from them on the current line
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'":
+            end = TOML_STRING.match(text, i).end()
+            out.append(TOML_ESCAPE.sub(escape, text[i:end]) if c == '"' else text[i:end])
+        elif c == "#":
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            if not tables:
+                out.append(text[i:end])
+        elif c == "\n" or text.startswith("\r\n", i):
+            end = i + 1 + (c == "\r")
+            if tables:
+                out.append(" ")
+                moved += 1
+            else:
+                out.append(text[i:end] + "\n" * moved)
+                moved = 0
+        elif c in "[{":
+            end = i + 1
+            brackets.append(c)
+            tables += c == "{"
+            out.append(c)
+        elif c in "]}":
+            end = i + 1
+            if brackets and brackets.pop() == "{":
+                tables -= 1
+                comma = before(len(out))
+                if c == "}" and out[comma] == "," and out[before(comma)] not in ("{", ","):
+                    out[comma] = ""
+            out.append(c)
+        elif (time := TOML_TIME.match(text, i)) and (i == 0 or text[i - 1] not in "0123456789:+-"):
+            end = time.end()
+            out.append(time[0] + ":00")
+        else:
+            end = TOML_PLAIN.match(text, i).end()
+            out.append(text[i:end])
+        i = end
+    return "".join(out) + "\n" * moved
+
+
+def loads_toml_1_1(text: str) -> dict:
+    """Parse TOML 1.1, which Codex reads. tomllib reads TOML 1.0, so text that it refuses it reads again as
+    toml_1_0() gives it, and an error is then that of the converted text."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return tomllib.loads(toml_1_0(text))
+
+
+def read_checkout_config(config: Path) -> dict:
+    """Parse a .codex/config.toml that a checkout controls, without reading a file outside the checkout or more than
+    CHECKOUT_CONFIG_MAX bytes.
+
+    The coordinator runs outside any sandbox. A PR can make .codex or the file a link to any file of the machine, whose
+    keys would reach the refusal, or to a pipe, whose read could wait forever. Raise ValueError, naming none of the
+    content, for a link, a file that is not regular, a larger one, or one that nests too deeply to parse.
+    """
+    if config.parent.is_symlink() or config.is_symlink():
+        raise ValueError("it is a symbolic link")
+    # Opening a pipe without O_NONBLOCK waits for a writer.
+    with open(os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("it is not a regular file")
+        data = file.read(CHECKOUT_CONFIG_MAX + 1)
+    if len(data) > CHECKOUT_CONFIG_MAX:
+        raise ValueError(f"it is larger than {CHECKOUT_CONFIG_MAX} bytes")
+    try:
+        return loads_toml_1_1(data.decode("utf-8"))
+    except RecursionError as exc:  # tomllib recurses once for each nested array or inline table
+        raise ValueError("it nests too deeply to parse") from exc
+
+
+def require_profiles_apply(folder: Path, *checkouts: Path, home: Path | None = None) -> None:
+    """Refuse a Codex run in folder when a .codex/config.toml that Codex loads for it, under the worker home that the
+    run uses, sets a key of bypassing_keys(). The message names each file and key, and no value.
+
+    folder is the worktree of a launch or fix round or the clone of a review. checkouts are the folders in which the
+    coordinator runs git: Codex loads nothing there. Without home, the check reads the home that stack.toml names.
+    """
+    try:
+        home = worker_home() if home is None else home
+        loaded = loaded_configs(tomllib.loads((home / "config.toml").read_text(encoding="utf-8")), folder)
+    # RuntimeError holds tomllib's RecursionError and, before Python 3.13, Path.resolve()'s error for a link loop. A
+    # launch removes its new worktree on HomeNotReady alone.
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HomeNotReady(f"cannot check which configs the worker Codex home lets Codex load for a run in {folder}: "
+                           f"{exc}\n{setup_command()}") from exc
+    problems = []
+    for config, project in loaded:
+        trusted = f"trusted by [projects.{json.dumps(project)}]"
+        try:
+            found = bypassing_keys(read_checkout_config(config))
+        except (OSError, ValueError) as exc:
+            problems.append(f"cannot read {config}, {trusted}: {exc}")
+            continue
+        if found:
+            problems += [f"{config}, {trusted}, sets:", *(f"{key}: {reason}" for key, reason in found.items())]
+    if problems:
+        raise HomeNotReady("\n".join([
+            f"The worker Codex home's {home / 'config.toml'} lets Codex load these configs for a run in {folder}. "
+            f"They must not keep the run from the {PROFILE} and {REVIEW_PROFILE} permission profiles.",
+            *problems,
+            "Remove these keys or files, or the trust from the worker home's config.toml."]))
 
 
 def prepare(stack: dict) -> Path:
