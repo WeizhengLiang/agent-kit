@@ -107,3 +107,45 @@ def test_daily_reports_an_unusable_kit_checkout(runner_hubs, monkeypatch):
     assert daily.main(["--hub", str(owner)]) == 1
     report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
     assert "missing clone" in report and "autopilot" in report
+
+
+@pytest.mark.parametrize("project_logs", ["missing", "escapes-only", "invalid"])
+def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypatch, project_logs):
+    import daily
+    import review_grade
+    owner, project = runner_hubs
+    logs, other = owner / "agent-kit-wt/logs", project / "project-wt/logs"
+    logs.mkdir(parents=True)
+    review_grade.store(logs, {"repository": "team/agent-kit", "pr": 7, "issue": 3, "head": "a" * 40,
+                              "reviewer": "codex", "verdict": "changes", "findings": ["Done check 1 is unmet."],
+                              "notes": ["L1: Consider a verb."], "lens_mode": "shadow", "lens_checks": ["L1"]})
+    assert review_grade.main(["--logs", str(logs), "grade", f"pr7-{'a' * 12}.json#f1", "useful"]) == 0
+    assert review_grade.main(["--logs", str(logs), "escape", "--pr", "7", "--text", "Missed a typo."]) == 0
+    if project_logs != "missing":
+        other.mkdir(parents=True)
+        assert review_grade.main(["--logs", str(other), "escape", "--pr", "4", "--text", "Missed."]) == 0
+    if project_logs == "invalid":
+        (other / "reviews").mkdir()
+        (other / "reviews" / f"pr4-{'b' * 12}.json").write_text("{", encoding="utf-8")
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args:
+            return real_run(cmd, **kw)
+        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == (project_logs == "invalid")
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    section = report.split("\n## Review value\n\n", 1)[1].split("\n\n", 1)[0]
+    assert section.splitlines() == [
+        f"- {logs} · Last 7 days: reviews 1, findings 1, notes 1, grades useful 1 / noise 0 / wrong 0, escapes 1",
+        f"- {other} · " + ("Unavailable." if project_logs == "invalid" else "No reviews."),
+    ]
+    failures = report.split("\n## Check failures\n\n", 1)[1].split("\n\n", 1)[0]
+    if project_logs == "invalid":
+        assert f"- {other}: " in failures and f"pr4-{'b' * 12}.json: invalid stored review" in failures
+    else:
+        assert failures == "None."

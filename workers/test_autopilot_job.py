@@ -1,5 +1,6 @@
 """Exercise one queue item: revalidation, escalation labels, fork pauses, branch updates and a lost home."""
 import dataclasses
+import json
 import math
 import os
 import re
@@ -712,3 +713,30 @@ def test_timeout_reading_mains_tip_for_the_checkout_defers_the_item(world, monke
     assert [r[2] for r in rows] == ["review", "skip", "review", "wait", "merge"], rows
     assert rows[1][3].startswith("reading main's tip ran out of time")
     assert len(world.prompts) == 1 and pull["state"] == "MERGED"
+
+
+def test_each_review_has_a_review_row_that_names_its_stored_verdict(world, monkeypatch):
+    """A kept approval did not cover a push, whose required check had passed, so the merge job reviewed the push. The
+    queue's row for that job named a merge, so the job writes the review row."""
+    pull = world.prs[0]
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    first_worker = ap.worker
+    def worker(job, scratch):
+        code = first_worker(job, scratch)
+        monkeypatch.setattr(ap, "worker", first_worker)
+        world.advance_head(SECOND_COMMIT)  # its required check passed
+        world.unreviewed = [b"src/extra"]
+        return code
+    monkeypatch.setattr(ap, "worker", worker)
+    assert world.execute() == 0
+    assert len(world.prompts) == 2 and pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    steps = [(r[2], r[3]) for r in rows if r[2] in {"review", "merge", "unreviewed"}]
+    assert steps[0] == ("review", "head checks passed") and steps[-2:] == [
+        ("review", "the kept approval does not cover the head"), ("merge", f"approved {SECOND_COMMIT}, merged "
+                                                                          f"{SECOND_COMMIT}")]
+    folder = world.repo.parent / "project-wt/logs/reviews"
+    assert [r[4] for r in rows if r[2] == "review"] == [str(folder / f"pr20-{head[:12]}.json")
+                                                        for head in (HEAD, SECOND_COMMIT)]
+    assert {path.name: json.loads(path.read_text())["head"] for path in folder.iterdir()} == {
+        f"pr20-{head[:12]}.json": head for head in (HEAD, SECOND_COMMIT)}

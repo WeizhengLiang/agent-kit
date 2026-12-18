@@ -1,0 +1,224 @@
+"""Grade stored reviews, record escapes and count them, from the files in a run's log folder only."""
+import ast
+import json
+import socket
+import subprocess
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import review_grade
+
+NOW = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+HEAD = "a" * 40
+OTHER = "0123456789abcdef" * 2 + "01234567"
+
+
+def review(pr=20, head=HEAD, findings=(), notes=(), **fields):
+    return {"repository": "octo/project", "pr": pr, "issue": 1, "head": head, "reviewer": "codex",
+            "verdict": "changes" if findings else "approve", "findings": list(findings), "notes": list(notes),
+            "lens_mode": None, "lens_checks": [], **fields}
+
+
+@pytest.fixture
+def logs(tmp_path, monkeypatch):
+    """A run's log folder. The tool may not start a command or open a connection."""
+    def refuse(*args, **kw):
+        pytest.fail("review_grade reached beyond its folder")
+    for module, name in ((subprocess, "run"), (subprocess, "Popen"), (socket, "socket"),
+                         (socket, "create_connection"), (urllib.request, "urlopen")):
+        monkeypatch.setattr(module, name, refuse)
+    folder = tmp_path / "project-wt" / "logs"
+    folder.mkdir(parents=True)
+    at(monkeypatch, 0)
+    return folder
+
+
+def at(monkeypatch, days_ago):
+    monkeypatch.setattr(review_grade, "now", lambda: NOW - timedelta(days=days_ago))
+
+
+def cli(logs, *args):
+    return review_grade.main(["--logs", str(logs), *args])
+
+
+def tsv(path):
+    return [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def summary(logs, capsys, *args):
+    capsys.readouterr()
+    assert cli(logs, "summary", *args) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    return out.strip()
+
+
+def test_store_writes_the_review_where_its_name_says(logs):
+    path = review_grade.store(logs, review(findings=["Done check 1 is unmet."]))
+    assert path == logs / "reviews" / f"pr20-{HEAD[:12]}.json" == review_grade.review_path(logs, 20, HEAD)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored == {**review(findings=["Done check 1 is unmet."]), "reviewed_at": "2026-12-18T12:00:00+00:00"}
+    assert [p.name for p in (logs / "reviews").iterdir()] == [path.name]  # no partial copy is left behind
+
+
+def test_list_names_each_finding_and_note_without_a_grade(logs, monkeypatch, capsys):
+    at(monkeypatch, 2)
+    review_grade.store(logs, review(findings=["L1: The role\tis missing.", "Done check 2\nis unmet."],
+                                    notes=["L2: Consider a verb."]))
+    at(monkeypatch, 1)
+    review_grade.store(logs, review(pr=21, head=OTHER, findings=[{"message": "an object finding"}]))
+    review_grade.store(logs, review(pr=22, head=OTHER))  # an approval without findings or notes lists nothing
+    assert cli(logs, "list") == 0
+    first, second = f"pr20-{HEAD[:12]}.json", f"pr21-{OTHER[:12]}.json"
+    assert capsys.readouterr().out.splitlines() == [
+        f"{first}#f1\tL1: The role is missing.",
+        f"{first}#f2\tDone check 2 is unmet.",
+        f"{first}#n1\tL2: Consider a verb.",
+        f'{second}#f1\t{{"message": "an object finding"}}',
+    ]
+    assert cli(logs, "grade", f"{first}#f2", "useful") == 0
+    assert cli(logs, "grade", f"{first}#n1", "noise") == 0
+    capsys.readouterr()
+    assert cli(logs, "list") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"{first}#f1\tL1: The role is missing.",
+        f'{second}#f1\t{{"message": "an object finding"}}',
+    ]
+
+
+def test_grade_appends_a_row_and_a_second_grade_replaces_the_first(logs, monkeypatch, capsys):
+    review_grade.store(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
+    item = f"pr20-{HEAD[:12]}.json#f1"
+    at(monkeypatch, 0.5)
+    assert cli(logs, "grade", item, "noise", "--why", "Says\tthe role\nis missing;\r\nit is not.") == 0
+    assert summary(logs, capsys).endswith("grades useful 0 / noise 1 / wrong 0, escapes 0")
+    at(monkeypatch, 0)
+    assert cli(logs, "grade", item, "useful") == 0
+    assert tsv(logs / "review-grades.tsv") == [
+        ["2026-12-18T00:00:00+00:00", item, "noise", "Says the role is missing;  it is not."],
+        ["2026-12-18T12:00:00+00:00", item, "useful", ""],
+    ]
+    assert summary(logs, capsys) == ("Last 7 days: reviews 1, findings 1, notes 1, "
+                                     "grades useful 1 / noise 0 / wrong 0, escapes 0")
+
+
+@pytest.mark.parametrize("item", [
+    f"pr20-{HEAD[:12]}.json#f2", f"pr20-{HEAD[:12]}.json#n2", f"pr20-{HEAD[:12]}.json#f0",
+    f"pr20-{HEAD[:12]}.json#x1", f"pr20-{HEAD[:12]}.json", f"pr21-{HEAD[:12]}.json#f1",
+    f"../reviews/pr20-{HEAD[:12]}.json#f1", f"pr20-{HEAD[:12]}#f1",
+], ids=["finding-past-the-end", "note-past-the-end", "zero", "unknown-kind", "no-item", "no-review", "path",
+        "no-suffix"])
+def test_grade_refuses_an_id_without_a_finding_or_note(logs, capsys, item):
+    review_grade.store(logs, review(findings=["L1: The role is missing."], notes=["L2: Consider a verb."]))
+    assert cli(logs, "grade", item, "useful") == 1
+    assert f"no finding or note {item}" in capsys.readouterr().err
+    assert not (logs / "review-grades.tsv").exists()
+
+
+def test_grade_takes_only_useful_noise_or_wrong(logs):
+    review_grade.store(logs, review(findings=["L1: The role is missing."]))
+    with pytest.raises(SystemExit) as exit:
+        cli(logs, "grade", f"pr20-{HEAD[:12]}.json#f1", "great")
+    assert exit.value.code == 2 and not (logs / "review-grades.tsv").exists()
+
+
+def test_escape_appends_a_row_for_a_problem_that_a_review_missed(logs, capsys):
+    assert cli(logs, "escape", "--pr", "20", "--text", "The resume\tlost its\nsecond page.") == 0
+    assert cli(logs, "escape", "--pr", "21", "--text", "No years of experience.", "--check", "L1") == 0
+    assert tsv(logs / "review-escapes.tsv") == [
+        ["2026-12-18T12:00:00+00:00", "20", "", "The resume lost its second page."],
+        ["2026-12-18T12:00:00+00:00", "21", "L1", "No years of experience."],
+    ]
+    assert summary(logs, capsys).endswith("escapes 2")
+
+
+@pytest.mark.parametrize("args", [
+    ("--pr", "0", "--text", "x"), ("--pr", "#20", "--text", "x"), ("--pr", "20", "--text", "x", "--check", "R1"),
+    ("--pr", "20", "--text", "x", "--check", "L0"), ("--pr", "20", "--text", "x", "--check", "L1:"),
+    ("--text", "x"), ("--pr", "20"),
+], ids=["pr-zero", "pr-hash", "source-id", "check-zero", "check-colon", "no-pr", "no-text"])
+def test_escape_refuses_a_bad_pr_or_check(logs, args):
+    with pytest.raises(SystemExit) as exit:
+        cli(logs, "escape", *args)
+    assert exit.value.code == 2 and not (logs / "review-escapes.tsv").exists()
+
+
+def test_escape_needs_text(logs, capsys):
+    assert cli(logs, "escape", "--pr", "20", "--text", " \t\n") == 1
+    assert "--text is empty" in capsys.readouterr().err and not (logs / "review-escapes.tsv").exists()
+
+
+def test_summary_counts_what_the_last_days_recorded(logs, monkeypatch, capsys):
+    old, new = f"pr20-{HEAD[:12]}.json", f"pr21-{OTHER[:12]}.json"
+    at(monkeypatch, 10)
+    review_grade.store(logs, review(findings=["a", "b", "c"], notes=["L1: n"]))
+    assert cli(logs, "grade", f"{old}#f1", "wrong") == 0
+    assert cli(logs, "grade", f"{old}#f2", "noise") == 0
+    assert cli(logs, "escape", "--pr", "19", "--text", "missed long ago") == 0
+    at(monkeypatch, 3)
+    review_grade.store(logs, review(pr=21, head=OTHER, findings=["d"], notes=["L2: m", "L1: k"]))
+    assert cli(logs, "grade", f"{old}#f2", "useful") == 0  # replaces the noise grade
+    assert cli(logs, "grade", f"{new}#n1", "noise") == 0
+    assert cli(logs, "escape", "--pr", "21", "--text", "missed", "--check", "L2") == 0
+    at(monkeypatch, 0)
+    assert summary(logs, capsys) == summary(logs, capsys, "--days", "7") == (
+        "Last 7 days: reviews 1, findings 1, notes 2, grades useful 1 / noise 1 / wrong 0, escapes 1")
+    assert summary(logs, capsys, "--days", "30") == (
+        "Last 30 days: reviews 2, findings 4, notes 3, grades useful 1 / noise 1 / wrong 1, escapes 2")
+    assert summary(logs, capsys, "--days", "1") == (
+        "Last 1 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0")
+    assert review_grade.summary(logs) == summary(logs, capsys)
+
+
+def test_summary_of_an_empty_folder(logs, capsys):
+    assert summary(logs, capsys) == (
+        "Last 7 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0")
+    assert not review_grade.stored(logs)
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "x", "1.5"])
+def test_summary_takes_a_positive_whole_number_of_days(logs, days):
+    with pytest.raises(SystemExit) as exit:
+        cli(logs, "summary", "--days", days)
+    assert exit.value.code == 2
+
+
+@pytest.mark.parametrize("content", [
+    "{", "[]", json.dumps({**review(), "findings": "none", "reviewed_at": NOW.isoformat()}),
+    json.dumps({**review(), "notes": None, "reviewed_at": NOW.isoformat()}), json.dumps(review()),
+    json.dumps({**review(), "reviewed_at": "yesterday"}),
+    json.dumps({**review(), "reviewed_at": "2026-12-18T12:00:00"}),
+], ids=["truncated", "not-an-object", "findings-not-a-list", "notes-not-a-list", "no-time", "bad-time", "naive-time"])
+@pytest.mark.parametrize("command", [("list",), ("summary",), ("grade", f"pr20-{HEAD[:12]}.json#f1", "useful")])
+def test_an_invalid_stored_review_is_an_error(logs, capsys, content, command):
+    (logs / "reviews").mkdir()
+    (logs / "reviews" / f"pr20-{HEAD[:12]}.json").write_text(content, encoding="utf-8")
+    assert cli(logs, *command) == 1
+    assert f"pr20-{HEAD[:12]}.json: invalid stored review" in capsys.readouterr().err
+    assert not (logs / "review-grades.tsv").exists()
+
+
+@pytest.mark.parametrize("name", ["review-grades.tsv", "review-escapes.tsv"])
+@pytest.mark.parametrize("line", ["only\ttwo", "yesterday\t20\t\tmissed"], ids=["fields", "time"])
+def test_an_invalid_row_is_an_error(logs, capsys, name, line):
+    (logs / name).write_text(line + "\n", encoding="utf-8")
+    assert cli(logs, "summary") == 1
+    assert f"{name}:1:" in capsys.readouterr().err
+
+
+def test_logs_must_be_a_folder(tmp_path, capsys):
+    assert review_grade.main(["--logs", str(tmp_path / "missing"), "summary"]) == 1
+    assert "is not a folder" in capsys.readouterr().err
+    assert not (tmp_path / "missing").exists()
+
+
+def test_review_grade_imports_nothing_that_reaches_the_network_or_github():
+    """The grades and escapes stay local files: the tool imports no module that runs a command or opens a socket."""
+    tree = ast.parse(Path(review_grade.__file__).read_text(encoding="utf-8"))
+    imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+                for alias in node.names}
+    imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert imported <= {"argparse", "collections", "datetime", "json", "os", "re", "sys", "pathlib", "tempfile"}

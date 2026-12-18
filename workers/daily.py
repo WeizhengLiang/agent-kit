@@ -11,6 +11,7 @@ from pathlib import Path
 
 from new_hub import (ERRORS, LIST_LIMIT, check_clone, command, detail, read_hub, registered_hubs,
                      repo_name, require_hub_context, require_owner, write_changed)
+import review_grade
 
 
 def write_report(hub, day, lines):
@@ -32,7 +33,7 @@ def daily(hub):
     slug = next((repo for repo in config["repos"] if hub / repo_name(repo) == kit), None)
     if not slug:
         raise ValueError(f"kit checkout {kit} is missing from {hub / 'hub.toml'}")
-    errors, merges, inventory, disk = [], [], [], []
+    errors, merges, inventory, disk, reviews = [], [], [], [], []
     by_label = defaultdict(list)
     day = date.today()
 
@@ -114,6 +115,14 @@ def daily(hub):
     if merged is None:
         merges.append("Unavailable.")
 
+    def review_value(logs):
+        """The seven-day review_grade summary of a repository's audit log folder."""
+        try:
+            return review_grade.summary(logs, 7) if review_grade.stored(logs) else "No reviews."
+        except ERRORS as exc:
+            errors.append(f"{logs}: {detail(exc)}")
+            return "Unavailable."
+
     for folder in hubs:
         try:
             for repo in read_hub(folder / "hub.toml")["repos"]:
@@ -121,6 +130,7 @@ def daily(hub):
                 size = step(["du", "-sk", str(root)], hub) if root.exists() else "0"
                 if size is not None:
                     disk.append(f"{root} · {int(size.split()[0])} KiB")
+                reviews.append(f"{root / 'logs'} · {review_value(root / 'logs')}")
         except ERRORS as exc:
             errors.append(f"{folder}: {detail(exc)}")
 
@@ -128,7 +138,7 @@ def daily(hub):
     lines.extend(f"- {label} — {', '.join(items)}" for label, items in sorted(by_label.items()))
     if not by_label:
         lines.append("None." if issues is not None else "Unavailable.")
-    for title, entries in [("Merges", merges), ("Check failures", errors),
+    for title, entries in [("Merges", merges), ("Review value", reviews), ("Check failures", errors),
                            ("Worktree cleanup", inventory), ("Worktree disk usage", disk)]:
         lines.extend(["", f"## {title}", ""])
         lines.extend([f"- {entry}" for entry in entries] or ["None."])

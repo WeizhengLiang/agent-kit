@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
@@ -11,6 +12,7 @@ from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, 
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
+import review_grade
 import run_workers as launcher
 
 
@@ -39,6 +41,10 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         return f"pr#{self.pr['number']}" if self.pr else f"issue#{self.issue['number']}"
 
     def record(self, action, reason, evidence=None):
+        if action == "review" and self.pr and self.log and not evidence:
+            # The review of this head stores its verdict there once the reviewer returns a valid one. The checkout
+            # stops the job if the head moved.
+            evidence = review_grade.review_path(Path(self.log).parent, self.pr["number"], self.pr["headRefOid"])
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
 
     def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
@@ -228,6 +234,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             _, current = self.live()
             if current["mergeStateStatus"] == "BEHIND":
                 raise Stale("the next poll updates the head and reviews the update once its checks pass")
+            self.record("review", "the kept approval does not cover the head")  # the queue's row named a merge
         if self.action == "review":
             verdict = self.review(wt, scratch)
             self.rereview = False
