@@ -71,8 +71,9 @@ def parse_lens(text):
 
     A comment is removed only if it fills its lines: it starts a line, and its first "-->" ends a line. So a check can
     quote "<!--" or "-->". A comment that shares a line with other text stays text.
+    "\r\n" and a lone "\r" end a line, as in the CLI's file read, so the CLI and autopilot accept the same lenses.
     """
-    text = re.sub(r"(?ms)^<!--(?:(?!-->).)*-->[ \t]*$", "", text.replace("\r\n", "\n"))
+    text = re.sub(r"(?ms)^<!--(?:(?!-->).)*-->[ \t]*$", "", re.sub(r"\r\n?", "\n", text))
     parts = re.split(r"(?m)^## +(.*?)[ \t]*$", text)
     names, bodies = parts[1::2], parts[2::2]
     if tuple(names) != SECTIONS:

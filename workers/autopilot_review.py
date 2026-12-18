@@ -31,13 +31,23 @@ REVIEW_DIFF_MAX_LINE = 10_000
 
 
 def parse_review(raw, reviewer, lens=None):
-    """The reviewer's verdict. With a lens, apply_lens can only make it stricter."""
+    """The reviewer's verdict. With a lens, a repeated field is invalid, and apply_lens can only make it stricter."""
     def reject_constant(token):
         raise ValueError(f"{token} is not a JSON number")
 
+    def unique_fields(pairs):
+        # json.loads keeps the last copy of a repeated field. An earlier copy could hide a finding from apply_lens.
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise ValueError(f"invalid reviewer {key}: a lens review repeats it")
+            seen.add(key)
+        return dict(pairs)
+
+    options = {"parse_constant": reject_constant, "object_pairs_hook": unique_fields if lens else None}
     comments = []
     if reviewer == "claude":
-        result = json.loads(raw, parse_constant=reject_constant)
+        result = json.loads(raw, **options)
         if not isinstance(result, dict) or result.get("is_error") or "structured_output" not in result:
             raise ValueError("Claude returned no successful structured output")
         review = result["structured_output"]
@@ -47,7 +57,7 @@ def parse_review(raw, reviewer, lens=None):
         # verdict can end in "comments:", so the first such line starts the comments.
         body, *comments = re.split(r"(?im)^[^\n]*comments?:[ \t]*\r?\n", raw, maxsplit=1)
         block = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", body.strip(), re.DOTALL)
-        review = json.loads(block[1] if block else body, parse_constant=reject_constant)
+        review = json.loads(block[1] if block else body, **options)
 
     if not isinstance(review, dict):
         raise ValueError("review must be an object")

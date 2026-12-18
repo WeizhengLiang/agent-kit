@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import sys
 import tomllib
 import tracemalloc
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 import autopilot as ap
 import autopilot_review
+import review_lens
 import run_workers
 import setup_claude_home
 import setup_codex_home
@@ -668,6 +670,23 @@ def test_lens_only_makes_a_verdict_stricter_and_notes_never_reach_a_fix(world, m
         assert not fixes and len(world.prompts) == 1
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_review_applies_each_lens_that_the_cli_accepts(world, monkeypatch, tmp_path, newline):
+    """Codex review of PR #128: the CLI printed OK for a lens with lone "\\r" line endings, and autopilot reviewed
+    without it."""
+    text = LENS.replace("\n", newline)
+    path = tmp_path / "lens.md"
+    path.write_bytes(text.encode())
+    cli = REAL_RUN([sys.executable, str(Path(review_lens.__file__)), str(path)], capture_output=True, text=True)
+    assert (cli.returncode, cli.stdout) == (0, "OK\n")
+    repo = lens_on_main(world, monkeypatch, tmp_path, text)
+    on_main = REAL_RUN(["git", "show", "main:.github/review-lens.md"], cwd=repo, check=True, capture_output=True)
+    assert on_main.stdout == text.encode()
+    assert world.execute() == 0
+    assert "Apply this review lens from main. Its mode is block." in world.prompts[0].splitlines()
+    assert not lens_rows(world, "lens")
+
+
 def test_notes_without_a_lens_are_ignored_as_today(world):
     world.verdict = {"verdict": "approve", "findings": [], "notes": "not a list"}
     assert world.execute() == 0 and world.has("gh", "pr", "merge")
@@ -691,6 +710,53 @@ def test_lens_review_with_anything_but_strings_is_an_invalid_review(world, monke
     assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
     assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"} and not lens_rows(world, "notes")
     assert not lens_rows(world, "fix")
+
+
+# json.loads keeps the last copy of a repeated field, so an earlier copy could hide a finding or a note from apply_lens.
+REPEATED_FIELDS = [
+    '{"verdict": "approve", "findings": ["L1: The role is missing."], "findings": []}',
+    '{"verdict": "changes", "findings": [], "verdict": "approve"}',
+    '{"verdict": "approve", "findings": [], "notes": [{"note": "L2"}], "notes": []}',
+]
+REPEATED_IDS = ["findings", "verdict", "notes"]
+
+
+def claude_output(review):
+    return ('{"type": "result", "subtype": "success", "is_error": false, "structured_output": ' + review +
+            ', "result": ""}')
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+@pytest.mark.parametrize("review", REPEATED_FIELDS, ids=REPEATED_IDS)
+def test_parse_review_with_a_lens_rejects_a_repeated_field(reviewer, review):
+    """Codex review of PR #128: a second, empty "findings" field approved a review that listed a lens finding.
+    Without a lens, the last copy wins, as today."""
+    raw = review if reviewer == "codex" else claude_output(review)
+    field = REPEATED_IDS[REPEATED_FIELDS.index(review)]
+    for lens in (LENS, SHADOW_LENS):
+        with pytest.raises(ValueError, match=f"^invalid reviewer {field}: a lens review repeats it$"):
+            parse_review(raw, reviewer, parse_lens(lens))
+    assert parse_review(raw, reviewer) == json.loads(review)
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_lens_review_that_repeats_a_field_is_an_invalid_review(world, monkeypatch, tmp_path, reviewer):
+    lens_on_main(world, monkeypatch, tmp_path, LENS)
+    replies = [REPEATED_FIELDS[0]]
+
+    def run(cmd, **kw):
+        result = previous(cmd, **kw)
+        if replies and (cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude" and "--json-schema" in cmd):
+            if cmd[0] == "codex":
+                Path(cmd[cmd.index("-o") + 1]).write_text(replies.pop())
+            else:
+                result.stdout = claude_output(replies.pop())
+        return result
+    previous = subprocess.run
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge") and not replies
+    assert ap.tags(world.prs[0]) == {"autopilot-invalid-review-1"}
+    assert not lens_rows(world, "notes") and not lens_rows(world, "fix")
 
 
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])

@@ -73,8 +73,11 @@ def test_parse_returns_each_part():
     )
 
 
-def test_parse_accepts_windows_line_endings():
-    assert parse_lens(LENS.replace("\n", "\r\n")) == parse_lens(LENS)
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+def test_parse_accepts_each_line_ending(newline):
+    """The CLI reads a file with universal newlines, and autopilot parses the bytes on main. A lone "\\r" ended a line
+    only in the CLI, so autopilot reviewed without a lens that the CLI accepted. Codex review of PR #128."""
+    assert parse_lens(LENS.replace("\n", newline)) == parse_lens(LENS)
 
 
 def test_template_is_a_shadow_lens_without_checks():
