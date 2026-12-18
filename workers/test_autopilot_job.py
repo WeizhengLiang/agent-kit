@@ -577,6 +577,56 @@ def test_main_moving_while_a_fix_collects_ci_logs_stops_the_fix(world, monkeypat
     assert rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},")
 
 
+@pytest.mark.parametrize(("when", "reason"), [
+    ("during the first check", f"main moved from {BASE} to {MAIN}"), ("as the job starts", "PR baseRefOid changed"),
+])
+@pytest.mark.parametrize("action", ["update", "fix", "review", "merge"])
+def test_main_moving_during_the_first_github_check_stops_the_job_before_a_fix_label(world, monkeypatch, action, when,
+                                                                                    reason):
+    """Review round 3 of PR #113: the job read main's tip only after its first check of the issue and the PR, so it
+    missed a move of main right after that check. Another PR merges and makes this PR conflict, during that check while
+    GitHub still shows the older base, or as the job starts while GitHub shows main's new tip as the base. The job
+    stops before it uses a fix label, and the next poll resolves the conflicts with main's new tip."""
+    pull = world.prs[0]
+    if action == "update":
+        pull["mergeStateStatus"] = "BEHIND"
+    elif action == "fix":
+        world.checks = [check(conclusion="failure")]
+    elif action == "merge":  # GitHub skipped the approved head's required check, so the approval waits for a rerun
+        world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    def move_main():
+        world.mains.append(MAIN)
+        pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+        if when == "as the job starts":
+            pull["baseRefOid"] = MAIN
+    started = []
+    first_worker = ap.worker
+    def worker(job, scratch):
+        started.append(job.action)
+        if when == "as the job starts" and job.action == action and MAIN not in world.mains:
+            move_main()
+        return first_worker(job, scratch)
+    monkeypatch.setattr(ap, "worker", worker)
+    def run(cmd, **kw):
+        if action == "merge" and world.clock >= 20 and pull["headRefOid"] == HEAD:
+            world.checks[1]["conclusion"] = "success"  # the owner reruns the required check
+        if started[-1:] == [action] and MAIN not in world.mains and cmd[:3] == ["gh", "issue", "view"]:
+            move_main()
+        result = world.run(cmd, **kw)
+        if cmd[:2] == ["git", "push"]:  # the conflict fix resolved the conflicts
+            world.issues[0]["state"] = "CLOSED"  # stop the queue
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute("--hours", "0.01")
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    stop = rows.index(["skip", reason])
+    assert rows[stop - 1][0] == action and not any(r[0] == "label" for r in rows[:stop]), rows
+    assert [r[0] for r in rows[stop:]] == ["skip", "update", "label", "push"], rows
+    assert rows[-1][1].startswith(f"autopilot-fix-1 {COMMIT},") and ap.tags(pull) == {"autopilot-fix-1"}
+    assert world.has("git", "merge", "--no-ff", "--no-commit", MAIN)
+    assert len(world.prompts) == 1 + (action == "merge") and "Resolve the merge conflicts" in world.prompts[-1]
+
+
 def test_kept_approval_stays_the_reviewed_head_after_a_covered_head_stops(world, monkeypatch):
     """Review of PR #113: coverage is not transitive. The review changed two files, and main landed the same change to
     one of them. A covered update of the approved head then matches main in that file. GitHub showed the old base, so
