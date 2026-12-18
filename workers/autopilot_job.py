@@ -81,8 +81,9 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if any(n in refs(p, self.repo_url) for p in prs):
             raise Stale("an open PR already closes this issue")
 
-    def label(self, kind, name):
-        require_homes(self.engine, self.reviewer)
+    def label(self, kind, name, *, homes_ready=False):
+        if not homes_ready:  # a caller that revalidates after these checks, which can take minutes, runs them first
+            require_homes(self.engine, self.reviewer)
         item = self.pr if kind == "pr" else self.issue
         run(["gh", kind, "edit", str(item["number"]), "--repo", self.remote, "--add-label", name],
             cwd=self.repo)
@@ -150,8 +151,8 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             if self.approved:
                 self.approved = approved
 
-    def escalate(self, rounds):
-        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
+    def escalate(self, rounds, *, check_main=True):
+        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS, check_main=check_main)
         if rounds[-1] not in tags(pr):
             raise Stale(f"{rounds[-1]} label changed")
         if "needs-owner" not in tags(pr):

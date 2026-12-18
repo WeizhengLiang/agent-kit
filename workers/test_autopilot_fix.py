@@ -230,6 +230,43 @@ def test_fix_round_that_stops_as_stale_gives_its_label_back(world, round_):
     assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS[:round_ - 1])
 
 
+@pytest.mark.parametrize("meanwhile", ["the author pushes", "main moves"])
+def test_last_fix_round_whose_push_fails_gives_its_label_back_only_if_the_pr_changed(world, monkeypatch, meanwhile):
+    """Review of PR #122: the author pushed after the last fix round's final check of the PR, so Git refused the
+    round's push. The escalation found the new head and stopped the job as stale, but kept autopilot-fix-2. The round
+    gives its label back, and the next poll reviews the author's head. A move of main does not matter to a round for
+    failed CI, so its failed push still asks for the owner."""
+    pull = world.prs[0]
+    pull["labels"] = labels(ap.FIX_LABELS[0])
+    world.checks = [check(conclusion="failure")]
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "push"] and pull["headRefOid"] == HEAD:
+            world.calls.append(list(cmd))
+            if meanwhile == "the author pushes":
+                world.advance_head(SECOND_COMMIT)  # its checks pass
+            else:
+                world.mains.append(MAIN)  # GitHub keeps showing BASE as the PR's base
+                pull["mergeStateStatus"] = "BEHIND"
+            raise subprocess.CalledProcessError(1, cmd, stderr="error: failed to push some refs")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    world.execute()
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    label = ["label", f"pr#20 {ap.FIX_LABELS[-1]}"]
+    if meanwhile == "the author pushes":
+        assert rows[:4] == [["fix", "failed checks on head"], label, ["unlabel", label[1]],
+                            ["skip", "PR headRefOid changed"]], rows
+        assert len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
+        assert pull["state"] == "MERGED" and ap.tags(pull) == {ap.FIX_LABELS[0]}
+    else:
+        assert [r[0] for r in rows[:5]] == ["fix", "label", "label", "label", "failure"], rows
+        assert rows[1:4] == [label, ["label", "pr#20 needs-owner"], ["label", "issue#1 needs-owner"]], rows
+        assert {r[0] for r in rows[5:]} <= {"skip"}, rows  # later polls leave the PR to its owner
+        assert len(world.prompts) == 1 and pull["state"] == "OPEN"
+        assert ap.tags(pull) == {*ap.FIX_LABELS, "needs-owner"} and "needs-owner" in ap.tags(world.issues[0])
+
+
 @pytest.mark.parametrize("last_verdict", ["approve", "changes"])
 def test_review_after_two_successful_fixes(world, last_verdict):
     pull = world.prs[0]

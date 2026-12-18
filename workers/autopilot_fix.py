@@ -38,18 +38,22 @@ class FixSteps:
         self.record("opened", report, evidence / f"{self.issue['number']}.log")
 
     @contextmanager
-    def fix_round(self):
+    def fix_round(self, conflict):
         # Revalidate the PR and reserve the fix right before the engine starts, even if it then crashes.
         label = self.record_attempt(FIX_LABELS)
         try:
-            yield label
+            try:
+                yield label
+            except Exception as exc:
+                if label == FIX_LABELS[-1] and not isinstance(exc, Stale):
+                    # Only a conflict fix depends on main's tip, so only its failure can be due to a move of main.
+                    self.escalate(FIX_LABELS, check_main=conflict)
+                raise
         except Stale:
-            # A change on GitHub, not the worker, kept the round from the PR, so the PR keeps its fix rounds.
+            # A change on GitHub, not the worker, kept the round from the PR, so the PR keeps its fix rounds. The
+            # escalation of a failed last round can find such a change too, such as an author's push that Git's
+            # refusal of the round's push reveals.
             self.unlabel(label)
-            raise
-        except Exception:
-            if label == FIX_LABELS[-1]:
-                self.escalate(FIX_LABELS)
             raise
 
     def fix(self, wt, scratch, details, conflict=False):
@@ -85,7 +89,7 @@ class FixSteps:
             fds, env = slot.enter_context(launcher.run_slot(scratch / "gh", self.engine))
             # Before the round, so a refusal costs no fix attempt. The coordinator pushes from wt and fetches in repo.
             engine.folder_ready(wt, Path(self.repo))
-            with self.fix_round() as label:
+            with self.fix_round(conflict) as label:
                 output = scratch / "fix.jsonl"
                 print(model, flush=True)  # to the item's log, before the engine starts
                 try:
