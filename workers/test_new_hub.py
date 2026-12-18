@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from test_setup_codex_home import MACHINE_SETTINGS, developer_settings, ready_worker_home
+from test_setup_codex_home import MACHINE_SETTINGS, developer_settings, isolate_machine_settings, ready_worker_home
 
 KIT = Path(__file__).resolve().parents[1]
 LABELS = ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2",
@@ -217,10 +217,11 @@ def test_kit_owner_create_skips_from_label(offline):
     assert repo_state(offline)["kit_labels"] == []
 
 
-@pytest.fixture(params=["GIT_CONFIG_COUNT", "XDG_CONFIG_HOME"])
+@pytest.fixture(params=["GIT_CONFIG_COUNT", "GIT_DIR", "XDG_CONFIG_HOME"])
 def developers_machine(request, tmp_path, monkeypatch):
-    """A developer's settings, in the environment before the test homes exist: a store that git's settings name and
-    the test homes do not deny, or a config folder that a Read rule cannot name as it is."""
+    """A developer's settings, in the environment before the test homes exist: a store that git's settings or the
+    repository that GIT_DIR selects name and the test homes do not deny, or a config folder that a Read rule cannot
+    name as it is."""
     developer_settings(request.param, tmp_path / "developer", monkeypatch)
 
 
@@ -657,8 +658,12 @@ def write_inventory(hub, kit, repo):
 
 @pytest.fixture
 def runner_hubs(tmp_path, monkeypatch):
-    """Two real hub inventories, with a nested working directory in the project."""
+    """Two real hub inventories, with a nested working directory in the project.
+
+    world and claude_world take it before their ready home, so it gives git the test homes' settings before git init.
+    """
     import new_hub
+    isolate_machine_settings(tmp_path, monkeypatch)
     owner, project = tmp_path / "production", tmp_path / "product hub"
     kit = owner / "agent-kit"
     monkeypatch.setattr(new_hub, "KIT", kit)
@@ -673,6 +678,39 @@ def runner_hubs(tmp_path, monkeypatch):
     nested.mkdir(parents=True)
     monkeypatch.chdir(nested)
     return owner, project
+
+
+@pytest.fixture(params=["init.defaultObjectFormat", "GIT_DIR"])
+def developers_git(request, tmp_path, monkeypatch):
+    """A developer's git, in the environment before runner_hubs makes its repositories: global settings that give new
+    repositories SHA-256 objects, or a repository that GIT_DIR selects, as a git hook's environment can. Return that
+    repository, or None."""
+    folder = tmp_path / "developer"
+    if request.param == "GIT_DIR":
+        developer_settings(request.param, folder, monkeypatch)
+        return folder / "repository.git"
+    folder.mkdir()
+    subprocess.run(["git", "config", "--file", str(folder / "gitconfig"), request.param, "sha256"], check=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(folder / "gitconfig"))
+    return None
+
+
+def test_runner_hubs_make_their_repositories_with_the_tests_git_settings(developers_git, runner_hubs,
+                                                                        ready_worker_home, tmp_path):
+    """Review of PR #120: world and claude_world take runner_hubs before their ready home isolates git's settings, as
+    here. With a developer's SHA-256 default, a remote that the test made later then held other objects than the
+    project, so the push to it failed. With an inherited GIT_DIR, git init and git remote in runner_hubs changed that
+    repository."""
+    owner, project = runner_hubs
+    later = tmp_path / "later.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(later)], check=True)
+    formats = [subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-object-format"], capture_output=True,
+                              text=True, check=True).stdout
+               for repo in (owner / "agent-kit", project / "project", later)]
+    assert len(set(formats)) == 1, formats
+    if developers_git:
+        assert subprocess.run(["git", "--git-dir", str(developers_git), "remote"], capture_output=True, text=True,
+                              check=True).stdout == ""
 
 
 def test_registry_and_managed_permissions(offline, capsys):

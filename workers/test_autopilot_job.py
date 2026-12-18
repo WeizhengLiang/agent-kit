@@ -3,6 +3,7 @@ import dataclasses
 import math
 import os
 import re
+import shlex
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -88,7 +89,8 @@ def test_checkout_checks_the_clones_git_settings_before_it_fetches_the_pr(claude
     store = synthetic_store(tmp_path / "stores/main")
     home, include = tmp_path / "home", tmp_path / "main.gitconfig"
     home.mkdir()
-    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", f"store --file {store}"], check=True)
+    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", f"store --file {shlex.quote(str(store))}"],
+             check=True)
     REAL_RUN(["git", "config", "--file", str(home / ".gitconfig"), "includeIf.onbranch:main.path", str(include)],
              check=True)
     REAL_RUN(["git", "symbolic-ref", "HEAD", "refs/heads/owner-topic"], cwd=claude_world.repo, check=True)

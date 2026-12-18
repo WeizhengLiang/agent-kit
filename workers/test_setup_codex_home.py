@@ -53,13 +53,22 @@ REAL_GIT = shutil.which("git")
 # folder that a Read rule cannot name as it is.
 MACHINE_SETTINGS = ("XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
                     "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+# And those with which a machine makes git use another repository than the folder's own, such as GIT_DIR, GIT_WORK_TREE
+# and GIT_COMMON_DIR in a git hook's environment: git then reads that repository's settings, and the tests' git init
+# and git remote change it. git lists them, with some of those above.
+MACHINE_SETTINGS += tuple(key for key in subprocess.run([REAL_GIT, "rev-parse", "--local-env-vars"],
+                                                        capture_output=True, text=True, check=True).stdout.split()
+                          if key not in MACHINE_SETTINGS)
 
 
 def isolate_machine_settings(directory, monkeypatch):
-    """Give the Claude home's settings the environment of the test homes in directory, without the machine's settings.
+    """Give the Claude home's settings, and the repositories that a test makes, the environment of the test homes in
+    directory, without the machine's settings.
 
-    HOME is a folder in directory that holds no git settings, the MACHINE_SETTINGS variables are unset and git reads
-    no system file. The kit reads no git settings in this process either. A test that needs one of them sets it itself.
+    HOME is a folder in directory that holds no git settings, the MACHINE_SETTINGS variables are unset, so git uses the
+    repository of the folder that it runs in, and git reads no system file. The kit reads no git settings in this
+    process either. A test that needs one of them sets it itself. Fixtures that make repositories before a ready home
+    exists, such as runner_hubs, call it first, so that all of a test's repositories get the same settings.
     """
     monkeypatch.setenv("HOME", str(directory / "test home"))
     for key in MACHINE_SETTINGS:
@@ -178,8 +187,8 @@ def ready_worker_home(tmp_path_factory, monkeypatch):
     return home
 
 
-DEVELOPER_SETTINGS = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "HOME",
-                      "XDG_CONFIG_HOME", "GH_CONFIG_DIR"]
+DEVELOPER_SETTINGS = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_DIR",
+                      "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"]
 SYNTHETIC_HEADER = "AUTHORIZATION: basic c3ludGhldGljOnRva2Vu"
 
 
@@ -187,8 +196,9 @@ def developer_settings(kind, folder, monkeypatch):
     """Give the environment one kind of setting that a developer's machine can have, with synthetic values in folder.
 
     Return the git setting that it adds, as (key, value): a store that the test homes do not deny, or an extra header
-    in a file, which readiness refuses. HOME, XDG_CONFIG_HOME and GH_CONFIG_DIR also name a folder that a Read rule
-    cannot name as it is.
+    in a file, which readiness refuses. GIT_DIR adds the store in the settings of a repository that it selects in
+    every folder, as a git hook's environment can. HOME, XDG_CONFIG_HOME and GH_CONFIG_DIR also name a folder that a
+    Read rule cannot name as it is.
     """
     folder.mkdir(parents=True, exist_ok=True)
     setting = ("credential.helper", f"store --file {folder / 'credentials'}")
@@ -202,6 +212,10 @@ def developer_settings(kind, folder, monkeypatch):
         monkeypatch.setenv(kind, str(folder / "gitconfig"))
         if kind == "GIT_CONFIG_SYSTEM":
             monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    elif kind == "GIT_DIR":
+        subprocess.run(["git", "init", "-q", "--bare", str(folder / "repository.git")], check=True)
+        subprocess.run(["git", "config", "--file", str(folder / "repository.git/config"), *setting], check=True)
+        monkeypatch.setenv(kind, str(folder / "repository.git"))
     elif kind == "HOME":
         setting = ("http.extraheader", SYNTHETIC_HEADER)
         (folder / "home[1]").mkdir()
@@ -235,9 +249,10 @@ except ValueError as exc:
 @pytest.mark.parametrize("kind", DEVELOPER_SETTINGS)
 def test_test_homes_never_read_the_machines_git_settings(tmp_path, monkeypatch, default, kind):
     """A developer's machine can give git a setting that readiness refuses, or a store that the test homes do not deny,
-    and give git and gh a folder that a Read rule cannot name as it is. The homes that write_test_stack() writes for
-    ready_worker_home, ready_claude_home and the launcher, hub and autopilot tests must still be ready, both in the test
-    and in a new interpreter that it starts, as hub tests start new_hub.py --check."""
+    in its own files or a repository that it selects, and give git and gh a folder that a Read rule cannot name as it
+    is. The homes that write_test_stack() writes for ready_worker_home, ready_claude_home and the launcher, hub and
+    autopilot tests must still be ready, both in the test and in a new interpreter that it starts, as hub tests start
+    new_hub.py --check."""
     isolate_machine_settings(tmp_path / "machine", monkeypatch)  # so the setting below is the only one
     setting = developer_settings(kind, tmp_path / "developer", monkeypatch)
     if setting:
