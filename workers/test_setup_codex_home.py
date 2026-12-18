@@ -730,6 +730,133 @@ def test_profile_check_catches_every_sandbox_override(cmd):
         selected_profile(cmd)
 
 
+def trust(home, folder, level="trusted"):
+    """Record the worker home's trust in folder, as Codex does when someone trusts a project in that home."""
+    path = home / "config.toml"
+    config = tomllib.loads(path.read_text())
+    config.setdefault("projects", {})[str(folder)] = {"trust_level": level}
+    write_toml(path, config)
+
+
+def codex_config_in(folder, text):
+    """Give folder a .codex/config.toml with text, as a checkout's own Codex settings."""
+    (folder / ".codex").mkdir(parents=True, exist_ok=True)
+    (folder / ".codex/config.toml").write_text(text)
+    return folder / ".codex/config.toml"
+
+
+def test_codex_runs_check_the_checkout_through_the_folder_hook():
+    """Launches, fix rounds and reviews call the engine's folder_ready hook before each Codex run."""
+    assert run_workers.ENGINES["codex"].folder_ready is setup.require_profiles_apply
+
+
+# A value that no refusal may print.
+SYNTHETIC = "synthetic-value-4f1c"
+
+
+@pytest.mark.parametrize(("text", "key"), [
+    (f'sandbox_mode = "danger-full-access"\nmodel = "{SYNTHETIC}"\n', "sandbox_mode"),
+    (f'profile = "{SYNTHETIC}"\n', "profile"),
+    (f'[profiles.quick]\nsandbox_mode = "danger-full-access"\nmodel = "{SYNTHETIC}"\n', "profiles.quick.sandbox_mode"),
+    # A key that is not bare is quoted, so it cannot add a line to the message.
+    ('[profiles."quick\\nrun"]\nsandbox_mode = "workspace-write"\n', 'profiles."quick\\nrun".sandbox_mode'),
+    (f'[permissions.agent-kit-worker.filesystem]\n"~/.ssh" = "read"\n"{SYNTHETIC}" = "write"\n',
+     "permissions.agent-kit-worker"),
+    (f'permissions.agent-kit-reviewer.extends = ":workspace"\nnote = "{SYNTHETIC}"\n', "permissions.agent-kit-reviewer"),
+], ids=["sandbox_mode", "profile", "profile sandbox_mode", "quoted profile", "worker profile", "review profile"])
+def test_a_trusted_checkout_whose_codex_config_bypasses_the_profiles_is_refused(ready_worker_home, tmp_path, text,
+                                                                                 key):
+    """Codex loads a trusted checkout's .codex/config.toml. Its sandbox_mode, or that of the config profile it selects,
+    makes Codex ignore every permission profile and read every file, and -c default_permissions does not outrank it.
+    A definition of the kit's profiles there would change them. The message names the file and the key, no value."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    config = codex_config_in(checkout, text)
+    assert setup.require_profiles_apply(checkout) is None  # the home trusts no checkout yet
+    trust(ready_worker_home, checkout)
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_profiles_apply(checkout)
+    message = str(error.value)
+    assert str(config) in message and str(ready_worker_home / "config.toml") in message
+    assert f"\n{key}: " in message
+    for value in (SYNTHETIC, "danger-full-access", "workspace-write", '":workspace"', '"read"', '"write"', "~/.ssh"):
+        assert value not in message
+
+
+@pytest.mark.parametrize("text", [None, "", 'model = "other-model"\nservice_tier = "fast"\n'
+                                  'default_permissions = ":danger-full-access"\n'
+                                  '[permissions.other]\nextends = ":danger-full-access"\n'
+                                  '[sandbox_workspace_write]\nnetwork_access = true\n'],
+                         ids=["no config", "empty config", "other keys"])
+def test_a_trusted_checkout_without_those_keys_runs(ready_worker_home, tmp_path, text):
+    """Each run's -c values outrank the checkout's model, tier and default_permissions, a profile that no run selects
+    applies to none, and only the older sandbox reads [sandbox_workspace_write]."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    if text is not None:
+        codex_config_in(checkout, text)
+    trust(ready_worker_home, checkout)
+    assert setup.require_profiles_apply(checkout) is None
+
+
+@pytest.mark.parametrize("trusted", ["untrusted", "not listed", "another checkout", "a folder inside", "relative"])
+@pytest.mark.parametrize("text", ['sandbox_mode = "danger-full-access"\n', "sandbox_mode = \n"],
+                         ids=["sandbox_mode", "invalid TOML"])
+def test_an_untrusted_checkout_runs_whatever_its_codex_config_says(ready_worker_home, tmp_path, monkeypatch, trusted,
+                                                                   text):
+    """Codex loads no .codex/config.toml from a checkout that the home does not trust."""
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    config = codex_config_in(checkout, text)
+    monkeypatch.chdir(tmp_path)
+    folder = {"untrusted": checkout, "not listed": None, "another checkout": tmp_path / "other",
+              "a folder inside": checkout / "src", "relative": Path("checkout")}[trusted]
+    if folder is not None:
+        trust(ready_worker_home, folder, "untrusted" if trusted == "untrusted" else "trusted")
+    assert setup.require_profiles_apply(checkout) is None
+    trust(ready_worker_home, checkout)
+    with pytest.raises(setup.HomeNotReady, match=re.escape(str(config))):
+        setup.require_profiles_apply(checkout)
+
+
+def git(*args, cwd):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True,
+                   capture_output=True)
+
+
+def test_a_linked_worktree_takes_the_trust_of_its_main_checkout(ready_worker_home, tmp_path):
+    """A launch runs Codex in a linked worktree of the checkout, which Codex trusts when the home trusts the main
+    checkout. The coordinator only runs git in the main checkout, so Codex never loads that checkout's own config."""
+    main, wt = tmp_path / "main checkout", tmp_path / "main checkout-wt/1-task"
+    main.mkdir()
+    git("init", "-q", cwd=main)
+    codex_config_in(main, 'model = "other-model"\n')
+    git("add", "-A", cwd=main)
+    git("commit", "-qm", "base", cwd=main)
+    git("worktree", "add", "-q", "-b", "1-task", str(wt), cwd=main)
+    trust(ready_worker_home, main)
+    codex_config_in(main, 'sandbox_mode = "danger-full-access"\n')  # not committed, so not in the worktree
+    assert setup.require_profiles_apply(wt, main) is None
+    config = codex_config_in(wt, 'sandbox_mode = "danger-full-access"\n')
+    with pytest.raises(setup.HomeNotReady) as error:
+        setup.require_profiles_apply(wt, main)
+    assert str(config) in str(error.value) and "\nsandbox_mode: " in str(error.value)
+    assert str(main / ".codex") not in str(error.value).replace(str(wt), "")
+
+
+@pytest.mark.parametrize("trusted", ["checkout", "folder above"])
+def test_trust_in_the_checkout_or_a_folder_above_it_counts(ready_worker_home, tmp_path, trusted):
+    """Codex loads .codex/config.toml from each folder between the checkout's root and the run's folder. Trust in a
+    folder above the checkout counts too, so the check errs toward a refusal."""
+    checkout = tmp_path / "hub/checkout"
+    (checkout / ".git").mkdir(parents=True)
+    config = codex_config_in(checkout, 'sandbox_mode = "workspace-write"\n')
+    (checkout / "src").mkdir()
+    trust(ready_worker_home, checkout if trusted == "checkout" else tmp_path / "hub")
+    with pytest.raises(setup.HomeNotReady, match=re.escape(str(config))):
+        setup.require_profiles_apply(checkout / "src")
+
+
 def test_missing_home_reports_move_from_legacy_home(tmp_path, monkeypatch):
     legacy = tmp_path / "old hub" / ".codex-workers"
     home = tmp_path / "new home" / ".codex-workers"

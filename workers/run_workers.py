@@ -116,7 +116,8 @@ def codex_cmd(worktree: Path, result: Path, uv_cache: str, fast: bool = False) -
     return [
         "codex", "exec",
         # The worker home's profile writes the worktree and the uv cache, reaches the network and cannot read
-        # the credential stores. A -c value outranks a trusted checkout's .codex/config.toml.
+        # the credential stores. A -c value outranks a trusted checkout's .codex/config.toml, but its sandbox_mode
+        # would still make Codex ignore the profile, so the engine's folder_ready refuses such a checkout.
         "-c", f"default_permissions={json.dumps(codex_home.PROFILE)}",
         # Workers run on the normal tier unless the launch passes --fast, because fast mode spends the plan's
         # allowance faster.
@@ -210,8 +211,9 @@ class Engine:
     queued: bool  # a launch can wait for its slot, so work() with no recheck reads the issue again after the wait
     # (descriptors that keep it, variables) of a run's own temp folder
     scratch: Callable[[], AbstractContextManager[tuple[tuple[int, ...], dict[str, str]]]]
-    # (run folder, checkout): raises HomeNotReady when git in either names a credential store that the home lets
-    # the run read. The coordinator fetches in the checkout.
+    # (run folder, checkout): raises HomeNotReady when the run must not start there. For Claude, git in either names a
+    # credential store that the home lets the run read: the coordinator fetches in the checkout. For Codex, the home
+    # trusts the run folder's checkout, whose .codex/config.toml keeps the run from the permission profiles.
     folder_ready: Callable[..., None]
     command: Callable[..., list[str]]  # (worktree, result, uv cache, fast=False) -> argv
     json: bool  # prints stream-json events on stdout
@@ -223,7 +225,7 @@ ENGINES = {
                      claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
                     codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext(((), {})),
-                    lambda *folders: None, codex_cmd, json=False),
+                    codex_home.require_profiles_apply, codex_cmd, json=False),
 }
 
 

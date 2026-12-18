@@ -31,8 +31,8 @@ import setup_codex_home  # noqa: E402
 from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
                                     local_claude_runs, ready_claude_home, synthetic_git_only,
                                     undenied_store_outside_the_root, watch_temp_folders)
-from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, ready_worker_home, refresh_command,
-                                   selected_profile, write_models_cache)
+from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, codex_config_in, ready_worker_home,
+                                   refresh_command, selected_profile, trust, write_models_cache)
 
 pytestmark = pytest.mark.usefixtures("ready_worker_home")
 
@@ -372,6 +372,39 @@ def test_home_lost_during_fetch_refuses_worker(tmp_path, monkeypatch, capsys, re
     output = capsys.readouterr()
     assert "codex login" in output.out + output.err
     assert not any(cmd[:2] == ["codex", "exec"] for cmd in calls)
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_codex_launch_removes_a_worktree_whose_trusted_codex_config_sets_sandbox_mode(tmp_path, monkeypatch, capsys,
+                                                                                      ready_worker_home, trusted):
+    """sandbox_mode in a loaded config makes Codex ignore the worker profile and read every file, and the launch's
+    -c default_permissions does not outrank it. Codex loads the worktree's .codex/config.toml when the worker home
+    trusts the checkout, whose trust a linked worktree takes. Codex review of PR #108 (issue #89)."""
+    repo = (tmp_path / "repo").resolve()
+    wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
+    real_run = subprocess.run
+    real_run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"],
+             cwd=repo, check=True, capture_output=True)
+    if trusted:
+        trust(ready_worker_home, repo)
+    run, calls = fake()
+
+    def worktree(cmd, **kw):
+        if cmd[:3] == ["git", "worktree", "add"]:  # a real linked worktree, as if main held the setting
+            real_run(["git", "worktree", "add", "-q", "-b", cmd[5], cmd[6]], cwd=repo, check=True, capture_output=True)
+            codex_config_in(Path(cmd[6]), 'sandbox_mode = "danger-full-access"\n')
+        return run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", worktree)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == int(trusted)
+    out = capsys.readouterr().out
+    added = calls.index(["git", "worktree", "add", "-q", "-b", "1-replay-a-hand-pokerkit", str(wt), SHA])
+    if not trusted:
+        assert "failed" not in out and any(c[:2] == ["codex", "exec"] for c in calls[added:])
+        return
+    assert out.startswith("#1: failed: ") and f"{wt}/.codex/config.toml" in out and "\nsandbox_mode: " in out
+    assert "danger-full-access" not in out
+    assert calls[added + 1:] == [["git", "worktree", "remove", "--force", str(wt)],
+                                 ["git", "branch", "-D", "1-replay-a-hand-pokerkit"]]
 
 
 @pytest.mark.parametrize("change", ["closed", "blocker added", "blocker reopened"])

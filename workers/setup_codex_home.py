@@ -32,7 +32,8 @@ WORKER_HOME_KEYS = ("worker_codex_home", "worker_claude_home")
 PLUGIN_TIMEOUT = 120
 # The permission profiles of Codex workers and Codex reviews. Each run selects its profile with -c
 # default_permissions. Codex ignores every profile when a run passes --sandbox or a loaded config sets
-# sandbox_mode, and then uses its older sandbox, which can read every file.
+# sandbox_mode, and then uses its older sandbox, which can read every file. The readiness check refuses it in the
+# home, and require_profiles_apply() in a checkout's config that the home lets Codex load.
 PROFILE = "agent-kit-worker"
 REVIEW_PROFILE = "agent-kit-reviewer"
 # Credential stores under ~ that no worker command may read. The login keychain holds the gh token.
@@ -47,6 +48,13 @@ UNSET_KEYS = {
     "sandbox_mode": f"it makes Codex ignore the {PROFILE} and {REVIEW_PROFILE} permission profiles",
     # An earlier setup wrote a warning here while workers ran in the older sandbox. Every worker run gets the value.
     "developer_instructions": "workers take their instructions from the brief",
+}
+# Top-level keys of a checkout's .codex/config.toml, which Codex loads when the home trusts the checkout, that keep a
+# run from the kit's profiles, with the reason. A run's -c default_permissions outranks the checkout's own, not these.
+CHECKOUT_KEYS = {
+    "sandbox_mode": UNSET_KEYS["sandbox_mode"],
+    "profile": "it selects a config profile, and a config profile's sandbox_mode makes Codex ignore the permission "
+               "profiles",
 }
 TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -370,6 +378,102 @@ def require_ready_home(stack: dict | None = None, *, deadline: float = math.inf)
     except (OSError, KeyError, ValueError) as exc:
         raise HomeNotReady(f"Worker Codex home is not ready: {exc}\n{setup}\n{login_command(home)}") from exc
     return home
+
+
+def bypassing_keys(config: dict) -> dict[str, str]:
+    """The keys of a checkout's Codex config that keep a run from the kit's permission profiles, with the reasons.
+
+    A non-bare key is quoted, so no key can add a line to a message.
+    """
+    def key(name: str) -> str:
+        return name if TOML_BARE_KEY.fullmatch(name) else json.dumps(name)
+    found = {name: reason for name, reason in CHECKOUT_KEYS.items() if name in config}
+    profiles = config.get("profiles")
+    found |= {f"profiles.{key(name)}.sandbox_mode": f"a run that selects this config profile gets its sandbox_mode, "
+                                                     f"and {UNSET_KEYS['sandbox_mode']}"
+              for name, profile in (profiles.items() if isinstance(profiles, dict) else ())
+              if isinstance(profile, dict) and "sandbox_mode" in profile}
+    permissions = config.get("permissions")
+    found |= {f"permissions.{name}": f"it changes the {name} permission profile of the worker home"
+              for name in (PROFILE, REVIEW_PROFILE) if isinstance(permissions, dict) and name in permissions}
+    return found
+
+
+def checkout_root(folder: Path) -> Path | None:
+    """The nearest folder at or above folder that holds .git, from which Codex loads a trusted checkout's config."""
+    return next((directory for directory in (folder, *folder.parents) if (directory / ".git").exists()), None)
+
+
+def main_checkout(root: Path) -> Path:
+    """The main checkout of a linked worktree at root, whose .git file names its git folder in the main checkout's
+    worktrees folder. root itself for any other checkout."""
+    dot_git = root / ".git"
+    if not dot_git.is_file():
+        return root
+    named = dot_git.read_text(encoding="utf-8").strip()
+    if not named.startswith("gitdir:"):
+        raise ValueError(f"{dot_git} names no git folder")
+    gitdir = root / named.removeprefix("gitdir:").strip()
+    if (gitdir / "commondir").is_file():
+        gitdir /= (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    return gitdir.resolve().parent
+
+
+def trusting_project(home: Path, folder: Path) -> str | None:
+    """The project of the home's config.toml that makes Codex trust a run in folder, or None.
+
+    Codex trusts the checkout that a project names and its linked worktrees. A trusted folder above either counts too,
+    so the check errs toward a refusal.
+    """
+    projects = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("projects")
+    root = checkout_root(folder)
+    places = [folder.resolve(), *([main_checkout(root).resolve()] if root else [])]
+    for project, settings in (projects.items() if isinstance(projects, dict) else ()):
+        path = Path(project).expanduser()
+        if (isinstance(settings, dict) and settings.get("trust_level") == "trusted" and path.is_absolute()
+                and any(place.is_relative_to(path.resolve()) for place in places)):
+            return project
+    return None
+
+
+def require_profiles_apply(folder: Path, *checkouts: Path) -> None:
+    """Refuse a Codex run in folder whose checkout the worker home trusts, when a .codex/config.toml that Codex then
+    loads sets a key of bypassing_keys(). The message names each file and key, and no value.
+
+    Codex loads .codex/config.toml from each folder between the checkout's root and the run's folder, the worktree of a
+    launch or fix round or the clone of a review. checkouts are the folders in which the coordinator runs git: Codex
+    loads nothing there.
+    """
+    root = checkout_root(folder) or folder
+    configs = [directory / ".codex/config.toml" for directory in reversed((folder, *folder.parents))
+               if directory.is_relative_to(root)]
+    configs = [config for config in configs if os.path.lexists(config)]
+    if not configs:
+        return
+    try:
+        home = worker_home()
+        project = trusting_project(home, folder)
+    except (OSError, ValueError) as exc:
+        raise HomeNotReady(f"cannot check whether the worker Codex home trusts the checkout of {folder}: {exc}\n"
+                           f"{setup_command()}") from exc
+    if project is None:
+        return
+    problems = []
+    for config in configs:
+        try:
+            found = bypassing_keys(tomllib.loads(config.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            problems.append(f"cannot read {config}: {exc}")
+            continue
+        if found:
+            problems += [f"{config} sets:", *(f"{key}: {reason}" for key, reason in found.items())]
+    if problems:
+        raise HomeNotReady("\n".join([
+            f"The worker Codex home trusts the checkout of {folder} in [projects.{json.dumps(project)}] of "
+            f"{home / 'config.toml'}, so Codex would load the checkout's own config. It must not keep the run from the "
+            f"{PROFILE} and {REVIEW_PROFILE} permission profiles.",
+            *problems,
+            "Remove these keys from the checkout, or its trust from the worker home's config.toml."]))
 
 
 def prepare(stack: dict) -> Path:
