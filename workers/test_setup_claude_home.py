@@ -18,7 +18,8 @@ import pytest
 import run_workers
 import setup_claude_home as setup
 import setup_codex_home
-from test_setup_codex_home import no_git_settings, use_test_stack, write_test_stack
+from test_setup_codex_home import (MACHINE_SETTINGS, isolate_machine_settings, no_git_settings, use_test_stack,
+                                   write_test_stack)
 
 WORKERS = Path(__file__).resolve().parent
 REAL_RUN = subprocess.run  # before a test replaces it
@@ -258,16 +259,15 @@ CREDENTIAL_VARS = GIT_SETTINGS_IN_ENV | {"SSH_AUTH_SOCK": "/tmp/agent.sock", "GH
 # Every locale category that a worker run keeps.
 LOCALE_VARS = ("LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS",
                "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE")
-GIT_SOURCES = ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
-               "GIT_CONFIG_PARAMETERS", "GIT_CONFIG")
 
 
 def synthetic_git_only(home, monkeypatch):
     """Leave git no settings of the machine's, apart from its system file: a new empty home, no other global file and
-    none from the environment. A worker run keeps HOME, so its git finds no global file either."""
+    none from the environment. gh keeps its default folder too. A worker run keeps HOME, so its git finds no global
+    file either."""
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
-    for key in GIT_SOURCES:
+    for key in (*MACHINE_SETTINGS, "GIT_CONFIG_NOSYSTEM"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -637,7 +637,9 @@ def test_a_store_that_a_read_rule_cannot_name_as_it_is_is_refused(ready_claude_h
 
 @pytest.mark.parametrize("source", ["XDG_CONFIG_HOME", "GH_CONFIG_DIR", "worker_codex_home", "HOME"])
 def test_a_credential_folder_that_a_read_rule_cannot_name_as_it_is_is_refused(tmp_path, monkeypatch, source):
-    """Claude Code puts HOME in place of the ~ that starts a rule."""
+    """Claude Code puts HOME in place of the ~ that starts a rule. The other folders are the test homes', so the
+    refusal names this one."""
+    isolate_machine_settings(tmp_path, monkeypatch)
     folder = tmp_path / "config [1]"
     stack = PSTACK_STACK
     if source == "worker_codex_home":
@@ -742,6 +744,7 @@ def fake_claude(home, market, calls, owner):
 
 def test_setup_installs_only_pinned_pstack_and_writes_rule_and_settings(tmp_path, monkeypatch, capsys):
     home = tmp_path / "worker home"
+    isolate_machine_settings(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     owner = tmp_path / ".claude"
     owner.mkdir()
@@ -850,7 +853,9 @@ def test_setup_refuses_a_home_whose_plugin_destinations_leave_it(tmp_path, monke
 
 
 def fake_setup(tmp_path, monkeypatch, home):
-    """Give setup a synthetic pstack 1.2.3 marketplace. Return the fake claude commands for home."""
+    """Give setup a synthetic pstack 1.2.3 marketplace, in the environment of the test homes with HOME in tmp_path.
+    Return the fake claude commands for home."""
+    isolate_machine_settings(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     owner = tmp_path / ".claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(owner))

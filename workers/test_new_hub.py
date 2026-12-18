@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from test_setup_codex_home import ready_worker_home
+from test_setup_codex_home import MACHINE_SETTINGS, developer_settings, ready_worker_home
 
 KIT = Path(__file__).resolve().parents[1]
 LABELS = ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2",
@@ -215,6 +215,20 @@ def test_kit_owner_create_skips_from_label(offline):
     assert run(KIT.parent, "--repo", "team/product", "--kit-owner", "--adopt", "--create-repo") == 0
     assert repo_state(offline)["labels"] == LABELS
     assert repo_state(offline)["kit_labels"] == []
+
+
+@pytest.fixture(params=["GIT_CONFIG_COUNT", "XDG_CONFIG_HOME"])
+def developers_machine(request, tmp_path, monkeypatch):
+    """A developer's settings, in the environment before the test homes exist: a store that git's settings name and
+    the test homes do not deny, or a config folder that a Read rule cannot name as it is."""
+    developer_settings(request.param, tmp_path / "developer", monkeypatch)
+
+
+def test_hub_check_never_reads_the_developers_git_settings(developers_machine, offline):
+    """run.py checks the hub with new_hub.py --check, whose new interpreter reads git's settings itself."""
+    assert [key for key in MACHINE_SETTINGS if key in os.environ] == []  # the test homes removed them
+    result = project(offline)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_only_missing_protection_prints_steps_4_and_5(offline):
