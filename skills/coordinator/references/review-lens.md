@@ -51,4 +51,7 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 - Without a lens on `main`, or with a lens without checks, the review is the same as before lenses.
 - With an invalid lens, the review runs without it. The autopilot log gets a `lens` row with the error. An empty lens file is invalid.
 - With a valid lens, the reviewer returns notes beside its findings. The log gets a `notes` row for the PR.
+- An unmet Done item is always a finding, also when it repeats a lens check.
+- The code only makes a verdict stricter. It never moves a finding to the notes.
+- In `block` mode, a finding that starts with a `[required]` check's id and a colon, such as `L3:`, requests changes.
 - Notes never change the verdict. A fix round gets only the findings.

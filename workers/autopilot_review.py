@@ -28,12 +28,13 @@ LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
 }}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
-# A lens finding starts with its check id, perhaps after markup and a Codex priority such as "- [P2] ".
-LENS_ID = re.compile(r"\W*(?:\[P\d+\]\W*)?(L\d+)\b")
+# A lens finding starts with its check id and a colon, perhaps after list markup and a priority such as "- [P2] ".
+# A line range such as "L2-L4:" names no check.
+LENS_ID = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[P\d+\]\s*)?(L\d+):")
 
 
 def parse_review(raw, reviewer, lens=None):
-    """The reviewer's verdict. With a lens, apply_lens enforces its levels on each finding and native Codex comment."""
+    """The reviewer's verdict. With a lens, apply_lens can only make it stricter."""
     def reject_constant(token):
         raise ValueError(f"{token} is not a JSON number")
 
@@ -59,14 +60,10 @@ def parse_review(raw, reviewer, lens=None):
         value = review.get(key)
         if not isinstance(value, types[field["type"]]) or ("enum" in field and value not in field["enum"]):
             raise ValueError(f"invalid reviewer {key}")
-    if lens:
-        # Each native comment starts with "- " at the start of a line, and its body is indented.
-        native = [c.strip() for c in re.split(r"(?m)^(?=- )", comments[0]) if c.strip()] if comments else []
-        return apply_lens(review, lens, native)
     if comments:
         review["verdict"] = "changes"
         review["findings"].append(comments[0].strip())
-    return review
+    return apply_lens(review, lens) if lens else review
 
 
 def review_diff(wt):
@@ -111,51 +108,36 @@ def lens_prompt(lens):
              *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
     if lens.ignore:
         lines += ["Ignore:", *(f"- {item}" for item in lens.ignore)]
-    lines += ["Rules:", "- An unmet Done check item is a finding, as without the lens."]
+    lines += ["Rules:", "- An unmet Done check item is always a finding, as without the lens. Write it without a lens "
+              "check id, also when it repeats a lens check. The rules below cover the other lens problems."]
     if lens.mode == "shadow":
-        lines.append("- The mode is shadow, so a problem with any lens check is a note that starts with the check id, "
-                     f'for example "{lens.checks[0].id}: ...". It is never a finding.')
+        lines.append("- The mode is shadow, so a lens problem is a note that starts with the check id and a colon, "
+                     f'for example "{lens.checks[0].id}: ...".')
     else:
         if first["required"]:
-            lines.append("- A [required] check that the change fails is a finding that starts with the check id, "
-                         f'for example "{first["required"]}: ...".')
+            lines.append("- A [required] check that the change fails is a finding that starts with the check id and "
+                         f'a colon, for example "{first["required"]}: ...".')
         if first["advice"]:
-            lines.append("- A problem with an [advice] check is a note that starts with the check id, "
+            lines.append("- A problem with an [advice] check is a note that starts with the check id and a colon, "
                          f'for example "{first["advice"]}: ...".')
     lines += ["- An item under Ignore is never a finding or a note.",
-              "- Notes never change the verdict. Write each finding and each note as one string."]
+              "- Each finding and each note is a plain string. Notes never change the verdict."]
     return "\n".join(lines) + "\n\n"
 
 
-def apply_lens(review, lens, native=()):
-    """Enforce the lens levels on a parsed review and its native Codex comments, whatever the reviewer chose.
+def apply_lens(review, lens):
+    """Check a lens review's strings, and make its verdict stricter, never looser.
 
-    In shadow mode, a finding that starts with a lens check id moves to the notes. In block mode, only a finding that
-    starts with an advice check's id does. A native comment or a required check's finding that stays requests
-    changes, even if the reviewer approved. Otherwise a request for changes whose findings all moved becomes an
-    approval. Notes never change the verdict, and the fix round reads only the findings.
+    Each finding stays a finding, and the fix round reads only the findings. In block mode, a finding that starts
+    with a required check's id requests changes, even if the reviewer approved. Notes never change the verdict.
     """
     notes = review.get("notes", [])
-    if not isinstance(notes, list):
-        raise ValueError("invalid reviewer notes")
-    levels = {check.id: check.level for check in lens.checks}
-
-    def level(finding):
-        named = isinstance(finding, str) and LENS_ID.match(finding)
-        return levels.get(named[1]) if named else None
-
-    def note(finding):
-        return level(finding) == "advice" or (level(finding) and lens.mode == "shadow")
-
-    every = [*review["findings"], *native]
-    findings, moved = [f for f in every if not note(f)], [f for f in every if note(f)]
-    if any(level(f) == "required" for f in findings) or not all(map(note, native)):
-        verdict = "changes"
-    elif moved and not findings:
-        verdict = "approve"
-    else:
-        verdict = review["verdict"]
-    return {**review, "verdict": verdict, "findings": findings, "notes": [*notes, *moved]}
+    for key, value in (("findings", review["findings"]), ("notes", notes)):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"invalid reviewer {key}: a lens review needs a list of strings")
+    required = {c.id for c in lens.checks if c.level == "required"} if lens.mode == "block" else set()
+    blocks = any((named := LENS_ID.match(f)) and named[1] in required for f in review["findings"])
+    return {**review, "verdict": "changes" if blocks else review["verdict"], "notes": notes}
 
 
 def codex_review_cmd(instruction, result):
@@ -234,6 +216,5 @@ class ReviewStep:
                     self.escalate(INVALID_REVIEW_LABELS)
                 raise
         if lens and verdict["notes"]:
-            self.record("notes", " | ".join(n if isinstance(n, str) else json.dumps(n, ensure_ascii=False)
-                                            for n in verdict["notes"]))
+            self.record("notes", " | ".join(verdict["notes"]))
         return verdict
