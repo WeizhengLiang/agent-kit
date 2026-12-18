@@ -122,6 +122,36 @@ def test_malformed_lens(text, error):
     assert error in errors(text)
 
 
+PRIVATE = "private copy in the hub"
+ANY_CASE_LINKS = ["HTTPS://example.org/guide", "Http://example.org", "hTtP://example.org/a?b=C"]
+OTHER_SCHEMES = ["ftp://example.org", "javascript:alert(1)", "FTP://example.org", "HTTPS:example.org",
+                 "httpſ://example.org"]
+
+
+def sources(*links):
+    """A ## Sources body with one source per link, R1 first."""
+    return "\n".join(f"- R{n} Guide: {link}; license: MIT; used for: L1" for n, link in enumerate(links, 1))
+
+
+def link_error(source_id, link):
+    return f"{source_id} link must be an http(s) URL or {PRIVATE!r}, got {link!r}"
+
+
+@pytest.mark.parametrize("link", ANY_CASE_LINKS)
+def test_source_link_scheme_takes_any_letter_case(link):
+    """URL schemes are case-insensitive, and the check took only lower case, so autopilot reviewed without a valid
+    lens. Codex review of PR #128."""
+    parsed = parse_lens(lens(sources=sources(link, PRIVATE)))
+    assert [source.link for source in parsed.sources] == [link, PRIVATE]
+
+
+@pytest.mark.parametrize("link", OTHER_SCHEMES)
+def test_source_link_takes_no_other_scheme(link):
+    """The long s in "httpſ" folds to "s" only under Unicode case rules, and a URL scheme is case-insensitive in ASCII
+    alone."""
+    assert errors(lens(sources=sources(link, PRIVATE))) == [link_error("R1", link)]
+
+
 @pytest.mark.parametrize("marker", ["-", "*", "+", "1."])
 def test_indented_list_item_is_an_error_and_never_continues_the_item_above(marker):
     """Joined to L1, the second item would hide L1's unlisted R9, its own level and the duplicate id. Codex review of
@@ -229,6 +259,21 @@ def test_cli_prints_ok_for_a_valid_lens(tmp_path):
     for path in (tmp_path / "lens.md", TEMPLATE):
         result = cli(path)
         assert (result.returncode, result.stdout, result.stderr) == (0, "OK\n", "")
+
+
+def test_cli_takes_a_source_link_scheme_in_any_letter_case(tmp_path):
+    path = tmp_path / "lens.md"
+    path.write_text(lens(sources=sources(*ANY_CASE_LINKS, PRIVATE)), encoding="utf-8")
+    result = cli(path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "OK\n", "")
+
+
+def test_cli_rejects_other_source_link_schemes(tmp_path):
+    path = tmp_path / "lens.md"
+    path.write_text(lens(sources=sources(*OTHER_SCHEMES)), encoding="utf-8")
+    result = cli(path)
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [link_error(f"R{n}", link) for n, link in enumerate(OTHER_SCHEMES, 1)]
 
 
 def test_cli_prints_each_error_and_exits_1(tmp_path):

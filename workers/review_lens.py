@@ -102,7 +102,8 @@ def parse_lens(text):
                                  f"used for: <text>', got {item!r}")
             continue
         source = Source(*(field.strip() for field in match.groups()))
-        if source.link != PRIVATE and not re.fullmatch(r"https?://\S+", source.link):
+        # A scheme takes any letter case, in ASCII only: Unicode rules would fold the long s in "httpſ" to "s".
+        if source.link != PRIVATE and not re.fullmatch(r"(?ai:https?)://\S+", source.link):
             source_errors.append(f"{source.id} link must be an http(s) URL or {PRIVATE!r}, got {source.link!r}")
         source_errors += [f"{source.id} has a blank {name}" for name in ("title", "license")
                           if not getattr(source, name)]
