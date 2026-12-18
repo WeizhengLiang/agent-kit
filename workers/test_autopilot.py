@@ -217,6 +217,8 @@ class World:
                 rc = int(self.mains.index(tip) > self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
+            elif cmd[1:] == ["ls-tree", "main", "--", ".github/review-lens.md"]:
+                out = ""  # main has no review lens
             elif cmd[1] == "ls-tree":
                 assert cmd[-1] == "rules.toml"
                 out = "rules.toml\n" if self.rules_revisions.intersection(cmd) else ""
@@ -244,8 +246,6 @@ class World:
             elif cmd[1] == "merge":
                 self.resolved = False
                 rc = 1
-            elif cmd[1:4] == ["cat-file", "blob", "main:.github/review-lens.md"]:
-                rc = 128  # main has no review lens
             elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch", "cat-file"}:
                 pytest.fail(f"unexpected git command {cmd}")
         elif cmd[0] in {"codex", "claude"}:
@@ -474,9 +474,7 @@ if tool == "git":
         print("a" * 40 + "\\n" + "b" * 40)
     elif args[0] == "ls-remote":
         print("b" * 40 + "\\trefs/heads/main")
-    elif args[:2] == ["cat-file", "blob"] and args[2].startswith("main:"):
-        sys.exit(128)  # main has no review lens
-    else:
+    else:  # ls-tree prints nothing: main has no review lens
         assert args[0] in {"worktree", "fetch", "checkout", "ls-tree", "cat-file"}
 elif tool == "gh":
     if args[0] == "api":
@@ -530,7 +528,7 @@ else:
     assert result.returncode == 0, (result.stderr, rows)
     calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
     assert sum(c[:2] == ["codex", "exec"] for c in calls) == 1
-    assert ["git", "cat-file", "blob", "main:.github/review-lens.md"] in calls and "\tlens\t" not in rows
+    assert ["git", "ls-tree", "main", "--", ".github/review-lens.md"] in calls and "\tlens\t" not in rows
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
     assert not list(logs.glob("item-*"))
 

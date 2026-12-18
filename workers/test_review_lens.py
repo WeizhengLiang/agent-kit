@@ -134,6 +134,44 @@ def test_a_check_cites_its_sources_once():
                             "'- L1 [required] One. (source: R9) Two. (source: R1)'"]
 
 
+def test_a_standalone_comment_is_removed_with_any_checks_inside_it():
+    text = lens(checks="<!-- Each check:\n     - L9 [must] Hidden. (source: R9) -->\n"
+                       "- L1 [required] One. (source: R1)\n<!-- Another comment. -->  ")
+    assert parse_lens(text).checks == (Check("L1", "required", "One.", ("R1",)),)
+
+
+def test_literal_comment_markers_stay_in_check_text():
+    """A global comment removal joined L1 and L2 into one check with L2's source. Codex review of PR #128."""
+    text = lens(checks="- L1 [required] Open hidden text with `<!--`. (source: R1)\n"
+                       "- L2 [required] Close hidden text with `-->`. (source: R2)")
+    assert parse_lens(text).checks == (Check("L1", "required", "Open hidden text with `<!--`.", ("R1",)),
+                                       Check("L2", "required", "Close hidden text with `-->`.", ("R2",)))
+
+
+def test_literal_comment_markers_never_hide_errors(tmp_path):
+    """Codex review of PR #128: the removal hid a duplicate id, a level and a source, and the CLI printed OK."""
+    path = tmp_path / "lens.md"
+    path.write_text(lens(checks="- L1 [required] Open with `<!--`. (source: R1)\n"
+                                "- L1 [must] Close with `-->`. (source: R9)"), encoding="utf-8")
+    result = cli(path)
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == ["duplicate id L1", "L1 has level 'must'; use required or advice",
+                                          "L1 cites R9, which ## Sources does not list"]
+
+
+@pytest.mark.parametrize(("checks", "error"), [
+    ("<!-- Why. --> - L1 [required] One. (source: R1)", "## Checks: expected list items, got '<!-- Why. --> - L1 "
+                                                         "[required] One. (source: R1)'"),
+    ("<!-- Unclosed on its line\n- L1 [required] Close with `-->`. (source: R1)",
+     "## Checks: expected list items, got '<!-- Unclosed on its line'"),
+    ("- L1 [required] One. (source: R1)\n  <!-- An indented line continues the check. -->",
+     "## Checks: expected '- L<n> [required] <check> (source: R<n>)' or [advice], got '- L1 [required] One. "
+     "(source: R1) <!-- An indented line continues the check. -->'"),
+], ids=["comment-before-a-check", "comment-closed-inside-a-check", "indented-comment"])
+def test_a_comment_that_shares_a_line_with_text_is_text(checks, error):
+    assert error in errors(lens(checks=checks))
+
+
 def test_every_error_is_reported():
     text = lens(mode="warn", checks="- L1 [must] One. (source: R9)\n- L1 [advice] Two. (source: R1)")
     assert errors(text) == ["unknown mode 'warn'; use shadow or block",

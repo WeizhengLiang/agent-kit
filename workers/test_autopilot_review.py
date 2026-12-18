@@ -470,7 +470,10 @@ def prompt_before_lenses(world, reviewer):
 
 
 def lens_on_main(world, monkeypatch, tmp_path, main_lens, pr_lens=None):
-    """Give the review a real clone: main holds main_lens, and the checked-out PR branch can change the lens."""
+    """Give the review a real clone: main holds main_lens, and the checked-out PR branch can change the lens.
+
+    A dict main_lens makes the lens path a folder that holds those files. Return the clone.
+    """
     repo = tmp_path / "clone"
     repo.mkdir()
 
@@ -480,7 +483,12 @@ def lens_on_main(world, monkeypatch, tmp_path, main_lens, pr_lens=None):
 
     def write(text):
         (repo / ".github").mkdir(exist_ok=True)
-        (repo / ".github/review-lens.md").write_text(text, encoding="utf-8")
+        if isinstance(text, dict):
+            (repo / ".github/review-lens.md").mkdir()
+            for name, content in text.items():
+                (repo / ".github/review-lens.md" / name).write_text(content, encoding="utf-8")
+        else:
+            (repo / ".github/review-lens.md").write_text(text, encoding="utf-8")
 
     git("init", "-q", "-b", "main")
     (repo / "README.md").write_text("product\n")
@@ -494,10 +502,11 @@ def lens_on_main(world, monkeypatch, tmp_path, main_lens, pr_lens=None):
         git("commit", "-qam", "the PR changes the lens")
 
     def run(cmd, **kw):
-        if cmd[:2] == ["git", "cat-file"]:
+        if cmd[:2] == ["git", "cat-file"] or cmd[:2] == ["git", "ls-tree"] and cmd[-1] == ".github/review-lens.md":
             return REAL_RUN(cmd, **{**kw, "cwd": repo})
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
+    return repo
 
 
 def lens_rows(world, action):
@@ -521,7 +530,8 @@ NO_SECTIONS = "expected the sections ## Mode, ## Judge, ## Checks, ## Ignore, ##
     (test_review_lens.lens(mode="warn"), "unknown mode 'warn'; use shadow or block"),
     # A truncated lens is invalid, not absent: it would silently drop its checks. Codex review of PR #128.
     ("", NO_SECTIONS), (" \n\n", NO_SECTIONS),
-], ids=["none", "template", "no-checks", "invalid", "empty", "blank"])
+    ({"checks.md": LENS}, "it is a tree, not a file"),
+], ids=["none", "template", "no-checks", "invalid", "empty", "blank", "folder"])
 def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch, tmp_path, reviewer, main_lens,
                                                               error):
     lens_on_main(world, monkeypatch, tmp_path, main_lens)
@@ -536,6 +546,23 @@ def test_review_without_lens_checks_sends_the_prompt_of_today(world, monkeypatch
         assert row[1] == "pr#20" and row[3] == f"reviewing without the invalid .github/review-lens.md on main: {error}"
     else:
         assert not invalid
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+@pytest.mark.parametrize("lost", ["main:.github/review-lens.md", "main:.github"], ids=["lens-blob", "folder-tree"])
+def test_git_failure_reading_the_lens_on_main_stops_the_review(world, monkeypatch, tmp_path, reviewer, lost):
+    """Git fails both for a missing path and for an object that it cannot read. Taken as no lens, a read failure
+    reviewed without a blocking lens and logged nothing. Codex review of PR #128."""
+    repo = lens_on_main(world, monkeypatch, tmp_path, LENS)
+    oid = REAL_RUN(["git", "rev-parse", lost], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    assert world.execute("--reviewer", reviewer) == 1
+    rows = world.rows()
+    failures = [row[3] for row in rows if row[2] == "failure"]
+    assert len(failures) == 3 and all(oid in failure for failure in failures)
+    assert rows[-1][2:4] == ["stop", "three consecutive failures"]
+    assert not world.prompts and not world.has("gh", "pr", "merge")
+    assert not lens_rows(world, "lens") and not ap.tags(world.prs[0])
 
 
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
@@ -605,6 +632,8 @@ def fix_ends_the_run(world, monkeypatch):
                  id="block-required-finding-overrides-approval"),
     pytest.param(LENS, "approve", ["1. [P1] L1: The role is missing.", "L2: A bullet has no result."],
                  ["L2: Also page one."], "changes", id="block-required-after-list-markup-and-priority"),
+    pytest.param(LENS, "approve", ["- [ ] [P1] L1: Missing the role."], [], "changes",
+                 id="block-required-after-task-list-markup"),
     pytest.param(LENS, "changes", ["L2-L4: The bullets repeat."], [], "changes", id="block-line-range-stays"),
     pytest.param(LENS, "changes", ["L2: A bullet has no result."], ["L1: Also page one."], "changes",
                  id="block-advice-finding-stays"),
@@ -684,6 +713,12 @@ def test_parse_review_with_a_lens_accepts_a_verdict_with_or_without_notes(review
     ("12) L1: The role is missing.", "changes"),
     ("[P0] L1: The role is missing.", "changes"),
     ("  - [P2] L1: The role is missing.", "changes"),
+    # Codex review of PR #128: GitHub task-list markup hid the check id, and the approval could merge.
+    ("- [ ] [P1] L1: Missing the role.", "changes"),
+    ("* [x] L1: The role is missing.", "changes"),
+    ("2. [X] [P2] L1: The role is missing.", "changes"),
+    ("- [ ] L2-L4: The bullets repeat.", "approve"),
+    ("- [ ] L1 The role is missing.", "approve"),
     # Codex review of PR #128: a line range is not a check id.
     ("L1-L4: The bullets repeat.", "approve"),
     ("L2-L4: The bullets repeat.", "approve"),

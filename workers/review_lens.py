@@ -67,8 +67,12 @@ def items(name, body, errors):
 
 
 def parse_lens(text):
-    """Return the Lens in text, or raise LensError, a ValueError, with every error found."""
-    text = re.sub(r"<!--.*?-->", "", text.replace("\r\n", "\n"), flags=re.S)
+    """Return the Lens in text, or raise LensError, a ValueError, with every error found.
+
+    A comment is removed only if it fills its lines: it starts a line, and its first "-->" ends a line. So a check can
+    quote "<!--" or "-->". A comment that shares a line with other text stays text.
+    """
+    text = re.sub(r"(?ms)^<!--(?:(?!-->).)*-->[ \t]*$", "", text.replace("\r\n", "\n"))
     parts = re.split(r"(?m)^## +(.*?)[ \t]*$", text)
     names, bodies = parts[1::2], parts[2::2]
     if tuple(names) != SECTIONS:

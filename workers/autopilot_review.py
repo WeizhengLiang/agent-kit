@@ -28,9 +28,9 @@ LENS_VERDICT_SCHEMA = {**VERDICT_SCHEMA, "properties": {
 }}
 REVIEW_DIFF_MAX_BYTES = 200_000
 REVIEW_DIFF_MAX_LINE = 10_000
-# A lens finding starts with its check id and a colon, perhaps after list markup and a priority such as "- [P2] ".
-# A line range such as "L2-L4:" names no check.
-LENS_ID = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[P\d+\]\s*)?(L\d+):")
+# A lens finding starts with its check id and a colon. List markup, a task-list box and a priority can come first, as in
+# "- [ ] [P2] L1:". A line range such as "L2-L4:" names no check.
+LENS_ID = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s*)?(?:\[P\d+\]\s*)?(L\d+):")
 
 
 def parse_review(raw, reviewer, lens=None):
@@ -158,13 +158,17 @@ class ReviewStep:
         """The lens with checks on the review clone's main, or None to review as without a lens.
 
         The PR head cannot change the lens that reviews it: checkout() verified that the clone's main is main's tip.
-        An invalid lens does not stop the review, which runs without it.
+        An invalid lens does not stop the review, which runs without it. A Git failure does stop it: git cat-file fails
+        alike for a missing path and an unreadable object, so only an empty ls-tree means that main has no lens.
         """
-        shown = run(["git", "cat-file", "blob", f"main:{review_lens.PATH}"], cwd=wt, text=False, check=False)
-        if shown.returncode:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
+        listed = run(["git", "ls-tree", "main", "--", review_lens.PATH], cwd=wt).stdout
+        if not listed:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
             return None
+        _, kind, oid = listed.partition("\t")[0].split()
         try:
-            lens = review_lens.parse_lens(shown.stdout.decode())
+            if kind != "blob":
+                raise ValueError(f"it is a {kind}, not a file")
+            lens = review_lens.parse_lens(run(["git", "cat-file", "blob", oid], cwd=wt, text=False).stdout.decode())
         except ValueError as exc:
             self.record("lens", f"reviewing without the invalid {review_lens.PATH} on main: {exc}")
             return None
