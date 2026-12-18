@@ -2,9 +2,13 @@
 
 The other test_autopilot_*.py files run their items through the World and fixtures defined here.
 """
+import fcntl
 import json
 import shutil
+import signal
 import subprocess
+import threading
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +76,7 @@ class World:
         self.prs = [pr()]
         self.checks = [check(name=REQUIRED)]
         self.worktrees = ""
+        self.processes = ""  # what ps lists
         self.rules_revisions = set()
         self.calls = []
         self.prompts = []
@@ -197,7 +202,7 @@ class World:
                 cmd = [cmd[0], *cmd[2:]]
             if cmd[1:3] == ["worktree", "list"]:
                 out = self.worktrees
-            elif cmd[1:3] == ["config", "--get-regexp"]:  # the checkout's own branch settings
+            elif cmd[1:3] == ["config", "--get-regexp"] or cmd[1] == "reflog":  # the checkout's own branches
                 return REAL_RUN(cmd, **kw)
             elif cmd[1:3] == ["worktree", "add"]:
                 Path(cmd[-2]).mkdir(parents=True)
@@ -277,6 +282,8 @@ class World:
                 Path(cmd[cmd.index("-o") + 1]).write_text(out)
         elif cmd[:3] == ["uv", "cache", "dir"]:
             out = "/tmp/cache"
+        elif cmd[0] == "ps":
+            out = self.processes
         else:
             pytest.fail(f"unexpected command {cmd}")
         if isinstance(out, (dict, list)):
@@ -436,7 +443,7 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     shutil.copyfile(tmp_path / "stack.toml", kit / "stack.toml")
     for name in ("autopilot.py", "autopilot_ci.py", "autopilot_fix.py", "autopilot_github.py", "autopilot_job.py",
                  "autopilot_merge.py", "autopilot_review.py", "run_workers.py", "setup_codex_home.py",
-                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py"):
+                 "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -560,16 +567,21 @@ def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
     assert any("overlaps #9" in line for line in lines)
 
 
-def lagging_launch(world, monkeypatch, then, *options):
+def lagging_launch(world, monkeypatch, then, *options, worktree=False):
     """Run three one-second ticks. Issue #1's launch opens PR #20, and GitHub's next PR listing omits it.
     Before that listing, the PR stays open, or the owner closes it, or it merges and closes the issue.
-    Return each issue's log rows."""
+    worktree=True: git lists the launch's worktree, which it keeps, once the PR opened. Return each issue's log rows."""
     world.prs = []
     world.checks = [check(status="in_progress", conclusion=None, name=REQUIRED)]  # CI starts on the new PR
     world.staged = world.committed = b"workers/autopilot_fix.py\0"
-    omitted, started = [], []
+    omitted, started, added = [], [], []
 
     def run(cmd, **kw):
+        if cmd[:3] == ["git", "worktree", "add"]:
+            added.append(cmd)
+        if worktree and cmd[:3] == ["gh", "pr", "create"]:
+            branch, path = added[0][-3:-1]
+            world.worktrees += f"worktree {path}\nHEAD {HEAD}\nbranch refs/heads/{branch}\n\n"
         if world.has("gh", "pr", "create") and not omitted:
             if cmd[:3] == ["gh", "issue", "list"] and then != "open":
                 world.prs[0]["state"] = then.upper()
@@ -614,9 +626,11 @@ def test_new_pr_keeps_its_paths_until_github_lists_it(world, monkeypatch, then):
 
 
 def test_pr_that_github_has_not_listed_takes_no_worker_slot(world, monkeypatch):
-    """Review of PR #102: with one worker, a launch's PR missing from the listing held back unrelated work."""
+    """Review of PR #102: with one worker, a launch's PR missing from the listing held back unrelated work. The launch
+    keeps its worktree, which takes no worker slot either (Codex review of PR #102, round 3)."""
     world.issues = [issue(1, "workers/autopilot_fix.py"), issue(3, "docs/**")]
-    rows = lagging_launch(world, monkeypatch, "open", "--max-workers", "1")
+    rows = lagging_launch(world, monkeypatch, "open", "--max-workers", "1", worktree=True)
+    assert "branch refs/heads/1-task-1\n" in world.worktrees
     assert rows[1][2][0] == "wait"
     assert rows[3][:2] == [["wait", "worker active or at capacity"], ["launch", "open, approved and unblocked"]]
 
@@ -737,6 +751,31 @@ def test_kept_approval_that_waits_for_a_skipped_check_keeps_no_pr_waiting(world)
                     REVIEW]
 
 
+def test_rereview_marker_cut_short_during_a_branch_update_keeps_the_required_check_guard(world):
+    """Codex review of PR #103, round 3. Three ticks. In the first one, the merge step finds that PR #20's approval
+    does not cover the head, and drops it: the next review waits for the required check. Main moves. In the second
+    tick the branch update's item ends while it writes its rereview marker, which it leaves empty. GitHub skipped the
+    required check on the update."""
+    pull = world.prs[0]
+    started = []
+
+    def start(job, scratch):
+        started.append(job.action)
+        if job.action == "review":  # what the merge step reports when it drops the approval
+            (scratch / "rereview").write_text("1")
+            pull["mergeStateStatus"] = "BEHIND"
+            return SimpleNamespace(poll=lambda: 0)
+        world.advance_head(COMMIT)  # GitHub's update of the branch
+        pull["mergeStateStatus"] = "CLEAN"
+        world.checks = [check(head=COMMIT), check(head=COMMIT, name=REQUIRED, conclusion="skipped")]
+        (scratch / "rereview").write_text("")  # the write stops before its "1"
+        return SimpleNamespace(poll=lambda: -signal.SIGKILL)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0007"], start_job=start) == 0
+    assert started == ["review", "update"]
+    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"][-1] == [
+        "wait", f"approval does not cover the head; {REQUIRED} finished with skipped, merge state CLEAN"]
+
+
 def test_later_pr_names_the_pr_whose_step_still_runs(world):
     """Two ticks. PR #107's review starts in the first one and still runs in the second. Review of PR #114: PR #111,
     which also closes #76, waited without a log row in the second tick."""
@@ -769,6 +808,45 @@ def test_running_step_goes_first_whatever_its_pr_number(world):
         ["pr#107", "wait", "head checks passed, merge state CLEAN"],
         ["pr#107", "wait",
          "PR #108 goes first: allowed path workers/run_workers.py overlaps #89's workers/run_workers.py"]]
+
+
+@pytest.mark.parametrize(("scope", "closed", "reserved"), [
+    ("src/** docs/**", False, "docs/**"), ("/src/**", False, "**"), ("src/** docs/**", True, "docs/**"),
+    (None, True, "**")], ids=["widened", "unreadable", "closed", "closed-unseen"])
+def test_pr_step_that_runs_keeps_its_issues_current_paths_from_launches_and_pr_steps(world, monkeypatch, scope, closed,
+                                                                                    reserved):
+    """Codex review of PR #102, round 3, and of PR #119. Two ticks. PR #20's review starts in the first one and still
+    runs in the second. Meanwhile the owner edits #1's Allowed paths, approves #2 for a launch on a path that only the
+    edit names, and #3's PR #21 opens on another such path. The open PR can change the paths of either scope, and a
+    scope that cannot be read reserves every path. Codex review of PR #119, round 2: the owner also closes #1, which
+    the listing of open issues then omits. GitHub shows its body on its own, and every path stays reserved while it
+    cannot."""
+    started = []
+
+    def start(job, scratch):
+        started.append(job.item)
+        if job.item != "pr#20":
+            return SimpleNamespace(poll=lambda: 0)
+        if scope:
+            world.issues[0]["body"] = issue(1, scope)["body"]
+        if closed:
+            world.issues[0]["state"] = "CLOSED"
+        world.issues += [issue(2, "docs/guide.md"), issue(3, "docs/api.md")]
+        world.prs.append(pr(21, 3))
+        return still_running()
+
+    def run(cmd, **kw):
+        if scope is None and cmd[:4] == ["gh", "issue", "view", "1"]:
+            world.calls.append(cmd)
+            raise subprocess.CalledProcessError(1, cmd, "", "HTTP 502: Bad Gateway")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    two_ticks(world, start)
+    assert started == ["pr#20"]
+    assert [r[1:4] for r in world.rows() if r[1] in {"pr#21", "issue#2"}] == [
+        ["pr#21", "wait", f"PR #20 goes first: allowed path docs/api.md overlaps #1's {reserved}"],
+        ["issue#2", "skip", f"allowed path docs/guide.md overlaps #1's {reserved}"]]
+    assert world.has("gh", "issue", "view", "1") == closed  # an issue that the listing shows needs no view
 
 
 @pytest.mark.parametrize("workers", ["1", "3"])
@@ -822,14 +900,33 @@ def git(world, *args):
                     capture_output=True, text=True).stdout
 
 
-def launch_worktree(world, pushed):
-    """The worktree of #76's launch, which opened PR #107 from its branch. pushed=True: the worker ended, and the
-    launch pushed the branch with git push -u, which records the branch it pushed to. pushed=False: a worker that
-    autopilot did not start runs in it."""
-    world.worktrees = f"worktree /tmp/project-wt/76-task-76\nHEAD {COMMIT}\nbranch refs/heads/76-task-76\n\n"
+def launch_worktree(world, pushed, head=HEAD):
+    """The worktree of #76's launch, which opened PR #107 from its branch, at the head that it published. pushed=True:
+    the worker ended, and the launch pushed the branch with git push -u, which records the branch it pushed to.
+    pushed=False: a worker that autopilot did not start runs in it."""
+    world.worktrees = f"worktree /tmp/project-wt/76-task-76\nHEAD {head}\nbranch refs/heads/76-task-76\n\n"
     if pushed:
         git(world, "config", "branch.76-task-76.remote", "origin")
         git(world, "config", "branch.76-task-76.merge", "refs/heads/76-task-76")
+
+
+def launch_branch(world, pushed, committed=False):
+    """Add the worktree of #76's launch from main's tip with git worktree add -b, as run_workers.py does, and return its
+    path. pushed=True: git config records a git push -u of the branch. committed=True: the worker ended, and the launch
+    committed the changes it left. Else that record is left from an earlier launch's branch of the same name, from an
+    older main, which cleanup deleted."""
+    wt = world.repo.parent / "project-wt/76-task-76"
+    git(world, "commit", "-q", "--allow-empty", "-m", "main")
+    if pushed and not committed:
+        git(world, "branch", "76-task-76")
+        git(world, "update-ref", "-d", "refs/heads/76-task-76")  # as cleanup_worktrees.py deletes it
+        git(world, "commit", "-q", "--allow-empty", "-m", "main moves")
+    git(world, "worktree", "add", "-q", "-b", "76-task-76", str(wt))
+    if committed:
+        git(world, "-C", str(wt), "commit", "-q", "--allow-empty", "-m", "Task 76")
+    launch_worktree(world, pushed)
+    world.worktrees = git(world, "worktree", "list", "--porcelain")
+    return wt
 
 
 UNLINKED = ["issue#76", "wait", "PR #107 is open; GitHub does not list it as closing this issue yet"]
@@ -917,14 +1014,161 @@ def test_next_pr_moves_when_the_first_merges_closes_or_waits_for_the_owner(world
         assert ["issue#76", "skip", "finished launch left a worktree"] in rows
 
 
-def test_worktree_without_a_pushed_branch_keeps_its_paths_after_the_pr_closed(world, capsys):
+@pytest.mark.parametrize(("local", "ancestor", "compared", "released"), [
+    (SECOND_COMMIT, 1, None, False),
+    (COMMIT, 0, None, True),
+    (COMMIT, 128, "ahead", True),
+    (SECOND_COMMIT, 128, None, False),
+], ids=["reused", "fixed", "fixed-elsewhere", "unpublished"])
+def test_closed_pr_releases_a_pushed_launch_only_if_it_published_the_worktrees_head(world, capsys, monkeypatch,
+                                                                                    local, ancestor, compared,
+                                                                                    released):
+    """Codex review of PR #114, round 3: a new launch of #76 reused the branch name of closed PR #107 and pushed its
+    branch. GitHub showed no PR from the new launch yet, and the closed PR released #76's paths. As
+    cleanup_worktrees.py checks, a closed PR from the branch releases them only if its head contains the worktree's
+    HEAD: autopilot's fix rounds can advance it past the launch's commit, also outside this clone, where GitHub's
+    comparison tells. GitHub cannot compare a commit that it lacks, such as one from a launch that failed to push."""
     overlapping_prs(world)
     world.prs[1]["state"] = "CLOSED"
-    launch_worktree(world, pushed=False)
+    launch_worktree(world, pushed=True, head=local)
+
+    def run(cmd, **kw):
+        if cmd[:4] == ["git", "merge-base", "--is-ancestor", local]:
+            assert cmd[4:] == [HEAD] and Path(kw["cwd"]) == world.repo.resolve()
+            world.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, ancestor, "", "" if ancestor < 2 else "fatal: bad object")
+        if cmd[:3] == ["gh", "api", f"repos/{REPO}/compare/{local}...{HEAD}"]:
+            assert cmd[3:] == ["--jq", ".status"]
+            world.calls.append(cmd)
+            if compared is None:
+                raise subprocess.CalledProcessError(1, cmd, "", "HTTP 404: No commit found for SHA")
+            return subprocess.CompletedProcess(cmd, 0, compared + "\n", "")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
     rows = dry_rows(world, capsys)
+    assert REVIEW in rows and LEFT in rows  # the worktree takes no worker slot
+    assert (["issue#110", "launch", "open, approved and unblocked"] in rows) == released
+    assert (LAUNCH_OVERLAP in rows) != released
+    assert world.has("gh", "api", f"repos/{REPO}/compare/{local}...{HEAD}") == (ancestor == 128)
+
+
+def launch_claim(stack, world, bodies, opened=None):
+    """Claim issues, {issue: the body its worker starts from}, as a launch of run_workers.py does, which keeps its claim
+    locked until its last worker ends. Hold the new PRs in opened, {PR: issue}, as the launch does once a worker's PR
+    opens."""
+    folder = world.repo.parent / "project-wt/logs/launches"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "lock").touch()
+    claim = folder / "claim-running.json"
+    claim.write_text(json.dumps({"pid": 4242, "issues": {str(n): body for n, body in bodies.items()}}))
+    fcntl.flock(stack.enter_context(claim.open()), fcntl.LOCK_EX)
+    for number, n in (opened or {}).items():
+        (folder / f"opened-{number}.json").write_text(json.dumps({"issue": n, "body": bodies[n]}))
+
+
+@pytest.mark.parametrize(("pushed", "evidence"), [(False, None), (False, "claim"), (True, "claim"), (True, "process")],
+                         ids=["unpushed", "unpushed-claimed", "claimed", "running"])
+def test_worktree_whose_worker_runs_keeps_its_slot_and_paths_after_the_pr_closed(world, capsys, pushed, evidence):
+    """Codex review of PR #114, round 3: cleanup deleted the branch of #76's launch, whose PR #107 closed, and kept the
+    record of its git push -u. A new launch of #76 that runs on a branch of the same name lost its worker slot and
+    paths. A launch in progress claims #76, or ps shows its worker process. Codex review of PR #119: the owner then
+    narrowed #76's Allowed paths, and #110 launched on a path that the claimed worker started from."""
+    overlapping_prs(world)
+    world.prs[1]["state"] = "CLOSED"
+    wt = launch_branch(world, pushed)
+    with ExitStack() as stack:
+        if evidence == "claim":
+            launch_claim(stack, world, {76: world.issues[0]["body"]})
+            world.issues[0]["body"] = issue(76, "workers/run_workers.py")["body"]
+        elif evidence == "process":
+            world.processes = f"/opt/bin/codex exec --json -C {wt} -o {wt.parent}/logs/76.result.md -\n"
+        rows = dry_rows(world, capsys)
+    assert not world.has("gh", "pr", "list", "--repo", REPO, "--head", "76-task-76")
     assert ["pr#108", "skip", "allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"] in rows
     assert ["issue#76", "wait", "worker already running"] in rows
     assert LAUNCH_OVERLAP in rows
+
+
+def test_published_member_of_a_live_launch_keeps_its_paths_and_no_worker_slot(world, capsys):
+    """Codex review of PR #119: run_workers.py keeps one claim for all its issues until its last worker ends. #76's
+    worker published PR #107, which GitHub shows nowhere yet, while #90's worker still ran. With two workers, #76
+    kept a worker slot, so unrelated #81 waited at capacity."""
+    world.issues = [issue(76, "workers/run_workers.py"), issue(77, "workers/run_workers.py"), issue(81, "docs/**"),
+                    issue(90, "workers/autopilot.py")]
+    world.prs = []
+    launch_worktree(world, pushed=True)
+    world.worktrees += f"worktree /tmp/project-wt/90-task-90\nHEAD {HEAD}\nbranch refs/heads/90-task-90\n\n"
+    with ExitStack() as stack:
+        launch_claim(stack, world, {76: world.issues[0]["body"], 90: world.issues[3]["body"]}, opened={107: 76})
+        rows = dry_rows(world, capsys, "--max-workers", "2")
+    assert [r for r in rows if r[0].startswith("issue#")] == [
+        LEFT, ["issue#77", "skip", "allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"],
+        ["issue#81", "launch", "open, approved and unblocked"], ["issue#90", "wait", "worker already running"]]
+
+
+def test_finished_member_of_a_live_launch_keeps_no_worker_slot_after_its_pr_closed(world, capsys):
+    """Codex review of PR #119, round 2: run_workers.py keeps one claim for all its issues until its last worker ends,
+    and a check of another launch drops the hold of a new PR once GitHub shows it closed. #76's worker ended, and its
+    launch committed and published the change as PR #107, which the owner closed, while #90's worker still ran. #76
+    took a worker slot again, so with two workers PR #108's review waited at capacity. The launch's commit on #76's
+    branch shows that its worker ended."""
+    overlapping_prs(world)
+    world.issues.append(issue(90, "workers/autopilot.py"))
+    wt = launch_branch(world, pushed=True, committed=True)
+    world.prs[1].update(state="CLOSED", headRefOid=git(world, "-C", str(wt), "rev-parse", "HEAD").strip())
+    world.worktrees += f"worktree {wt.parent}/90-task-90\nHEAD {HEAD}\nbranch refs/heads/90-task-90\n\n"
+    with ExitStack() as stack:
+        launch_claim(stack, world, {76: world.issues[0]["body"], 90: world.issues[3]["body"]})
+        rows = dry_rows(world, capsys, "--max-workers", "2")
+    assert [r for r in rows if r[0].startswith("pr#")] == [REVIEW]
+    assert LEFT in rows and ["issue#90", "wait", "worker already running"] in rows
+
+
+def test_check_of_worker_processes_runs_no_command_past_the_run_deadline(world, capsys, monkeypatch):
+    """Codex review of PR #119, round 2: the check of a worker process in #76's worktree read the worktree's origin with
+    a git command that the run's deadline did not bound, so a git that blocked kept the poll past --hours. git lists
+    this repository's worktrees already."""
+    overlapping_prs(world)
+    world.prs[1]["state"] = "CLOSED"
+    wt = launch_branch(world, pushed=True)
+    world.processes = f"/opt/bin/codex exec --json -C {wt} -o {wt.parent}/logs/76.result.md -\n"
+
+    def run(cmd, **kw):
+        assert "timeout" in kw or autopilot_github.DEADLINE.get() == float("inf"), f"{cmd} outlasts the deadline"
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    rows = dry_rows(world, capsys)
+    assert ["issue#76", "wait", "worker already running"] in rows and world.has("ps")
+
+
+def test_poll_that_reads_the_launch_claims_never_waits_for_the_launch_lock(world, monkeypatch):
+    """Codex review of PR #119: another launch holds the launch lock while it reads GitHub, and a poll that read the
+    claims under it waited past the run's deadline. Two ticks. The launch holds the lock in the first one, which
+    starts nothing. It releases the lock before the second."""
+    overlapping_prs(world)
+    world.prs[1]["state"] = "CLOSED"
+    launch_worktree(world, pushed=True)
+    folder = world.repo.parent / "project-wt/logs/launches"
+    folder.mkdir(parents=True)
+    started = []
+
+    def start(job, scratch):
+        started.append(job.item)
+        return SimpleNamespace(poll=lambda: 0)
+    with ExitStack() as stack:
+        lock = stack.enter_context((folder / "lock").open("w"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        release = threading.Timer(5, fcntl.flock, (lock, fcntl.LOCK_UN))  # a poll that waits ends, and fails
+        release.start()
+        stack.callback(release.cancel)
+        sleep = ap.sleep
+        monkeypatch.setattr(ap, "sleep", lambda s: (fcntl.flock(lock, fcntl.LOCK_UN), sleep(s)))
+        two_ticks(world, start)
+    assert started == ["pr#108", "issue#110"]
+    rows = [r[1:4] for r in world.rows() if r[2] not in {"create-label", "stop"}]
+    assert rows[0] == ["queue", "wait", "another launch in this repository holds the launch lock to check its issues; "
+                                        "nothing starts until the next poll"]
+    assert [r[0] for r in rows[1:]] == ["pr#108", "issue#76", "issue#89", "issue#110"]
 
 
 def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):
