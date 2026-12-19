@@ -62,17 +62,26 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             # Each review of this head gets a file of its own, so the row's evidence stays its verdict. The checkout
             # stops the job if the head moved. Without the file, the review still goes on.
             try:
-                self.kept = evidence = str(review_grade.reserve(
+                self.kept = str(review_grade.reserve(
                     Path(self.log).parent, self.pr["number"], self.pr["headRefOid"]))
+                evidence = self.named(self.kept)
             except (OSError, ValueError) as exc:
                 self.kept, unkept = "", exc
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
         if unkept:
             self.unkept("reserving a file for the verdict", unkept, Path(self.log).parent / review_grade.REVIEWS)
 
+    def named(self, path):
+        """The name that a row gives a path in the logs folder. audit() collapses each run of whitespace in a field, so
+        a path that it would change is named relative to the logs folder, which holds the audit log."""
+        text = str(path)
+        if " ".join(text.split()) == text:
+            return text
+        return str(Path(path).relative_to(Path(self.log).parent))
+
     def unkept(self, step, exc, evidence):
         self.record("failure", f"{step} failed, so review_grade.py cannot grade this review: {detail(exc)}",
-                    evidence)
+                    self.named(evidence))
 
     def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
         n = self.issue["number"]

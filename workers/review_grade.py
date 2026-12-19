@@ -4,7 +4,8 @@ Each review stores its verdict in reviews/pr<N>-<head>.json. A later review of t
 pr<N>-<head>-2.json and so on. The coordinator grades the findings and notes in review-grades.tsv, and the owner
 records in review-escapes.tsv each problem that a merged PR's review missed. review_eval.py stores each run's counts of
 planted flaws caught and false alarms in review-eval-<date>.json. No file is read or written through a symlink, neither
-on the path to the logs folder nor inside it, and only regular files are read or written.
+on the path to the logs folder nor inside it, only regular files are read or written, and no file with another hard
+link is written.
 
   list                                  the findings and notes without a grade, each with its id
   grade ID useful|noise|wrong [--why]   grade a finding (<file>#f<n>) or a note (<file>#n<n>); a later grade replaces
@@ -81,11 +82,18 @@ class Folder:
             raise
 
     def file(self, name, flags):
-        """Open a regular file. A read or a write of a FIFO or a device could block or never end, so it is refused."""
+        """Open a regular file. A read or a write of a FIFO or a device could block or never end, so it is refused. A
+        write to a file with another hard link, which O_NOFOLLOW does not stop, would also change it under that other
+        name, wherever it is, so it is refused too."""
         fd = self.open(name, flags)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
             os.close(fd)
             raise ValueError(f"{self.path / name} is not a regular file")
+        if flags & (os.O_WRONLY | os.O_RDWR) and found.st_nlink > 1:
+            os.close(fd)
+            raise ValueError(f"refusing to write to {self.path / name}: it has {found.st_nlink} hard links, and a "
+                             "write would also change it under its other names")
         return fd
 
     def read(self, name):

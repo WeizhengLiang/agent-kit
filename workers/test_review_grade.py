@@ -190,6 +190,20 @@ def test_a_symlinked_tsv_is_refused(logs, outside, capsys, name, command):
     assert "symlink" in capsys.readouterr().err and untouched(outside)
 
 
+@pytest.mark.parametrize(("name", "command"), [
+    ("review-grades.tsv", ("grade", f"pr20-{HEAD[:12]}.json#f1", "useful")),
+    ("review-escapes.tsv", ("escape", "--pr", "20", "--text", "Missed a typo.")),
+], ids=["grade", "escape"])
+def test_a_hard_linked_tsv_is_refused(logs, outside, capsys, name, command):
+    """Review of PR #131: O_NOFOLLOW stops a symlink but not a hard link, so append() also wrote to a file outside the
+    logs folder that shares the TSV's contents."""
+    keep(logs, review(findings=["Done check 1 is unmet."]))
+    os.link(outside / "unrelated.txt", logs / name)
+    assert cli(logs, *command) == 1
+    assert "hard link" in capsys.readouterr().err and untouched(outside)
+    assert os.stat(logs / name).st_nlink == 2
+
+
 @pytest.mark.parametrize("link", ["logs", "ancestor"])
 def test_a_symlinked_logs_folder_is_refused(logs, monkeypatch, capsys, link):
     """Review of PR #131: O_NOFOLLOW refused only a symlink at the last part of a path. A <repo>-wt/logs symlink, or a
