@@ -33,11 +33,14 @@ Git's diagnostics can show origin's URL, also through a reviewer. So the eval re
 parses it or any Git command gets it, checks with it that origin is the checkout's repository in the hub, as new_hub
 does, and every clone reads that URL. It reads no push URL: it pushes nothing. The eval stops, and names no URL, when
 the URL could carry a credential: when it has user information, such as in https://user:token@host/, other than SSH's
-user git in ssh://git@host/... or git@host:owner/repo.git, or more than a host and a port before its path; when it is
-neither an https:// or ssh:// URL nor git@host:owner/repo.git, such as //user:token@host/...; or when it holds
-whitespace, a control character or a character other than ASCII, such as a fullwidth @. It also stops, before git
-clone gets the URL, when Git's settings for a clone, such as url.<base>.insteadOf, would give it another URL. As a
-second guard, the report and the errors hide the user information of each URL, also in what the reviewer returns.
+user git in ssh://git@host/... or git@host:owner/repo.git, or more than a host and a port before its path; when its
+path is more than owner/repo, such as with a query or a fragment; when it is neither an https:// or ssh:// URL nor
+git@host:owner/repo.git, such as //user:token@host/...; or when it holds whitespace, a control character or a character
+other than ASCII, such as a fullwidth @. It also stops, before git clone gets the URL, when Git's settings for a clone,
+such as url.<base>.insteadOf, would give it another URL, and, without Git's error output, which can show the URL, when
+Git cannot read the URL, such as with transfer.credentialsInUrl=die. Each clone names its remote origin, whatever
+clone.defaultRemoteName says. As a second guard, the report and the errors hide the user information of each URL, also
+in what the reviewer returns.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -101,19 +104,30 @@ LIST_ITEM = re.compile(r"[ \t]*(?P<marker>[-*+]|\d+[.)])(?:[ \t]+|$)")
 # A fence of a fenced code block, after any indentation: three or more backticks or tildes, and an opening fence's info
 # string.
 FENCE = re.compile(r"[ \t]*(?P<marks>`{3,}|~{3,})(?P<info>.*)")
+# A block of one line, after any indentation, which ends a paragraph: a thematic break, three or more of the same mark,
+# -, * or _, with only spaces and tabs among and after them, such as - - -, which is no list item, or a heading.
+ONE_LINE_BLOCK = re.compile(r"[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|#{1,6}(?:[ \t].*)?)")
+# The start of a block quote, after any indentation, which ends a paragraph. Its own text can be a paragraph.
+QUOTE = re.compile(r"[ \t]*>")
 # A URL's user information, such as the user and token in https://user:token@host/, which can be a credential. The
 # search starts at each :// whatever the scheme before it, so it reads a long word of Git's diagnostics only once.
 USER_INFO = re.compile(r"://[^/?#\s]+@")
 # The forms of origin's URL that the eval clones. A URL's scheme can be in any letter case. Its authority, which holds
-# its user information, runs to the first /, ? or #, as Git reads it.
-URL_FORM = re.compile(r"(?P<scheme>(?i:https|ssh))://(?P<authority>[^/?#]*)")
+# its user information, runs to the first /, ? or #, as Git reads it, and its path, query and fragment follow.
+URL_FORM = re.compile(r"(?P<scheme>(?i:https|ssh))://(?P<authority>[^/?#]*)(?P<path>.*)")
 # A host's name: letters, digits, dots and hyphens.
 HOST = r"[A-Za-z0-9.-]+"
 # The only authority of a URL that the eval clones: a host and an optional port, after SSH's only user information that
 # the eval accepts, the user git without a password.
 AUTHORITY = re.compile(rf"(?P<user>git@)?{HOST}(?::\d+)?")
 # SSH's git@host:owner/repo.git. Git reads it as SSH when no / comes before the first colon, which ends the host.
-SCP_FORM = re.compile(rf"git@{HOST}:")
+SCP_FORM = re.compile(rf"git@{HOST}:(?P<path>.*)")
+# The only path of origin's URL that the eval clones: a repository's owner and name, as new_hub's repo_name() takes
+# them, and nothing more. A query or a fragment, after a ? or a #, or more path can hold a credential, which
+# new_hub.github_repo() leaves out of the repository that it checks. A URL's path starts with a / and can end with one.
+REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+"
+URL_PATH = re.compile(rf"/{REPOSITORY}/?")
+SCP_PATH = re.compile(REPOSITORY)
 # A character other than visible ASCII: whitespace or a control character, where a search for user information can
 # stop, or a character outside ASCII, such as a fullwidth @ or colon, which urlsplit() reads as @ or a colon.
 NOT_VISIBLE_ASCII = re.compile(r"[^!-~]")
@@ -155,18 +169,33 @@ def check_origin(origin):
     end the search for user information, and urlsplit() reads a character outside ASCII, such as a fullwidth @, as one
     of ASCII. A URL without the scheme https or ssh, such as //user:token@host/, can hold user information that
     USER_INFO does not find. So the eval takes only a host and a port as a URL's authority, where user information
-    goes, after SSH's only user, git, which is no credential."""
+    goes, after SSH's only user, git, which is no credential. A query, a fragment or more path than owner/repo can hold
+    a credential too, so the eval takes only owner/repo as the path."""
     if NOT_VISIBLE_ASCII.search(origin):
         raise UnsafeOrigin("origin's URL holds whitespace, a control character or a character other than ASCII, so the "
                            "eval cannot tell whether it holds a credential")
-    url = URL_FORM.match(origin)
-    if not url and not SCP_FORM.match(origin):
+    url, scp = URL_FORM.match(origin), SCP_FORM.match(origin)
+    if not (url or scp):
         raise UnsafeOrigin("origin's URL is neither an https:// or ssh:// URL nor git@host:owner/repo.git, so the eval "
                            "cannot tell whether it holds a credential")
     authority = url and AUTHORITY.fullmatch(url["authority"])
     if url and not (authority and (not authority["user"] or url["scheme"].lower() == "ssh")):
         raise UnsafeOrigin("origin's URL has user information, which can be a credential, or more than a host and a "
                            "port before its path: only an SSH URL can name a user, and only the user git")
+    if not (URL_PATH if url else SCP_PATH).fullmatch((url or scp)["path"]):
+        raise UnsafeOrigin("origin's URL has another path than owner/repo, such as one with a query or a fragment, "
+                           "which can hold a credential")
+
+
+def origin_urls(folder, *options):
+    """What git remote get-url shows for origin in folder, as bytes. Raise UnsafeOrigin, without Git's error output,
+    when Git fails: with transfer.credentialsInUrl=die, Git refuses a URL with a password, and its error shows the URL
+    with only the password hidden."""
+    try:
+        return run([*GIT, "remote", "get-url", *options, "origin"], cwd=folder, text=False).stdout
+    except subprocess.CalledProcessError as exc:
+        raise UnsafeOrigin(f"the eval cannot read origin's URL: git remote get-url failed with exit status "
+                           f"{exc.returncode}. Git's error output, which can show the URL, is left out") from None
 
 
 def origin_url(repo):
@@ -174,7 +203,7 @@ def origin_url(repo):
     it, for its check of the checkout and every clone. Raise UnsafeOrigin when it could carry a credential. Only the
     newline that ends Git's output goes: a space or a tab at either end is the URL's. Text mode would read a carriage
     return as a newline."""
-    origin = run([*GIT, "remote", "get-url", "origin"], cwd=repo, text=False).stdout.removesuffix(b"\n")
+    origin = origin_urls(repo).removesuffix(b"\n")
     origin = origin.decode(errors="replace")  # a byte that is not UTF-8 reads as U+FFFD, which check_origin refuses
     check_origin(origin)
     return origin
@@ -230,7 +259,7 @@ def require_origin(folder, origin):
     URL, which the eval read and checked. git clone writes that URL as the clone's origin, and Git applies a setting
     such as url.<base>.insteadOf to it again, for git clone too. A file that the settings include only for the clone's
     folder or branch can also hold such a setting, or another URL for origin, which comes first."""
-    if run([*GIT, "remote", "get-url", "--all", "origin"], cwd=folder, text=False).stdout != f"{origin}\n".encode():
+    if origin_urls(folder, "--all") != f"{origin}\n".encode():
         raise UnsafeOrigin("Git's settings give the clone another URL than origin's, which the eval read and checked, "
                            "so the eval cannot tell whether that URL holds a credential")
 
@@ -354,47 +383,77 @@ def indentation(text):
     return len(text[:len(text) - len(text.lstrip(" \t"))].expandtabs(4))
 
 
-def text_column(line, listed):
-    """The column where the text of the list item whose marker listed found in line starts: after the marker and the
-    spaces after it, or one space after the marker when the line holds no text, or when five or more spaces make the
-    text an indented code block."""
+def list_item(line, listed):
+    """The column where the text of the list item whose marker listed found in line starts, and the text that the line
+    holds: after the marker and the spaces after it. When the line holds no text, or when five or more spaces make the
+    text an indented code block, the text starts one space after the marker, and the line holds none of it that can
+    start a paragraph or a fenced code block."""
     marker, text = (len(line[:end].expandtabs(4)) for end in (listed.end("marker"), listed.end()))
-    return marker + 1 if listed.end() == len(line) or text - marker > 4 else text
+    if listed.end() == len(line) or text - marker > 4:
+        return marker + 1, ""
+    return text, line[listed.end():]
+
+
+def opening(line):
+    """The fence at the start of line, after any indentation, if it opens a fenced code block: backticks in the info
+    string of a fence of backticks make no fence."""
+    found = FENCE.match(line)
+    return found if found and not (found["marks"][0] == "`" and "`" in found["info"]) else None
 
 
 def comment_starts(text):
     """Where the comments of a finding or a note start: at its start, and at each list item at the start of a line that
     is not in a fenced code block, whose lines show an example, such as a diff. As Markdown reads them, the text of a
     list item, such as a native comment of Codex's, whose body is indented, starts after its marker and the spaces
-    after that, and a line less indented than that text, other than a blank line, ends the item. A list item that is not
-    at the start of a line, such as one in another list item, starts no comment, but holds its lines alike. A list
-    item's marker, and a fence, opening or closing, are indented by up to three spaces more than the text of the list
-    item that holds them, if any: four make an indented code block or a paragraph's next line, which holds neither. A
-    fenced code block ends at a fence of its marks, at least as many, or with the list item that holds it."""
-    starts, offset = [0], 0
+    after that. A line less indented than that text ends the item, unless it is blank or continues a paragraph in the
+    item: a line of text that starts no other block, such as a fenced code block, a list item, a thematic break, a
+    heading or a block quote. A list item that is not at the start of a line, such as one in another list item, starts
+    no comment, but holds its lines alike. A thematic break, such as - - -, is no list item. A list item's marker, and a
+    fence, opening or closing, are indented by up to three spaces more than the text of the list item that holds them,
+    if any: four make an indented code block or a paragraph's next line, which holds neither. A fenced code block, which
+    can open in a list item's first line, ends at a fence of its marks, at least as many, or with the list item that
+    holds it."""
+    starts, end = [0], 0
     items = []  # where the text of each list item that holds the line starts, the outermost first
     fence = None  # the marks of the open block's fence, and how many list items hold it
+    paragraph = False  # whether the line before is a paragraph's, which the next line of text continues
     for line in text.split("\n"):
+        offset, end = end, end + len(line) + 1
         indent = indentation(line)
         held = len(items) if not line.strip() else next(
             (n for n, column in enumerate(items) if indent < column), len(items))
+        within = indent - (items[held - 1] if held else 0)  # the indentation in the list item that holds the line
+        found, listed, opens = FENCE.match(line), LIST_ITEM.match(line), opening(line)
+        one_line = ONE_LINE_BLOCK.fullmatch(line)
+        if paragraph and held < len(items) and (within > 3 or not (opens or listed or one_line or QUOTE.match(line))):
+            continue  # the paragraph's next line, which stays in the list items that hold the paragraph
         if fence and held < fence[1]:
             fence = None  # the line ends a list item that holds the block
         del items[held:]
-        within = indent - (items[-1] if items else 0)  # the indentation in the list item that holds the line, if any
-        found, listed = FENCE.match(line), LIST_ITEM.match(line)
         if fence:
             if found and found["marks"].startswith(fence[0]) and not found["info"].strip() and within <= 3:
                 fence = None
+            paragraph = False
+        elif not line.strip():
+            paragraph = False
         elif within > 3:
             pass  # an indented code block or a paragraph's next line, which holds no fence and no list item
-        elif found and not (found["marks"][0] == "`" and "`" in found["info"]):
-            fence = found["marks"], len(items)
+        elif opens:
+            fence, paragraph = (opens["marks"], len(items)), False
+        elif one_line:
+            paragraph = False
         elif listed:
             if offset and not indent:
                 starts.append(offset)
-            items.append(text_column(line, listed))
-        offset += len(line) + 1
+            column, rest = list_item(line, listed)
+            items.append(column)
+            # The list item's text starts a fenced code block, a block of one line or a paragraph in the item.
+            opens = opening(rest)
+            if opens:
+                fence = opens["marks"], len(items)
+            paragraph = bool(rest.strip()) and not (opens or ONE_LINE_BLOCK.fullmatch(rest))
+        else:
+            paragraph = bool(line.lstrip(" \t>"))  # a paragraph's line, also in a block quote, whose > it can follow
     return starts
 
 
@@ -491,7 +550,9 @@ class Eval:
         branch = f"{NUMBER}-{launcher.slug(case['title']) or 'change'}"
         names = clone_settings(self.repo, wt, ("main", branch), self.origin)
         git = hooks_off(names)
-        clone_main(self.repo, wt, [self.reviewer], git, origin=self.origin)
+        # Git's settings can give the clone's remote another name than origin, which the eval checks, in
+        # clone.defaultRemoteName. Autopilot's clones keep that name.
+        clone_main(self.repo, wt, [self.reviewer], [*git, "-c", "clone.defaultRemoteName=origin"], origin=self.origin)
         require_hooks_off(wt, names)
         require_origin(wt, self.origin)
         main = run([*git, "rev-parse", "--verify", "main^{commit}"], cwd=wt).stdout.strip()

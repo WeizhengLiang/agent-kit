@@ -129,11 +129,14 @@ class Product:
         self.calls.append(cmd)
         self.folders.append(kw.get("cwd") and Path(kw["cwd"]))
         if cloned(cmd):
-            # The eval clones main with git's hooks off. The clone's origin is the URL that the eval cloned, as with
-            # GitHub.
+            # The eval clones main with git's hooks off. The remote that git clone makes, whatever its name, has the
+            # URL that the eval cloned, as with GitHub.
             assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == self.url
             cloning = REAL_RUN([*cmd[:-2], str(self.origin), cmd[-1]], **kw)
-            git(self.checkout, "config", "--file", str(Path(cmd[-1]) / ".git/config"), "remote.origin.url", cmd[-2])
+            config = str(Path(cmd[-1]) / ".git/config")
+            for key in git(self.checkout, "config", "--file", config, "--name-only", "--get-regexp",
+                           r"^remote\..*\.url$").split():
+                git(self.checkout, "config", "--file", config, key, cmd[-2])
             return cloning
         elif cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude":
             return self.review(cmd, **kw)
@@ -155,6 +158,7 @@ class Product:
         seen = SimpleNamespace(
             cmd=cmd, wt=wt, env=kw["env"], prompt=prompt, diff=read("diff", "main...HEAD"), main=main, parent=parent,
             head=head, branch=read("branch", "--show-current").strip(), status=read("status", "--porcelain"),
+            remotes=read("remote").split(),
             files=sorted(p.relative_to(wt).as_posix() for p in wt.rglob("*") if ".git" not in p.parts),
             slots=held_slots(self.claude_home) if cmd[0] == "claude" else None)
         self.reviews.append(seen)
@@ -596,13 +600,31 @@ def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mod
     ("-  [P1] L2: Wrong date\n\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
     ("- [P1] L2: Wrong date\n  1.  The fix:\n      ~~~diff\n      - L1: old\n  - L1: also old\n- [P1] L3: typo",
      ["L2", "L3"]),
+    # Three or more of the same mark, -, * or _, with only spaces and tabs among them, make a thematic break, which is
+    # no list item, though - - - starts with a list item's marker. It ends a list item that it is less indented than.
+    ("L2: Wrong date\n- - -\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n* * *\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n- - -\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    # A less indented line of text continues the paragraph of the list item before it, which holds it, so a fence
+    # after it is still in that list item.
+    ("- [P1] L2: Wrong date\nsecond line\n  ~~~diff\n  - L1: old\n\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n  - The fix:\nwrapped\n  ~~~diff\n  - L1: old\n\n- [P1] L3: typo", ["L2", "L3"]),
+    # A heading, a block quote, or a line after a blank line or a fence, continues no paragraph, so it ends the list
+    # item that it is less indented than.
+    ("- [P1] L2: Wrong date\n## The fix\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n> The fix:\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n  ~~~\n  old\n  ~~~\nThe fix:\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    # A list item's text can open a fenced code block, whose lines are no paragraph that a less indented line continues.
+    # Here the line after them ends the list item, and the last fence opens a block outside it that runs to the end.
+    ("- [P1] L2: Wrong date\n- ~~~diff\n  - L1: old\nThe fix:\n  ~~~\n- [P1] L3: typo", ["L2"]),
 ])
 def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited):
     """Codex review of PR #133: the line number in a source link's label, such as [L1](resume.md#L1), counted as a
     citation of the check L1. Codex review of PR #136: a list item in a fenced example, such as a diff line, counted as
     a comment that cites its check, also in a block whose fence is indented outside a list item. Codex review of PR
     #139: a fence in an indented list item was outside it, and one outside a list item whose marker had more than one
-    space after it was inside it."""
+    space after it was inside it. Then a thematic break such as - - - started a list item, and a list item's paragraph
+    that went on in a less indented line ended the list item."""
     case = flaw(["L1", "L2", "L3"])
     assert review_eval.caught_checks(case, "changes", [text], [], "block") == cited
     assert review_eval.caught_checks(case, "approve", [], [text], "shadow") == cited
@@ -860,6 +882,10 @@ WHITESPACE = ("origin's URL holds whitespace, a control character or a character
               "tell whether it holds a credential")
 REWRITTEN = ("Git's settings give the clone another URL than origin's, which the eval read and checked, so the eval "
              "cannot tell whether that URL holds a credential")
+NOT_A_REPOSITORY = ("origin's URL has another path than owner/repo, such as one with a query or a fragment, which can "
+                    "hold a credential")
+UNREAD = ("the eval cannot read origin's URL: git remote get-url failed with exit status 128. Git's error output, "
+          "which can show the URL, is left out")
 
 
 @pytest.mark.parametrize(("origin", "error"), [
@@ -879,9 +905,12 @@ REWRITTEN = ("Git's settings give the clone another URL than origin's, which the
     (f"https://x-access-token:{FAKE_TOKEN}\uff20github.com/octo/project.git", WHITESPACE),
     (" https://github.com/octo/project.git", WHITESPACE),
     ("https://github.com/octo/project.git\t", WHITESPACE),
+    (f"git@github.com:octo/project.git?access_token={FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"https://github.com/octo/project.git?access_token={FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"ssh://git@github.com/octo/project.git#{FAKE_TOKEN}", NOT_A_REPOSITORY),
 ], ids=["user and token", "token", "scheme in capitals", "ssh password", "ssh token", "token as port", "no scheme",
         "http", "space", "tab", "no-break space", "control character", "fullwidth colon", "fullwidth at",
-        "leading space", "trailing tab"])
+        "leading space", "trailing tab", "scp query", "query", "fragment"])
 def test_an_origin_that_could_carry_a_credential_stops_the_eval_before_git_gets_it(product, capsys, monkeypatch,
                                                                                     origin, error):
     """Codex review of PR #136: the eval hid the user information of each URL that it showed, but missed some, such as
@@ -889,7 +918,8 @@ def test_an_origin_that_could_carry_a_credential_stops_the_eval_before_git_gets_
     with each argument of a command, and a reviewer can show those. So the eval reads origin's URL once and stops,
     before any Git command gets the URL, when it could carry a credential. Its error names no URL. new_hub's check of
     origin passes each URL here, or shows it in its error. Codex review of PR #139: urlsplit() showed the URL with a
-    fullwidth colon in its error, and the eval took a URL with a space or a tab at either end without them."""
+    fullwidth colon in its error, and the eval took a URL with a space or a tab at either end without them. Then it took
+    a URL with a query or a fragment after the repository, whose credential redact() leaves."""
     git(product.checkout, "remote", "set-url", "origin", origin)
     product.url = origin
     reads_origin = subprocess.run
@@ -964,6 +994,41 @@ def test_git_settings_that_give_a_clone_another_url_after_its_check_stop_the_eva
     assert not list(product.logs.glob("review-eval-*"))
 
 
+@pytest.mark.parametrize(("where", "mode", "error"), [
+    ("checkout", "die", UNREAD), ("checkout", "warn", USER_INFO),
+    ("clone", "die", UNREAD), ("clone", "warn", REWRITTEN),
+])
+def test_a_git_error_that_shows_origins_url_stops_the_eval_without_it(product, capsys, monkeypatch, tmp_path, where,
+                                                                      mode, error):
+    """Codex review of PR #139: with transfer.credentialsInUrl=die, git remote get-url fails for a URL with a password,
+    and its error shows the URL with only the password hidden. The eval stops with an error that leaves Git's output
+    out, also when Git's settings give a clone such a URL. With warn, Git shows a warning, which the eval leaves out,
+    and the URL, which the eval refuses."""
+    settings = [("transfer.credentialsInUrl", mode)]
+    if where == "checkout":
+        git(product.checkout, "remote", "set-url", "origin", ORIGIN_WITH_TOKEN)
+    else:
+        included = tmp_path / "included.gitconfig"
+        git(tmp_path, "config", "--file", str(included), "remote.origin.url", ORIGIN_WITH_TOKEN)
+        settings.append((f"includeIf.gitdir:{product.logs.resolve()}/.path", str(included)))
+    add_settings(monkeypatch, "global settings", settings)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and not out and err == f"review_eval: {error}\n"
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
+    assert not list(product.logs.glob("review-eval-*")) and not list(product.logs.glob("item-*"))
+
+
+@pytest.mark.parametrize("where", ["global settings", "environment"])
+def test_each_clone_names_its_remote_origin_whatever_git_settings_name(product, capsys, monkeypatch, where):
+    """Codex review of PR #139: with clone.defaultRemoteName=upstream in the owner's Git settings, git clone named each
+    clone's remote upstream, so the eval's check of the clone's origin failed for every case. The eval's clones name
+    their remote origin. Autopilot's clone_main() runs git clone as before."""
+    add_settings(monkeypatch, where, [("clone.defaultRemoteName", "upstream")])
+    code, out, _ = product.evaluate(capsys)
+    assert code == 0 and out == ["caught 1/2, false alarms 0/1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    assert [seen.remotes for seen in product.reviews] == [["origin"]] * 3
+
+
 def test_the_eval_reads_no_push_url(product, capsys):
     """Codex review of PR #139: new_hub's owned_repo() parses each push URL of origin, and urlsplit() shows one with a
     fullwidth @ in its error. The eval pushes nothing, so it reads no push URL, which can hold a credential too."""
@@ -1023,8 +1088,25 @@ def test_the_eval_checks_its_checkout_as_new_hub_does(runner_hubs, monkeypatch, 
     ("ssh://git@github.com/octo/project.git", None),
     ("ssh://git@github.com:22/octo/project.git", None),
     ("git@github.com:octo/project.git", None),
-    ("https://github.com/octo/project@main", None),
+    ("git@github.com:octo/project", None),
     ("https://github.com:443/octo/project.git", None),
+    ("https://github.com/octo/project", None),
+    ("https://github.com/octo/project.git/", None),
+    ("https://github.com/octo/project@main", NOT_A_REPOSITORY),
+    (f"git@github.com:octo/project.git?access_token={FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"git@github.com:octo/project.git#{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"git@github.com:octo/project.git:{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"git@github.com:octo/project/{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    ("git@github.com:/octo/project.git", NOT_A_REPOSITORY),
+    ("git@github.com:", NOT_A_REPOSITORY),
+    (f"https://github.com/octo/project.git?access_token={FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"https://github.com/octo/project.git#{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"https://github.com?access_token={FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"https://github.com/{FAKE_TOKEN}/octo/project.git", NOT_A_REPOSITORY),
+    (f"https://github.com/octo/project.git/{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"https://github.com/octo/project%3F{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    (f"ssh://git@github.com/octo/project.git?{FAKE_TOKEN}", NOT_A_REPOSITORY),
+    ("https://github.com", NOT_A_REPOSITORY),
     ("https://git@github.com/octo/project.git", USER_INFO),
     (f"https://github.com:{FAKE_TOKEN}@github.com/octo/project.git", USER_INFO),
     (f"https://github.com\\@{FAKE_TOKEN}.example/octo/project.git", USER_INFO),
@@ -1053,8 +1135,10 @@ def test_the_eval_checks_its_checkout_as_new_hub_does(runner_hubs, monkeypatch, 
 ])
 def test_only_an_origin_that_carries_no_credential_passes(origin, error):
     """The eval clones an https:// or ssh:// URL whose authority is a host and an optional port, after only the user git
-    for SSH, or git@host:owner/repo.git, all in visible ASCII. The authority of a URL, where user information goes, runs
-    to the first /, ? or #, as Git reads it. A character outside ASCII, such as a fullwidth @, can read as an @."""
+    for SSH, and whose path is /owner/repo, or git@host:owner/repo, all in visible ASCII. The authority of a URL, where
+    user information goes, runs to the first /, ? or #, as Git reads it. A character outside ASCII, such as a fullwidth
+    @, can read as an @. A query or a fragment, or more path, can hold a credential too: Codex review of PR #139 found
+    one after git@host:owner/repo.git, whose query new_hub's check of origin leaves out."""
     if error is None:
         assert review_eval.check_origin(origin) is None
     else:
