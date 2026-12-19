@@ -949,10 +949,11 @@ def test_a_later_review_of_the_same_head_keeps_the_earlier_verdict_and_its_grade
 
 
 @pytest.mark.parametrize("verdict", ["approve", "changes"])
-@pytest.mark.parametrize("fault", ["file", "symlink", "read-only", "store"])
+@pytest.mark.parametrize("fault", ["file", "symlink", "permission", "store"])
 def test_a_verdict_that_cannot_be_kept_still_applies(world, monkeypatch, tmp_path, verdict, fault):
     """Review of PR #131: a reviews/ folder that refused the verdict failed the item, so the approved merge or the
-    requested fix never started, and each later poll paid for the review again. A failure row reports it instead."""
+    requested fix never started, and each later poll paid for the review again. A failure row reports it instead.
+    A read-only folder does not refuse a runner with root's privileges, so reserve() raises the refusal itself."""
     fix_ends_the_run(world, monkeypatch)
     logs = world.repo.parent / "project-wt/logs"
     logs.mkdir(parents=True)
@@ -962,8 +963,10 @@ def test_a_verdict_that_cannot_be_kept_still_applies(world, monkeypatch, tmp_pat
         folder.write_text("not a folder\n", encoding="utf-8")
     elif fault == "symlink":
         folder.symlink_to(outside, target_is_directory=True)
-    elif fault == "read-only":
-        folder.mkdir(mode=0o500)
+    elif fault == "permission":
+        def reserve(logs, pr, head):
+            raise PermissionError(13, "Permission denied", str(folder))
+        monkeypatch.setattr(review_grade, "reserve", reserve)
     else:
         def store(path, review):
             raise OSError(28, "No space left on device")

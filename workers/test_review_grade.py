@@ -1,6 +1,8 @@
 """Grade stored reviews, record escapes and count them, from the files in a run's log folder only."""
 import ast
 import json
+import os
+import signal
 import socket
 import subprocess
 import urllib.request
@@ -72,6 +74,22 @@ def outside(tmp_path):
 
 def untouched(outside):
     return {p.name: p.read_text(encoding="utf-8") for p in outside.iterdir()} == {"unrelated.txt": "unrelated\n"}
+
+
+@pytest.fixture
+def deadline():
+    """Fail a test whose call blocks, as an open of a FIFO does while it waits for the other end."""
+    def expire(signum, frame):
+        pytest.fail("blocked on an entry that is not a regular file")
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, 60)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+def contents(folder):
+    return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
 def test_store_writes_the_review_where_its_name_says(logs):
@@ -170,6 +188,80 @@ def test_a_symlinked_tsv_is_refused(logs, outside, capsys, name, command):
     (logs / name).symlink_to(outside / "unrelated.txt")
     assert cli(logs, *command) == 1
     assert "symlink" in capsys.readouterr().err and untouched(outside)
+
+
+@pytest.mark.parametrize("link", ["logs", "ancestor"])
+def test_a_symlinked_logs_folder_is_refused(logs, monkeypatch, capsys, link):
+    """Review of PR #131: O_NOFOLLOW refused only a symlink at the last part of a path. A <repo>-wt/logs symlink, or a
+    <repo>-wt symlink, to another repository's logs took its grades and escapes, and the daily report counted that
+    repository's reviews as its own."""
+    other = logs.parent.parent / "agent-kit-wt" / "logs"
+    other.mkdir(parents=True)
+    name = f"pr20-{HEAD[:12]}.json"
+    keep(other, review(findings=["Done check 1 is unmet."]))
+    assert cli(other, "escape", "--pr", "20", "--text", "Missed a typo.") == 0
+    unfilled = review_grade.reserve(other, 21, OTHER)
+    before = contents(other)
+    if link == "logs":
+        logs.rmdir()
+        logs.symlink_to(other, target_is_directory=True)
+    else:
+        logs.rmdir()
+        logs.parent.rmdir()
+        logs.parent.symlink_to(other.parent, target_is_directory=True)
+    capsys.readouterr()
+    for command in (("list",), ("summary",), ("grade", f"{name}#f1", "useful"),
+                    ("escape", "--pr", "20", "--text", "Missed a typo.")):
+        assert cli(logs, *command) == 1
+        assert "refusing to follow the symlink" in capsys.readouterr().err
+    for call in (lambda: review_grade.stored(logs), lambda: review_grade.summary(logs),
+                 lambda: review_grade.reserve(logs, 20, HEAD),
+                 lambda: review_grade.store(logs / "reviews" / unfilled.name, review(pr=21, head=OTHER))):
+        with pytest.raises(ValueError, match="refusing to follow the symlink"):
+            call()
+    assert contents(other) == before
+
+
+@pytest.mark.parametrize(("name", "command"), [
+    ("review-grades.tsv", ("grade", f"pr20-{HEAD[:12]}.json#f1", "useful")),
+    ("review-grades.tsv", ("summary",)),
+    ("review-escapes.tsv", ("escape", "--pr", "20", "--text", "Missed a typo.")),
+    ("review-escapes.tsv", ("summary",)),
+], ids=["grade", "summary-of-grades", "escape", "summary-of-escapes"])
+@pytest.mark.parametrize("reader", [False, True], ids=["alone", "with-reader"])
+def test_a_tsv_that_is_not_a_regular_file_is_refused_at_once(logs, capsys, deadline, name, command, reader):
+    """Review of PR #131: read() of a FIFO waited for a writer, so the daily report never came, and append() waited
+    for a reader. With a reader there, append() would have written into it."""
+    keep(logs, review(findings=["Done check 1 is unmet."]))
+    os.mkfifo(logs / name)
+    end = os.open(logs / name, os.O_RDONLY | os.O_NONBLOCK) if reader else None
+    try:
+        assert cli(logs, *command) == 1
+        assert name in capsys.readouterr().err
+        if end is not None:
+            try:
+                assert os.read(end, 4096) == b""
+            except BlockingIOError:
+                pass  # nothing was written
+    finally:
+        if end is not None:
+            os.close(end)
+
+
+def test_a_review_that_is_not_a_regular_file_is_no_review(logs, capsys, deadline):
+    """Review of PR #131: a FIFO at a review's name could block a read. The readers skip it, and the review gets the
+    next name."""
+    folder = logs / "reviews"
+    folder.mkdir()
+    os.mkfifo(folder / f"pr20-{HEAD[:12]}.json")
+    path = keep(logs, review(findings=["Done check 1 is unmet."]))
+    assert path.name == f"pr20-{HEAD[:12]}-2.json" and review_grade.stored(logs) == [path]
+    assert cli(logs, "list") == 0
+    assert capsys.readouterr().out.splitlines() == [f"{path.name}#f1\tDone check 1 is unmet."]
+    assert summary(logs, capsys).startswith("Last 7 days: reviews 1, findings 1,")
+    assert cli(logs, "grade", f"pr20-{HEAD[:12]}.json#f1", "useful") == 1
+    with pytest.raises(ValueError, match="holds a verdict"):
+        review_grade.store(folder / f"pr20-{HEAD[:12]}.json", review())
 
 
 def test_list_names_each_finding_and_note_without_a_grade(logs, monkeypatch, capsys):
