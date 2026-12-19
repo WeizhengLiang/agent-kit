@@ -170,3 +170,34 @@ def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypa
         assert failure.startswith(f"- {other}: ") and UNAVAILABLE[project_logs] in failure
     else:
         assert failures == "None."
+
+
+def test_daily_review_value_adds_the_latest_eval(runner_hubs, monkeypatch):
+    """A log folder with an eval and no reviews still shows the eval's counts."""
+    import daily
+    import review_grade
+    owner, project = runner_hubs
+    logs, other = owner / "agent-kit-wt/logs", project / "project-wt/logs"
+    logs.mkdir(parents=True)
+    other.mkdir(parents=True)
+    review_grade.store_eval(other, {"repository": "octo/project", "reviewer": "codex", "caught": 2, "flaws": 3,
+                                    "false_alarms": 1, "controls": 2, "errors": 0, "checks": [], "cases": []})
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args:
+            return real_run(cmd, **kw)
+        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 0
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    section = report.split("\n## Review value\n\n", 1)[1].split("\n\n", 1)[0]
+    ran = review_grade.latest_eval(other)["ran_at"].date()
+    assert section.splitlines() == [
+        f"- {logs} · No reviews.",
+        f"- {other} · Last 7 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0; "
+        f"latest eval {ran}: caught 2/3, false alarms 1/2",
+    ]

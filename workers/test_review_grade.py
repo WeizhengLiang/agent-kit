@@ -376,7 +376,57 @@ def test_summary_counts_what_the_last_days_recorded(logs, monkeypatch, capsys):
 def test_summary_of_an_empty_folder(logs, capsys):
     assert summary(logs, capsys) == (
         "Last 7 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0")
-    assert not review_grade.stored(logs)
+    assert not review_grade.stored(logs) and review_grade.latest_eval(logs) is None
+
+
+def evaluation(caught=1, flaws=2, false_alarms=0, controls=1, errors=0, **fields):
+    """The counts of a review_eval.py report, which also holds each check's and each case's record."""
+    return {"repository": "octo/project", "reviewer": "codex", "caught": caught, "flaws": flaws,
+            "false_alarms": false_alarms, "controls": controls, "errors": errors, "checks": [], "cases": [], **fields}
+
+
+def test_summary_adds_the_latest_eval_whatever_its_age(logs, monkeypatch, capsys):
+    """The eval runs after a lens, reviewer or kit review change, so its counts stay until the next one."""
+    at(monkeypatch, 30)
+    first = review_grade.store_eval(logs, evaluation(caught=0))
+    at(monkeypatch, 10)
+    second = review_grade.store_eval(logs, evaluation(caught=1, errors=1))
+    later = review_grade.store_eval(logs, evaluation(caught=2, false_alarms=1))  # the same day, and second
+    at(monkeypatch, 0)
+    assert [path.name for path in (first, second, later)] == [
+        "review-eval-2026-11-18.json", "review-eval-2026-12-08.json", "review-eval-2026-12-08-2.json"]
+    stored = json.loads(later.read_text(encoding="utf-8"))
+    assert stored == {**evaluation(caught=2, false_alarms=1), "ran_at": "2026-12-08T12:00:00+00:00"}
+    keep(logs, review(findings=["Done check 1 is unmet."]))
+    assert summary(logs, capsys) == (
+        "Last 7 days: reviews 1, findings 1, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0; "
+        "latest eval 2026-12-08: caught 2/2, false alarms 1/1")
+    later.unlink()
+    assert summary(logs, capsys).endswith("; latest eval 2026-12-08: caught 1/2, false alarms 0/1, errors 1")
+    assert review_grade.latest_eval(logs)["caught"] == 1
+
+
+def test_an_eval_that_stored_no_report_or_is_no_regular_file_is_no_eval(logs, outside, capsys, deadline):
+    """An empty file is an eval that ended before it stored its report. A symlink could lead to another repository's
+    eval, and a FIFO would block the read."""
+    review_grade.store_eval(logs, evaluation(caught=1))
+    (outside / "review-eval.json").write_text(json.dumps({**evaluation(caught=9), "ran_at": NOW.isoformat()}))
+    (logs / "review-eval-2026-12-19.json").symlink_to(outside / "review-eval.json")
+    os.mkfifo(logs / "review-eval-2026-12-20.json")
+    (logs / "review-eval-2026-12-21.json").write_bytes(b"")
+    assert summary(logs, capsys).endswith("; latest eval 2026-12-18: caught 1/2, false alarms 0/1")
+
+
+@pytest.mark.parametrize("content", [
+    "{", "[]", json.dumps(evaluation()), json.dumps({**evaluation(), "ran_at": "2026-12-18T12:00:00"}),
+    json.dumps({**evaluation(caught=-1), "ran_at": NOW.isoformat()}),
+    json.dumps({**evaluation(caught=True), "ran_at": NOW.isoformat()}),
+    json.dumps({**evaluation(), "flaws": "2", "ran_at": NOW.isoformat()}),
+], ids=["truncated", "not-an-object", "no-time", "naive-time", "negative", "boolean", "text"])
+def test_an_invalid_eval_report_is_an_error(logs, capsys, content):
+    (logs / "review-eval-2026-12-18.json").write_text(content, encoding="utf-8")
+    assert cli(logs, "summary") == 1
+    assert "review-eval-2026-12-18.json: invalid eval report" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("days", ["0", "-1", "x", "1.5"])

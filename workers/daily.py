@@ -116,9 +116,11 @@ def daily(hub):
         merges.append("Unavailable.")
 
     def review_value(logs):
-        """The seven-day review_grade summary of a repository's audit log folder."""
+        """The seven-day review_grade summary of a repository's audit log folder, with its latest eval."""
         try:
-            return review_grade.summary(logs, 7) if review_grade.stored(logs) else "No reviews."
+            if review_grade.stored(logs) or review_grade.latest_eval(logs):
+                return review_grade.summary(logs, 7)
+            return "No reviews."
         except ERRORS as exc:
             errors.append(f"{logs}: {detail(exc)}")
             return "Unavailable."
