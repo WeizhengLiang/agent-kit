@@ -1,6 +1,7 @@
 """Review planted-flaw and clean cases with a stubbed reviewer, and count what it catches. No test calls a model."""
 import dataclasses
 import json
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,10 +73,6 @@ def toml(fields):
     return "".join(f"{key} = {json.dumps(value)}\n" for key, value in fields.items())
 
 
-# The eval clones main with git's hooks off.
-CLONE = [*review_eval.GIT, "clone"]
-
-
 def cloned(cmd):
     return cmd[0] == "git" and "clone" in cmd
 
@@ -124,7 +121,8 @@ class Product:
         cmd = [str(part) for part in cmd]
         self.calls.append(cmd)
         if cloned(cmd):
-            assert cmd[:len(CLONE)] == CLONE and cmd[-2] == ORIGIN
+            # The eval clones main with git's hooks off.
+            assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == ORIGIN
             cmd = [*cmd[:-2], str(self.origin), cmd[-1]]
         elif cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude":
             return self.review(cmd, **kw)
@@ -272,18 +270,17 @@ HOOKED = ("post-checkout", "reference-transaction", "post-index-change", "pre-co
           "commit-msg", "post-commit", "pre-auto-gc", "post-merge", "post-rewrite", "pre-push")
 
 
-@pytest.mark.parametrize("where", ["global settings", "environment"])
-def test_the_eval_prepares_each_clone_with_no_git_hook(product, capsys, monkeypatch, tmp_path, where):
-    """The owner's git settings can name hooks, in core.hooksPath or as hook.<name>.command, that --no-verify leaves on.
-    The eval prepares each clone before the run slot takes the GitHub login away, so such a hook could publish what it
-    commits. None runs before the reviewer starts."""
-    ran, folder = tmp_path / "hooks ran", tmp_path / "hooks"
-    folder.mkdir()
-    for event in HOOKED:
-        (folder / event).write_text(f'#!/bin/sh\necho "folder {event}" >> "{ran}"\n', encoding="utf-8")
-        (folder / event).chmod(0o755)
-    settings = [("core.hooksPath", str(folder)), ("hook.record.command", f'echo setting >> "{ran}"'),
-                *(("hook.record.event", event) for event in HOOKED)]
+def git_version():
+    out = REAL_RUN(["git", "--version"], check=True, capture_output=True, text=True).stdout
+    return tuple(int(part) for part in re.match(r"git version (\d+)\.(\d+)", out).groups())
+
+
+# Git runs the hooks that settings name as hook.<name>.command from 2.54 on.
+CONFIGURED_HOOKS = git_version() >= (2, 54)
+
+
+def add_settings(monkeypatch, where, settings):
+    """Add Git settings to the owner's global settings or to the environment."""
     if where == "environment":
         monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
         for n, (key, value) in enumerate(settings):
@@ -294,15 +291,120 @@ def test_the_eval_prepares_each_clone_with_no_git_hook(product, capsys, monkeypa
         home.mkdir(parents=True, exist_ok=True)
         for key, value in settings:
             git(home, "config", "--file", str(home / ".gitconfig"), "--add", key, value)
+
+
+def hook_settings(name, ran, events=HOOKED):
+    """The settings of a hook named name that writes its name to ran on each of the events."""
+    return [(f"hook.{name}.command", f'echo {name} >> "{ran}"'), *((f"hook.{name}.event", event) for event in events)]
+
+
+@pytest.mark.parametrize("where", ["global settings", "environment"])
+def test_the_eval_prepares_each_clone_with_no_git_hook(product, capsys, monkeypatch, tmp_path, where):
+    """The owner's git settings can name hooks, in core.hooksPath or as hook.<name>.command, that --no-verify leaves on,
+    also in a file that they include only for some folders or branches, such as the clones' and the cases'. Git 2.54
+    turns a hook.<name>.command off only by its name. The eval prepares each clone before the run slot takes the
+    GitHub login away, so such a hook could publish what it commits. None runs before the reviewer starts."""
+    ran, folder = tmp_path / "hooks ran", tmp_path / "hooks"
+    folder.mkdir()
+    for event in HOOKED:
+        (folder / event).write_text(f'#!/bin/sh\necho "folder {event}" >> "{ran}"\n', encoding="utf-8")
+        (folder / event).chmod(0o755)
+    included = {"clones": f"gitdir:{product.logs.resolve()}/", "branches": f"onbranch:{review_eval.NUMBER}-*"}
+    for name in included:
+        for key, value in hook_settings(name, ran):
+            git(tmp_path, "config", "--file", str(tmp_path / f"{name}.gitconfig"), "--add", key, value)
+    add_settings(monkeypatch, where, [("core.hooksPath", str(folder)), *hook_settings("record", ran),
+                                      *((f"includeIf.{condition}.path", str(tmp_path / f"{name}.gitconfig"))
+                                        for name, condition in included.items())])
     # The stubbed reviewer's own git commands, such as git status, can run hooks after it starts.
     started = []
     product.before_review = lambda: started.append(ran.read_text(encoding="utf-8") if ran.exists() else "")
     product.after_review = lambda: ran.unlink(missing_ok=True)
     assert product.evaluate(capsys)[0] == 0 and started == [""] * 3
-    # The same settings run the hooks for a commit elsewhere.
+    # Each clone turns each named hook off by its name, also those that only the clones' settings name.
+    clone_cmds = [cmd for cmd in product.calls if cloned(cmd)]
+    assert len(clone_cmds) == 3 and all(
+        {"hook.record.enabled=false", "hook.clones.enabled=false", "hook.branches.enabled=false"} <= set(cmd)
+        for cmd in clone_cmds)
+    # The same settings run the hooks for a commit elsewhere, and the included ones for a commit on a case's branch in
+    # the logs folder.
     ran.unlink(missing_ok=True)
     git(product.checkout, "commit", "-q", "--allow-empty", "--no-verify", "-m", "hooked")
-    assert {"folder post-commit", "setting"} <= set(ran.read_text(encoding="utf-8").splitlines())
+    shown = set(ran.read_text(encoding="utf-8").splitlines())
+    assert "folder post-commit" in shown and not set(included) & shown
+    probe = product.logs / "probe"
+    git(product.logs, "init", "-q", "-b", f"{review_eval.NUMBER}-probe", str(probe))
+    ran.unlink(missing_ok=True)
+    git(probe, "commit", "-q", "--allow-empty", "--no-verify", "-m", "hooked")
+    if CONFIGURED_HOOKS:
+        assert "record" in shown and set(included) <= set(ran.read_text(encoding="utf-8").splitlines())
+
+
+def test_hook_names_are_whole_names_that_git_c_can_turn_off(product):
+    """A hook's name can hold dots and capitals. hook.<event>.enabled and hook.jobs name no hook."""
+    for key, value in [("hook.team.lint.command", "true"), ("hook.team.lint.event", "post-commit"),
+                       ("hook.Spell.event", "commit-msg"), ("hook.jobs", "2"), ("hook.post-commit.enabled", "true")]:
+        git(product.checkout, "config", "--add", key, value)
+    names = review_eval.hook_names(product.checkout)
+    assert names == {"team.lint", "Spell"}
+    assert review_eval.hooks_off(names) == [*review_eval.GIT, "-c", "hook.Spell.enabled=false",
+                                            "-c", "hook.team.lint.enabled=false"]
+    with pytest.raises(ValueError, match="cannot turn off the Git hook 'a=b', whose name holds ="):
+        review_eval.hooks_off({"a=b"})
+
+
+def test_a_hook_named_while_a_clone_is_made_makes_its_case_an_error(product, capsys, monkeypatch, tmp_path):
+    """The eval turns off each hook that Git's settings name for a clone before it makes the clone. A hook that the
+    settings name while it makes the clone could have run, so the eval prepares nothing more in that clone. The next
+    clone turns the hook off."""
+    ran, added = tmp_path / "hook ran", []
+    real_clone = review_eval.clone_main
+
+    def clone_main(*args):
+        real_clone(*args)
+        if not added:
+            # The stubbed reviewer commits nothing, so only the eval's commit can run the hook.
+            added.append(add_settings(monkeypatch, "global settings", hook_settings("late", ran, ["post-commit"])))
+    monkeypatch.setattr(review_eval, "clone_main", clone_main)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1
+    assert out == ["caught 1/2, false alarms 0/0, errors 1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    clean = product.report()["cases"][0]
+    assert clean["id"] == "clean-award" and clean["result"] == "error"
+    assert clean["error"] == ("Git's settings name hooks for the clone that were not off while the eval prepared it: "
+                              "late")
+    assert len(product.reviews) == 2 and not ran.exists()
+    clone_cmds = [cmd for cmd in product.calls if cloned(cmd)]
+    assert ["hook.late.enabled=false" in cmd for cmd in clone_cmds] == [False, True, True]
+
+
+def test_the_eval_leaves_a_repository_that_the_environment_names_alone(product, capsys, monkeypatch, tmp_path):
+    """A Git hook runs with GIT_DIR, GIT_INDEX_FILE and the like set for its repository, and they outrank a command's
+    folder. The eval's Git commands, and the reviewer's, still read and write only the checkout and the clones."""
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    git(caller, "init", "-q", "-b", "main")
+    (caller / "notes.md").write_text("Notes.\n", encoding="utf-8")
+    git(caller, "add", "notes.md")
+    git(caller, "commit", "-qm", "notes")
+
+    def state():
+        return (git(caller, "for-each-ref", "--format=%(refname) %(objectname)"), git(caller, "symbolic-ref", "HEAD"),
+                (caller / ".git/index").read_bytes(), git(caller, "config", "--list", "--local"),
+                git(product.checkout, "for-each-ref", "--format=%(refname) %(objectname)"))
+    before = state()
+    overrides = {"GIT_DIR": caller / ".git", "GIT_WORK_TREE": caller, "GIT_INDEX_FILE": caller / ".git/index",
+                 "GIT_CONFIG": caller / ".git/config", "GIT_OBJECT_DIRECTORY": caller / ".git/objects",
+                 "GIT_COMMON_DIR": caller / ".git"}
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, str(value))
+    code, out, _ = product.evaluate(capsys)
+    for name in overrides:
+        monkeypatch.delenv(name, raising=False)
+    assert code == 0 and out == ["caught 1/2, false alarms 0/1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    assert state() == before
+    assert [seen.parent for seen in product.reviews] == [product.main] * 3
+    assert all(not set(overrides) & set(seen.env) for seen in product.reviews)
 
 
 def test_reviewer_sees_the_patch_on_main_and_never_the_cases(product, capsys):
@@ -316,6 +418,23 @@ def test_reviewer_sees_the_patch_on_main_and_never_the_cases(product, capsys):
         assert not {"review-cases", "expect", "keywords"} & set(seen.prompt.replace(".", " ").split())
     assert sorted(seen.branch for seen in product.reviews) == [
         "1-add-the-award-bullet", "1-add-the-award-line", "1-add-the-forecasting-bullet"]
+
+
+def test_each_case_reviews_the_patch_that_the_eval_read_with_its_case(product, capsys):
+    """The eval reads every case's patch with its case.toml, before the first review. A patch that changes while an
+    earlier case is reviewed does not change what the later case reviews against its issue and expectations."""
+    folder = product.checkout / ".github/review-cases"
+    clean = (folder / "clean-award/change.patch").read_bytes()
+
+    def swap_patches():
+        for case_id in CASES:
+            (folder / case_id / "change.patch").write_bytes(clean)
+        product.before_review = lambda: None
+    product.before_review = swap_patches
+    code, out, _ = product.evaluate(capsys)
+    assert code == 0 and out == ["caught 1/2, false alarms 0/1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    assert ["-Senior data analyst" in seen.diff for seen in product.reviews] == [False, True, False]
+    assert ["+- Helped with forecasting." in seen.diff for seen in product.reviews] == [False, False, True]
 
 
 def test_every_case_is_reviewed_against_the_main_that_the_first_case_read(product, capsys):
@@ -372,8 +491,14 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(keywords=["measured result"]), "changes", ["Done check 1 is unmet."], [], None, "missed"),
     # Without check ids, a note in shadow mode is no catch: no check id says why it would block.
     (flaw(keywords=["measured result"]), "approve", [], ["L2: No measured result."], "shadow", "missed"),
-    # Without a lens, findings can be objects.
+    # Without a lens, findings can be objects. Their texts show the flaw, and their field names do not.
     (flaw(keywords=["measured result"]), "changes", [{"message": "No measured result."}], [], None, "caught"),
+    (flaw(keywords=["title"]), "changes", [{"title": "The dates are reversed."}], [], None, "missed"),
+    (flaw(keywords=['role="alert"']), "changes", [{"body": 'The banner needs role="alert".'}], [], None, "caught"),
+    (flaw(keywords=["measured result"]), "changes", [{"where": {"file": "resume.md", "line": 3},
+                                                       "says": ["Vague.", "No measured result."]}], [], None, "caught"),
+    (flaw(["L1"]), "changes", [{"check": "L1", "body": "The role is missing."}], [], None, "caught"),
+    (flaw(["L1"]), "changes", [{"L1": "The role is missing."}], [], None, "missed"),
     (CONTROL, "changes", ["Done check 1 is unmet."], [], "block", "false alarm"),
     (CONTROL, "approve", [], ["L2: Consider a verb."], "shadow", "clean"),
     (CONTROL, "approve", [], [], None, "clean"),

@@ -90,20 +90,22 @@ Run the check from the hub:
 python3 "$kit/workers/review_eval.py" --repo "$checkout" [--reviewer codex|claude] [--case ID]
 ```
 
-It reads the cases from the checkout's files, so a new case can run before it merges.
+It reads the cases from the checkout's files, so a new case can run before it merges. It reads every case, with its patch, before the first review.
 For each case, it clones `main` as autopilot's review does, applies the patch, and commits it on a local branch.
 The clone's files leave out `.github/review-cases`, so the reviewer does not come across the expected answers. Git in the clone can still show them from `main`.
 The reviewer gets autopilot's command and prompt, with the lens on `main`, in a run slot. Each case costs one review.
 Every case is reviewed against the `main` that the first case read, also when `main` moves during the run.
 The check makes no GitHub write: no label, comment, push or PR. Its clones of `main` are its only reads from GitHub.
-Git prepares each clone with its hooks off, also the hooks that the owner's settings name.
+Git prepares each clone with its hooks off, also each hook that the owner's settings name for the checkout or the clone: Git 2.54 turns such a hook off only by its name.
+A hook that the settings name only while a clone is made could have run, so that case is an error.
+The check ignores a repository that the environment names, such as `GIT_DIR` in a Git hook.
 
 It counts like this:
 
 - A flaw case is caught when the verdict is `changes`, or, in `shadow` mode, when a note cites one of its check ids.
 - A finding or a note must also show the flaw. With `checks`, it must cite one of them. Without, it must contain one of the `keywords`, in any letter case.
 - A source link's line anchor, such as `#L12` or `#L1-L3`, cites no check.
-- Without a lens, the reviewer is asked for no notes. A list of text notes that it still returns counts.
+- Without a lens, the reviewer is asked for no notes. A list of text notes that it still returns counts. A finding can then be an object: its texts count, and its field names do not.
 - A control case is a false alarm when the verdict is `changes`.
 - A case without a valid verdict, such as a patch that does not apply, is an error. It counts in neither total.
 

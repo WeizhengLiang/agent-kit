@@ -8,18 +8,20 @@ A product repository keeps each case in .github/review-cases/<id>/, with synthet
 
 Usage: review_eval.py --repo CHECKOUT [--reviewer codex|claude] [--case ID]
 
-The cases come from the checkout's files. Each case gets a clone of main like autopilot's review clone, with its patch
-committed on a local branch. The clone's files leave out the cases, which name what the reviewer should find, but git
-in the clone can still show them from main. The reviewer gets autopilot's review command and prompt, with the lens on
-main, in a run slot. Every case reviews against the main that the first case's clone read. The eval makes no GitHub
-write: no label, comment, push or PR. Its clones of main are its only reads from GitHub, and git prepares them with its
-hooks off.
+The cases come from the checkout's files, which the eval reads before the first review. Each case gets a clone of main
+like autopilot's review clone, with its patch committed on a local branch. The clone's files leave out the cases, which
+name what the reviewer should find, but git in the clone can still show them from main. The reviewer gets autopilot's
+review command and prompt, with the lens on main, in a run slot. Every case reviews against the main that the first
+case's clone read. The eval makes no GitHub write: no label, comment, push or PR. Its clones of main are its only reads
+from GitHub, and git prepares them with every hook off that Git's settings name for them. The eval ignores a repository
+that the environment names, such as GIT_DIR in a Git hook.
 
 A flaw case is caught when the verdict requests changes or, in shadow mode, when a note cites one of its check ids. A
 finding or a note must also show the flaw: cite one of its check ids or, for a case without check ids, contain one of
-its keywords in any letter case. A source link's line anchor, such as #L12, cites no check. Without a lens, a list of
-text notes still counts. A control case is a false alarm when the verdict requests changes. A case without a valid
-verdict is an error and counts in neither total.
+its keywords in any letter case. A source link's line anchor, such as #L12, cites no check. Without a lens, a finding
+can be an object, whose texts count and whose field names do not, and a list of text notes still counts. A control
+case is a false alarm when the verdict requests changes. A case without a valid verdict is an error and counts in
+neither total.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -27,8 +29,9 @@ show the latest one.
 """
 import argparse
 import io
-import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,14 +60,74 @@ HOOK_EVENTS = (
 # Git with its hooks off, for the clones that the eval prepares in the coordinator's environment, before a run slot
 # takes the GitHub login away: a hook there could publish what it commits. --no-verify leaves hooks such as
 # post-checkout, post-commit and reference-transaction on. The owner's settings can name hooks in core.hooksPath, and as
-# hook.<name>.command, which only hook.<event>.enabled turns off. core.fsmonitor can name a hook as well.
+# hook.<name>.command. From Git 2.56, hook.<event>.enabled=false turns those off, but Git 2.54 turns them off only by
+# their names: hooks_off() adds those. core.fsmonitor can name a hook as well.
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
        *(arg for event in HOOK_EVENTS for arg in ("-c", f"hook.{event}.enabled=false"))]
+# The settings that define a hook named <name>.
+HOOK_SETTING = r"^hook\..+\.(command|event)$"
 # The commit of a case's patch in its clone. The owner's settings can ask for a signing key that it needs not.
-COMMIT = [*GIT, "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "-c", "commit.gpgsign=false",
+COMMIT = ["-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "-c", "commit.gpgsign=false",
           "commit", "--quiet", "--no-verify"]
+# The variables of the environment that name Git's repository, but not its settings, which are the owner's.
+SETTINGS_FROM_THE_ENVIRONMENT = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
 # A source link's line anchor, such as #L12, #L12-L20 or #L3C5-L4C2, which cites no lens check.
 LINE_ANCHOR = re.compile(r"#L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?")
+
+
+def leave_the_callers_repository():
+    """Drop the variables that name a repository for Git, such as GIT_DIR and GIT_INDEX_FILE, which a Git hook gets for
+    its own repository. They outrank a command's folder, so the eval's Git commands and the reviewer's would read and
+    write that repository in place of the checkout and the clones. Git drops the same ones for a submodule."""
+    for name in set(run(["git", "rev-parse", "--local-env-vars"]).stdout.split()) - SETTINGS_FROM_THE_ENVIRONMENT:
+        os.environ.pop(name, None)
+
+
+def hook_names(folder):
+    """The names of the hooks that Git's settings in folder define as hook.<name>.command or hook.<name>.event."""
+    found = run([*GIT, "config", "-z", "--get-regexp", HOOK_SETTING], cwd=folder, check=False)
+    if found.returncode == 1 and not found.stdout:  # no such setting
+        return set()
+    found.check_returncode()
+    keys = (entry.split("\n", 1)[0] for entry in found.stdout.split("\0") if entry)
+    return {key.removeprefix("hook.").rpartition(".")[0] for key in keys}
+
+
+def hooks_off(names):
+    """GIT, which also turns off each hook of names by its name."""
+    for name in sorted(names):
+        if "=" in name:  # git -c would read the name up to the =
+            raise ValueError(f"cannot turn off the Git hook {name!r}, whose name holds =")
+    return [*GIT, *(arg for name in sorted(names) for arg in ("-c", f"hook.{name}.enabled=false"))]
+
+
+def clone_hook_names(repo, wt, branches):
+    """The names of the hooks that Git's settings define for git clone into wt and for the clone on each of the
+    branches: those of the checkout, where git clone runs, and those of the clone, whose settings can include a file
+    only for its folder, for its branch or for its origin's URL. git clone, and git init, run reference-transaction
+    hooks. So the clone's names come from a stand-in for it, which no Git command makes, and which goes before the
+    clone comes."""
+    origin = run([*GIT, "remote", "get-url", "origin"], cwd=repo).stdout.strip()
+    stand_in = wt / ".git"
+    try:
+        for folder in ("objects", "refs"):
+            (stand_in / folder).mkdir(parents=True)
+        run([*GIT, "config", "--file", str(stand_in / "config"), "remote.origin.url", origin], cwd=wt.parent)
+        names = hook_names(repo)
+        for branch in branches:
+            (stand_in / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+            names |= hook_names(wt)
+        return names
+    finally:
+        shutil.rmtree(wt, ignore_errors=True)
+
+
+def require_hooks_off(wt, names):
+    """Raise when Git's settings in the clone wt name a hook that is not one of names: it could have run."""
+    late = hook_names(wt) - names
+    if late:
+        raise RuntimeError("Git's settings name hooks for the clone that were not off while the eval prepared it: "
+                           + ", ".join(sorted(late)))
 
 
 def load_case(folder):
@@ -89,8 +152,12 @@ def load_case(folder):
         errors.append("a flaw case needs checks or keywords that a finding or note must show")
     elif case.get("expect") == "approve" and (checks or keywords):
         errors.append("a control case has no flaw, so it takes no checks or keywords")
-    patch = folder / "change.patch"
-    if not patch.is_file() or not patch.stat().st_size:
+    # The patch goes with the issue and the expectations that the eval reads now, also when the file changes later.
+    try:
+        patch = (folder / "change.patch").read_bytes()
+    except OSError:
+        patch = b""
+    if not patch:
         errors.append("change.patch is missing or empty")
     if errors:
         raise ValueError("; ".join(errors))
@@ -124,8 +191,15 @@ def cites(text, check):
 
 
 def texts(items):
-    """Without a lens, findings can be objects."""
-    return [item if isinstance(item, str) else json.dumps(item, ensure_ascii=False) for item in items]
+    """The texts of findings and notes. Without a lens, a finding can be an object, whose texts are its values, and not
+    its field names."""
+    found = []
+    for item in items:
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, (dict, list)):
+            found += texts(item.values() if isinstance(item, dict) else item)
+    return found
 
 
 def caught_checks(case, verdict, findings, notes, mode):
@@ -167,20 +241,25 @@ class Eval:
         """Clone main as autopilot's review does, commit the case's patch on a local branch, and return the clone, its
         head and the lens on main."""
         wt = scratch / "worktree"
-        clone_main(self.repo, wt, [self.reviewer], GIT)
-        main = run([*GIT, "rev-parse", "--verify", "main^{commit}"], cwd=wt).stdout.strip()
+        branch = f"{NUMBER}-{launcher.slug(case['title']) or 'change'}"
+        names = clone_hook_names(self.repo, wt, ("main", branch))
+        git = hooks_off(names)
+        clone_main(self.repo, wt, [self.reviewer], git)
+        require_hooks_off(wt, names)
+        main = run([*git, "rev-parse", "--verify", "main^{commit}"], cwd=wt).stdout.strip()
         if not self.main:
             self.main = main
         elif main != self.main:
-            run([*GIT, "update-ref", "refs/heads/main", self.main], cwd=wt)
+            run([*git, "update-ref", "refs/heads/main", self.main], cwd=wt)
         self.lens = autopilot_review.main_lens(wt, self.invalid_lens)
         # Git's diffs of the branch still show only the patch, and git status shows nothing.
-        run([*GIT, "sparse-checkout", "set", "--no-cone", "/*", f"!/{CASES}/"], cwd=wt)
-        run([*GIT, "checkout", "--quiet", "-b", f"{NUMBER}-{launcher.slug(case['title']) or 'change'}", "main"],
-            cwd=wt)
-        run([*GIT, "apply", "--index", str(case["patch"])], cwd=wt)
-        run([*COMMIT, "-m", case["title"]], cwd=wt)
-        return wt, run([*GIT, "rev-parse", "HEAD"], cwd=wt).stdout.strip(), self.lens
+        run([*git, "sparse-checkout", "set", "--no-cone", "/*", f"!/{CASES}/"], cwd=wt)
+        run([*git, "checkout", "--quiet", "-b", branch, "main"], cwd=wt)
+        # Git's settings on the branch can name other hooks than on main.
+        require_hooks_off(wt, names)
+        run([*git, "apply", "--index", "-"], cwd=wt, input=case["patch"], text=False)
+        run([*git, *COMMIT, "-m", case["title"]], cwd=wt)
+        return wt, run([*git, "rev-parse", "HEAD"], cwd=wt).stdout.strip(), self.lens
 
     def review(self, case):
         """The case's record: the verdict and its result, or the error that kept the case from a valid verdict."""
@@ -247,6 +326,7 @@ def main(argv=None):
     parser.add_argument("--case", metavar="ID", help=f"review only the case in {CASES}/ID")
     args = parser.parse_args(argv)
     try:
+        leave_the_callers_repository()
         remote, repo = owned_repo(args.repo)
         logs = worktree_root(repo) / "logs"
         cases = load_cases(repo, args.case)
