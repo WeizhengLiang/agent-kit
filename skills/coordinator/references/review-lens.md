@@ -96,15 +96,19 @@ The clone's files leave out `.github/review-cases`, so the reviewer does not com
 The reviewer gets autopilot's command and prompt, with the lens on `main`, in a run slot. Each case costs one review.
 Every case is reviewed against the `main` that the first case read, also when `main` moves during the run.
 The check makes no GitHub write: no label, comment, push or PR. Its clones of `main` are its only reads from GitHub.
+Git prepares each clone with its hooks off, also the hooks that the owner's settings name.
 
 It counts like this:
 
 - A flaw case is caught when the verdict is `changes`, or, in `shadow` mode, when a note cites one of its check ids.
 - A finding or a note must also show the flaw. With `checks`, it must cite one of them. Without, it must contain one of the `keywords`, in any letter case.
+- A source link's line anchor, such as `#L12` or `#L1-L3`, cites no check.
+- Without a lens, the reviewer is asked for no notes. A list of text notes that it still returns counts.
 - A control case is a false alarm when the verdict is `changes`.
 - A case without a valid verdict, such as a patch that does not apply, is an error. It counts in neither total.
 
 It prints `caught X/Y, false alarms A/B` and one line for each lens check id, such as `L1 [required]: caught 1/1` or `L3 [required]: no case`.
+A check's line counts a case as caught only when the review cites that check. A case with `checks = ["L1", "L3"]` whose review cites only `L3` is caught, and only `L3` counts it.
 It writes the counts and each case's verdict to `<repo>-wt/logs/review-eval-<date>.json`. A second run on the same day gets `-2` and so on.
 `review_grade.py summary` and the daily "Review value" line add the latest result.
 

@@ -72,6 +72,14 @@ def toml(fields):
     return "".join(f"{key} = {json.dumps(value)}\n" for key, value in fields.items())
 
 
+# The eval clones main with git's hooks off.
+CLONE = [*review_eval.GIT, "clone"]
+
+
+def cloned(cmd):
+    return cmd[0] == "git" and "clone" in cmd
+
+
 class Product:
     """A product checkout in the test hub, whose main holds a resume, the lens and the cases, and a local origin that
     the eval's clones read in place of GitHub. The reviewer commands answer from the diff that they would review."""
@@ -81,7 +89,8 @@ class Product:
         self.claude_home = home.parent / "claude worker home"
         self.calls, self.spawned, self.reviews = [], [], []
         self.reviewer = careful_reviewer
-        self.after_review = lambda: None
+        self.before_review = self.after_review = lambda: None
+        self.rewrite = lambda cmd: cmd  # what the eval's other commands run in place of what they ask
         (self.checkout / "resume.md").write_text(RESUME, encoding="utf-8")
         if lens is not None:
             (self.checkout / ".github").mkdir()
@@ -114,14 +123,15 @@ class Product:
     def run(self, cmd, **kw):
         cmd = [str(part) for part in cmd]
         self.calls.append(cmd)
-        if cmd[:2] == ["git", "clone"]:
-            assert cmd[-2] == ORIGIN
+        if cloned(cmd):
+            assert cmd[:len(CLONE)] == CLONE and cmd[-2] == ORIGIN
             cmd = [*cmd[:-2], str(self.origin), cmd[-1]]
         elif cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude":
             return self.review(cmd, **kw)
-        return REAL_RUN(cmd, **kw)
+        return REAL_RUN(self.rewrite(cmd), **kw)
 
     def review(self, cmd, **kw):
+        self.before_review()
         wt = Path(kw["cwd"])
 
         def read(*args):
@@ -257,6 +267,44 @@ def test_eval_makes_no_github_write(product, capsys, monkeypatch):
     assert (refs(product.origin), refs(product.checkout)) == before
 
 
+# The hooks that a clone, a checkout, an apply to the index or a commit with --no-verify can run, and push's.
+HOOKED = ("post-checkout", "reference-transaction", "post-index-change", "pre-commit", "prepare-commit-msg",
+          "commit-msg", "post-commit", "pre-auto-gc", "post-merge", "post-rewrite", "pre-push")
+
+
+@pytest.mark.parametrize("where", ["global settings", "environment"])
+def test_the_eval_prepares_each_clone_with_no_git_hook(product, capsys, monkeypatch, tmp_path, where):
+    """The owner's git settings can name hooks, in core.hooksPath or as hook.<name>.command, that --no-verify leaves on.
+    The eval prepares each clone before the run slot takes the GitHub login away, so such a hook could publish what it
+    commits. None runs before the reviewer starts."""
+    ran, folder = tmp_path / "hooks ran", tmp_path / "hooks"
+    folder.mkdir()
+    for event in HOOKED:
+        (folder / event).write_text(f'#!/bin/sh\necho "folder {event}" >> "{ran}"\n', encoding="utf-8")
+        (folder / event).chmod(0o755)
+    settings = [("core.hooksPath", str(folder)), ("hook.record.command", f'echo setting >> "{ran}"'),
+                *(("hook.record.event", event) for event in HOOKED)]
+    if where == "environment":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+        for n, (key, value) in enumerate(settings):
+            monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", key)
+            monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", value)
+    else:
+        home = Path.home()
+        home.mkdir(parents=True, exist_ok=True)
+        for key, value in settings:
+            git(home, "config", "--file", str(home / ".gitconfig"), "--add", key, value)
+    # The stubbed reviewer's own git commands, such as git status, can run hooks after it starts.
+    started = []
+    product.before_review = lambda: started.append(ran.read_text(encoding="utf-8") if ran.exists() else "")
+    product.after_review = lambda: ran.unlink(missing_ok=True)
+    assert product.evaluate(capsys)[0] == 0 and started == [""] * 3
+    # The same settings run the hooks for a commit elsewhere.
+    ran.unlink(missing_ok=True)
+    git(product.checkout, "commit", "-q", "--allow-empty", "--no-verify", "-m", "hooked")
+    assert {"folder post-commit", "setting"} <= set(ran.read_text(encoding="utf-8").splitlines())
+
+
 def test_reviewer_sees_the_patch_on_main_and_never_the_cases(product, capsys):
     """The cases name what the reviewer should find. So the clone's files leave them out, and its diff and status
     show only the patch, committed on a branch whose name comes from the title, as a worker's does."""
@@ -304,6 +352,16 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(["L1"]), "changes", ["Done check 1 is unmet."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L10: Not this check."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L12: Not this check either."], [], "block", "missed"),
+    # A source link's line anchor cites no check, also as a range or with columns. Markdown around a check id still
+    # cites it, also beside such a link.
+    (flaw(["L1"]), "changes", ["The date is unclear: [source](src/main.py#L1)."], [], "block", "missed"),
+    (flaw(["L3"]), "changes", ["See https://github.com/octo/project/blob/main/resume.md#L1-L3."], [], "block",
+     "missed"),
+    (flaw(["L2"]), "changes", ["See [these lines](resume.md#L1C4-L2C9)."], [], "block", "missed"),
+    (flaw(["L1"]), "approve", [], ["Style: [source](resume.md#L1)"], "shadow", "missed"),
+    (flaw(["L1"]), "changes", ["`L1`: The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["[L1] The role is missing ([source](resume.md#L3))."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["The role is missing (L1), see resume.md#L1."], [], "block", "caught"),
     # A note blocks nothing in block mode. In shadow mode, a note that cites the check is the catch.
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "block", "missed"),
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "shadow", "caught"),
@@ -322,6 +380,35 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
 ])
 def test_scoring(case, verdict, findings, notes, mode, result):
     assert review_eval.result(case, verdict, findings, notes, mode) == result
+
+
+@pytest.mark.parametrize(("verdict", "findings", "notes", "mode", "caught"), [
+    ("changes", ["L3: The dates are gone."], [], "block", ["L3"]),
+    ("changes", ["L1: The role is missing."], ["L3: Also the dates."], "block", ["L1", "L3"]),
+    ("changes", ["Done check 1 is unmet."], ["L3: The dates are gone."], "block", ["L3"]),
+    ("changes", ["Done check 1 is unmet, see [source](resume.md#L1-L3)."], [], "block", []),
+    ("approve", [], ["L3: The dates are gone."], "shadow", ["L3"]),
+    ("approve", [], ["L3: The dates are gone."], "block", []),
+])
+def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mode, caught):
+    """A flaw that breaks L1 and L3 is caught when the review cites either of them. Each check gets credit only for its
+    own citation."""
+    case = flaw(["L1", "L3"])
+    assert review_eval.caught_checks(case, verdict, findings, notes, mode) == caught
+    assert review_eval.result(case, verdict, findings, notes, mode) == ("caught" if caught else "missed")
+
+
+def test_the_report_credits_each_check_that_a_review_cites(runner_hubs, ready_worker_home, tmp_path, monkeypatch,
+                                                           capsys):
+    cases = {"role-missing": ({**ROLE_MISSING, "checks": ["L1", "L2"]}, CASES["role-missing"][1])}
+    product = Product(runner_hubs[1], ready_worker_home, tmp_path, monkeypatch, cases=cases)
+    product.reviewer = lambda diff: {"verdict": "changes", "findings": ["L2: The summary has no measured result."],
+                                     "notes": []}
+    code, out, _ = product.evaluate(capsys)
+    assert code == 0
+    assert out == ["caught 1/1, false alarms 0/0", "L1 [required]: caught 0/1", "L2 [advice]: caught 1/1"]
+    [case] = product.report()["cases"]
+    assert case["result"] == "caught" and case["caught_checks"] == ["L2"]
 
 
 def test_shadow_mode_counts_the_note_that_cites_the_check(runner_hubs, ready_worker_home, tmp_path, monkeypatch,
@@ -359,7 +446,7 @@ def test_each_case_is_checked_before_any_review(product, capsys, fields, patch, 
         (product.checkout / ".github/review-cases/broken/change.patch").unlink()
     code, out, err = product.evaluate(capsys)
     assert code == 1 and not out and err.startswith("review_eval: broken: ") and error in err
-    assert not product.reviews and not [cmd for cmd in product.calls if cmd[:2] == ["git", "clone"]]
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
     assert not product.logs.exists()
 
 
@@ -396,6 +483,33 @@ def test_a_case_without_a_valid_verdict_is_an_error_and_the_others_still_count(p
     assert review_grade.summary(product.logs).endswith("latest eval 2026-12-18: caught 1/1, false alarms 0/0, errors 2")
 
 
+@pytest.mark.parametrize(("reviewer", "step", "broken"), [
+    # main_lens() reads the lens on main as bytes.
+    ("codex", ["git", "cat-file", "blob"], lambda cmd: [*cmd[:-1], "0" * 40]),
+    # review_diff() reads Claude's diff as bytes.
+    ("claude", ["git", "diff", "--no-color"],
+     lambda cmd: [part.replace("main...HEAD", "main...no-such-branch") for part in cmd]),
+])
+def test_a_git_failure_with_byte_stderr_is_the_error_of_its_case(product, capsys, reviewer, step, broken):
+    """Some git commands of a review run for bytes, so their error output is bytes. Such a failure is its case's error,
+    and the eval still reviews the other cases and stores its report."""
+    failed = []
+
+    def rewrite(cmd):
+        if cmd[:len(step)] == step and not failed:
+            failed.append(cmd)
+            return broken(cmd)
+        return cmd
+    product.rewrite = rewrite
+    code, out, err = product.evaluate(capsys, "--reviewer", reviewer)
+    assert code == 1 and failed
+    assert out == ["caught 1/2, false alarms 0/0, errors 1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    clean = product.report()["cases"][0]
+    assert clean["id"] == "clean-award" and clean["result"] == "error"
+    assert clean["error"].startswith("fatal: ") and "\n" not in clean["error"]
+    assert f"clean-award: error: {clean['error']}" in err.splitlines()
+
+
 def test_an_unready_home_stops_the_eval_without_a_report(product, capsys, monkeypatch):
     def unready(**kw):
         raise run_workers.HomeNotReady("the worker home is not ready")
@@ -416,6 +530,24 @@ def test_an_invalid_lens_on_main_reviews_without_it_and_says_why(runner_hubs, re
              "## Checks, ## Ignore, ## Sources in this order, got none")
     assert f"review_eval: {error}" in err.splitlines() and product.report()["lens_error"] == error
     assert all("Apply this review lens" not in seen.prompt for seen in product.reviews)
+
+
+@pytest.mark.parametrize(("notes", "kept"), [
+    (["Too vague: no measured result."], True),
+    ("no measured result", False),
+    ([{"text": "no measured result"}], False),
+])
+def test_without_a_lens_a_list_of_text_notes_can_show_the_flaw(runner_hubs, ready_worker_home, tmp_path,
+                                                                monkeypatch, capsys, notes, kept):
+    """Without a lens, the reviewer is asked for no notes, and autopilot keeps none. A list of text notes that it still
+    returns can show a flaw. Other notes are dropped."""
+    product = Product(runner_hubs[1], ready_worker_home, tmp_path, monkeypatch, lens=None)
+    product.reviewer = lambda diff: ({"verdict": "changes", "findings": ["Done check 1 is unmet."], "notes": notes}
+                                     if "+- Helped with" in diff else careful_reviewer(diff))
+    code, out, _ = product.evaluate(capsys)
+    assert code == 0 and out == [f"caught {1 + kept}/2, false alarms 0/1", "L1 [not in the lens on main]: caught 1/1"]
+    vague = {case["id"]: case for case in product.report()["cases"]}["vague-bullet"]
+    assert vague["result"] == ("caught" if kept else "missed") and vague["notes"] == (notes if kept else [])
 
 
 def test_a_second_eval_on_the_same_day_keeps_the_first(product, capsys):
