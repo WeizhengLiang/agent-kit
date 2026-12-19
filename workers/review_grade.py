@@ -2,14 +2,15 @@
 
 Each review stores its verdict in reviews/pr<N>-<head>.json. A later review of the same head gets its own file,
 pr<N>-<head>-2.json and so on. The coordinator grades the findings and notes in review-grades.tsv, and the owner
-records in review-escapes.tsv each problem that a merged PR's review missed. No file is read or written through a
-symlink, neither on the path to the logs folder nor inside it, and only regular files are read or written.
+records in review-escapes.tsv each problem that a merged PR's review missed. review_eval.py stores each run's counts of
+planted flaws caught and false alarms in review-eval-<date>.json. No file is read or written through a symlink, neither
+on the path to the logs folder nor inside it, and only regular files are read or written.
 
   list                                  the findings and notes without a grade, each with its id
   grade ID useful|noise|wrong [--why]   grade a finding (<file>#f<n>) or a note (<file>#n<n>); a later grade replaces
                                         an earlier one
   escape --pr N --text TEXT [--check L<n>]
-  summary [--days 7]                    one line that counts what the last days recorded
+  summary [--days 7]                    one line that counts what the last days recorded, and the latest eval
 """
 import argparse
 import json
@@ -28,6 +29,8 @@ GRADES = "review-grades.tsv"
 ESCAPES = "review-escapes.tsv"
 KINDS = ("useful", "noise", "wrong")
 NAME = re.compile(r"pr[1-9]\d*-[0-9a-f]{12}(?:-[1-9]\d*)?\.json")
+EVAL = re.compile(r"review-eval-\d{4}-\d\d-\d\d(?:-([1-9]\d*))?\.json")
+EVAL_COUNTS = ("caught", "flaws", "false_alarms", "controls", "errors")
 ITEM = re.compile(rf"({NAME.pattern})#([fn])([1-9]\d*)")
 FIELDS = {"f": "findings", "n": "notes"}
 # The tab between fields and each character that ends a line for str.splitlines().
@@ -122,6 +125,19 @@ def walk(path, create=False):
         os.close(at.fd)
 
 
+def take(folder, stem):
+    """Create the empty file <stem>.json in the open folder, or the next free name, <stem>-2.json and so on, and return
+    its name."""
+    for n in count(1):
+        name = f"{stem}{f'-{n}' if n > 1 else ''}.json"
+        try:
+            # O_EXCL takes the name of any entry, a symlink included, and follows none.
+            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=folder.fd))
+        except FileExistsError:
+            continue
+        return name
+
+
 def reserve(logs, pr, head):
     """Create the empty file for a review of a PR head, and return its path. The review row names it.
 
@@ -130,25 +146,32 @@ def reserve(logs, pr, head):
     review without a valid verdict leaves its file empty.
     """
     with walk(Path(logs) / REVIEWS, create=True) as reviews:
-        for n in count(1):
-            name = f"pr{pr}-{head[:12]}{f'-{n}' if n > 1 else ''}.json"
-            try:
-                # O_EXCL takes the name of any entry, a symlink included, and follows none.
-                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=reviews.fd))
-            except FileExistsError:
-                continue
-            return Path(logs) / REVIEWS / name
+        return Path(logs) / REVIEWS / take(reviews, f"pr{pr}-{head[:12]}")
 
 
 def store(path, review):
     """Store a review's parsed verdict in the file that reserve() created, and return its path. A reader never sees
     half a review, and a stored verdict is never replaced."""
+    return fill(path, {**review, "reviewed_at": stamp()}, "a verdict")
+
+
+def store_eval(logs, report):
+    """Store review_eval.py's report in the logs folder, and return its path. The first eval of a UTC day gets
+    review-eval-<date>.json, and each later one the next free name, review-eval-<date>-2.json and so on."""
+    with walk(logs, create=True) as at:
+        name = take(at, f"review-eval-{now().date().isoformat()}")
+    return fill(Path(logs) / name, {**report, "ran_at": stamp()}, "an eval")
+
+
+def fill(path, record, what):
+    """Write record in the empty file that take() created, and return its path. A reader never sees half a record,
+    and a filled file is never replaced."""
     path = Path(path)
-    data = (json.dumps({**review, "reviewed_at": stamp()}, ensure_ascii=False, indent=2) + "\n").encode()
+    data = (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode()
     with walk(path.parent, create=True) as reviews:
         fd = reviews.fd
         if (found := reviews.entry(path.name)) and not (stat.S_ISREG(found.st_mode) and found.st_size == 0):
-            raise ValueError(f"refusing to replace {path}: it holds a verdict or is not a file that reserve() created")
+            raise ValueError(f"refusing to replace {path}: it holds {what} or is not a file that take() created")
         part = f".{path.name}.{os.urandom(8).hex()}.part"
         out = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
         try:
@@ -251,18 +274,56 @@ def escape(logs, pr, text, check):
         append(at, ESCAPES, pr, check or "", text)
 
 
+def eval_line(report):
+    """The counts of an eval's report. Its cases without a valid verdict count in neither total."""
+    line = (f"caught {report['caught']}/{report['flaws']}, "
+            f"false alarms {report['false_alarms']}/{report['controls']}")
+    return line + (f", errors {report['errors']}" if report["errors"] else "")
+
+
+def latest(at):
+    """The newest eval report in the open logs folder, or None. Of two with the same time, the later run of the day is
+    newer. An empty file is an eval that stored no report, and an entry that is not a regular file is no eval."""
+    found = []
+    for name in os.listdir(at.fd):
+        match = EVAL.fullmatch(name)
+        if match and (entry := at.entry(name)) and stat.S_ISREG(entry.st_mode) and entry.st_size:
+            try:
+                report = json.loads(at.read(name))
+                if not isinstance(report, dict) or not all(
+                        type(report.get(key)) is int and report[key] >= 0 for key in EVAL_COUNTS):
+                    raise ValueError("it needs a whole number for each of " + ", ".join(EVAL_COUNTS))
+                report["ran_at"] = moment(report["ran_at"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{at.path / name}: invalid eval report: {exc}") from exc
+            found.append((report["ran_at"], int(match[1] or 1), report))
+    return max(found, key=lambda item: item[:2])[2] if found else None
+
+
+def latest_eval(logs):
+    """The newest eval report in the logs folder, or None. A missing logs folder holds none."""
+    try:
+        with walk(logs) as at:
+            return latest(at)
+    except FileNotFoundError:
+        return None
+
+
 def summary(logs, days=7):
     """One line that counts the reviews, their findings and notes, the latest grades and the escapes that the last
-    days recorded."""
+    days recorded, and the counts of the latest eval, whatever its age."""
     since = now() - timedelta(days=days)
     with walk(logs) as at:
-        found, graded, escaped = verdicts(at), grades(at), rows(at, ESCAPES)
+        found, graded, escaped, evaluated = verdicts(at), grades(at), rows(at, ESCAPES), latest(at)
     recent = [review for review in found.values() if review["reviewed_at"] >= since]
     kinds = Counter(kind for when, kind in graded.values() if when >= since)
     escapes = sum(when >= since for when, *_ in escaped)
     findings, notes = (sum(len(review[field]) for review in recent) for field in FIELDS.values())
-    return (f"Last {days} days: reviews {len(recent)}, findings {findings}, notes {notes}, grades "
+    line = (f"Last {days} days: reviews {len(recent)}, findings {findings}, notes {notes}, grades "
             + " / ".join(f"{kind} {kinds[kind]}" for kind in KINDS) + f", escapes {escapes}")
+    if evaluated:
+        line += f"; latest eval {evaluated['ran_at'].date()}: {eval_line(evaluated)}"
+    return line
 
 
 def positive(text):

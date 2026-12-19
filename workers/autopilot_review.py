@@ -1,4 +1,4 @@
-"""Review a PR head with Codex or Claude, and parse the verdict."""
+"""Review a PR head with Codex or Claude, and parse the verdict. review_eval.py runs the same review on its cases."""
 import json
 import re
 import subprocess
@@ -161,72 +161,95 @@ def codex_review_cmd(instruction, result):
             "-o", str(result)]
 
 
-class ReviewStep:
-    def review_lens(self, wt):
-        """The lens with checks on the review clone's main, or None to review as without a lens.
+def main_lens(wt, invalid):
+    """The lens with checks on the review clone's main, or None to review as without a lens.
 
-        The PR head cannot change the lens that reviews it: checkout() verified that the clone's main is main's tip.
-        An invalid lens does not stop the review, which runs without it. A Git failure does stop it: git cat-file fails
-        alike for a missing path and an unreadable object, so only an empty ls-tree means that main has no lens.
-        """
-        listed = run(["git", "ls-tree", "main", "--", review_lens.PATH], cwd=wt).stdout
-        if not listed:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
-            return None
-        _, kind, oid = listed.partition("\t")[0].split()
+    The reviewed head cannot change the lens that reviews it: the clone's main is main's tip, which autopilot's checkout
+    verified. An invalid lens does not stop the review, which runs without it: invalid(why) reports it. A Git failure
+    does stop it: git cat-file fails alike for a missing path and an unreadable object, so only an empty ls-tree means
+    that main has no lens.
+    """
+    listed = run(["git", "ls-tree", "main", "--", review_lens.PATH], cwd=wt).stdout
+    if not listed:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
+        return None
+    _, kind, oid = listed.partition("\t")[0].split()
+    try:
+        if kind != "blob":
+            raise ValueError(f"it is a {kind}, not a file")
+        lens = review_lens.parse_lens(run(["git", "cat-file", "blob", oid], cwd=wt, text=False).stdout.decode())
+    except ValueError as exc:
+        invalid(f"reviewing without the invalid {review_lens.PATH} on main: {exc}")
+        return None
+    return lens if lens.checks else None
+
+
+def run_review(wt, scratch, reviewer, repo, head, issue, lens, *, ready=None, invalid=None, out=None):
+    """Review the diff from main to head in the clone wt against the issue and the lens, and return the parsed verdict.
+
+    The reviewer runs under its worker home in a run slot, with the empty GitHub settings folder scratch/gh. repo is the
+    source checkout. ready() runs once the reviewer has its slot and both folders passed their checks. invalid() runs
+    once the slot is free, when the reviewer fails or returns an invalid verdict, and then the error goes on. The
+    reviewer's raw output goes to out, by default stdout.
+    """
+    schema = json.dumps(LENS_VERDICT_SCHEMA if lens else VERDICT_SCHEMA)
+    prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
+              f"Return a verdict matching this JSON schema: {schema}. "
+              "Request changes for unmet requirements.\n\n"
+              f"{lens_prompt(lens) if lens else ''}"
+              f"Issue #{issue['number']}: {issue['title']}\n{issue['body']}")
+    if reviewer == "claude":
+        diff = review_diff(wt)
+        # The PR's checkout must not supply settings or hooks, so load only the worker home's.
+        cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+               "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
+               "--json-schema", schema]
+        input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
+    else:
+        instruction = wt / ".git" / "autopilot-review-instructions.txt"
+        instruction.write_text(prompt + "\nIn the native Codex review format, put the verdict JSON "
+                               "alone in overall_explanation.", encoding="utf-8")
+        result = scratch / "verdict.json"
+        cmd = codex_review_cmd(instruction, result)
+        input_args = {"stdin": subprocess.DEVNULL}
+    with ExitStack() as slot:
+        # The home can change while the review waits for a slot.
+        fds, env = slot.enter_context(launcher.run_slot(scratch / "gh", reviewer))
+        # The coordinator fetches in the review's checkout and in the source checkout.
+        launcher.ENGINES[reviewer].folder_ready(wt, Path(repo))
+        if ready:
+            ready()
         try:
-            if kind != "blob":
-                raise ValueError(f"it is a {kind}, not a file")
-            lens = review_lens.parse_lens(run(["git", "cat-file", "blob", oid], cwd=wt, text=False).stdout.decode())
-        except ValueError as exc:
-            self.record("lens", f"reviewing without the invalid {review_lens.PATH} on main: {exc}")
-            return None
-        return lens if lens.checks else None
+            try:
+                completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
+            finally:
+                # Free the slot and then the run's temp folder when the reviewer exits. Recording an invalid
+                # verdict makes GitHub requests, and other hubs share the slots.
+                slot.close()
+            raw = completed.stdout if reviewer == "claude" else result.read_text(encoding="utf-8")
+            print(raw, file=out, flush=True)
+            return parse_review(raw, reviewer, lens)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if invalid:
+                invalid()
+            raise
 
+
+class ReviewStep:
     def review(self, wt, scratch):
-        head = self.pr["headRefOid"]
-        lens = self.review_lens(wt)
-        schema = json.dumps(LENS_VERDICT_SCHEMA if lens else VERDICT_SCHEMA)
-        prompt = (f"Review the diff from main to {head} against the Done check in this issue. "
-                  f"Return a verdict matching this JSON schema: {schema}. "
-                  "Request changes for unmet requirements.\n\n"
-                  f"{lens_prompt(lens) if lens else ''}"
-                  f"Issue #{self.issue['number']}: {self.issue['title']}\n{self.issue['body']}")
-        if self.reviewer == "claude":
-            diff = review_diff(wt)
-            # The PR's checkout must not supply settings or hooks, so load only the worker home's.
-            cmd = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
-                   "--setting-sources", "user", "--tools", "Read,Grep,Glob", "--output-format", "json",
-                   "--json-schema", schema]
-            input_args = {"input": f"{prompt}\n\nDiff:\n{diff}"}
-        else:
-            instruction = wt / ".git" / "autopilot-review-instructions.txt"
-            instruction.write_text(prompt + "\nIn the native Codex review format, put the verdict JSON "
-                                   "alone in overall_explanation.", encoding="utf-8")
-            result = scratch / "verdict.json"
-            cmd = codex_review_cmd(instruction, result)
-            input_args = {"stdin": subprocess.DEVNULL}
-        with ExitStack() as slot:
-            # The home and the PR can change while the review waits for a slot.
-            fds, env = slot.enter_context(launcher.run_slot(scratch / "gh", self.reviewer))
-            # The coordinator fetches in the review's checkout and in the source checkout.
-            launcher.ENGINES[self.reviewer].folder_ready(wt, Path(self.repo))
+        lens = main_lens(wt, lambda why: self.record("lens", why))
+
+        def ready():
+            # The PR can change while the review waits for a slot.
             _, current = self.live()
             if INVALID_REVIEW_LABELS[-1] in tags(current):
                 raise Stale("two invalid reviews already recorded")
-            try:
-                try:
-                    completed = run(cmd, cwd=wt, env=env, timeout=launcher.TIMEOUT_S, pass_fds=fds, **input_args)
-                finally:
-                    # Free the slot and then the run's temp folder when the reviewer exits. Recording an invalid
-                    # verdict makes GitHub requests, and other hubs share the slots.
-                    slot.close()
-                raw = completed.stdout if self.reviewer == "claude" else result.read_text(encoding="utf-8")
-                print(raw, flush=True)
-                verdict = parse_review(raw, self.reviewer, lens)
-            except (OSError, subprocess.SubprocessError, ValueError):
-                if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
-                    self.escalate(INVALID_REVIEW_LABELS)
-                raise
+
+        def invalid():
+            if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:
+                self.escalate(INVALID_REVIEW_LABELS)
+
+        verdict = run_review(wt, scratch, self.reviewer, self.repo, self.pr["headRefOid"], self.issue, lens,
+                             ready=ready, invalid=invalid)
         self.keep(verdict, lens)
         if lens and verdict["notes"]:
             self.record("notes", " | ".join(verdict["notes"]))

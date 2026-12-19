@@ -16,6 +16,21 @@ import review_grade
 import run_workers as launcher
 
 
+def clone_main(repo, wt, engines, git=("git",)):
+    """Clone origin's main into wt, with main checked out and no files yet, for a review and the engines' runs in it.
+
+    A private clone gives the reviewer a local main at main's tip, independent of the owner's checkout and any worktree
+    already using the reviewed branch. A later fetch reads the clone's settings while main is checked out, so an
+    includeIf "onbranch:main" can name a store that the review's and the fix's checks, on the reviewed branch, do not
+    see. So each engine checks the clone now. git is the command that runs Git: review_eval.py's turns hooks off.
+    """
+    origin = run([*git, "remote", "get-url", "origin"], cwd=repo).stdout.strip()
+    run([*git, "clone", "--quiet", "--no-checkout", "--reference-if-able", repo,
+         "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=repo)
+    for engine in dict.fromkeys(engines):
+        launcher.ENGINES[engine].folder_ready(wt)
+
+
 @dataclass
 class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     repo: str
@@ -124,15 +139,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         """Check out the PR head in a clone of main. Main must still be at the tip that the job read before it
         prepared the checkout: a move of main, such as one that makes the PR conflict, can change the action."""
         branch = self.pr["headRefName"]
-        # A private clone gives the reviewer a local main at main's tip, independent
-        # of the owner's checkout and any worktree already using the PR branch.
-        origin = run(["git", "remote", "get-url", "origin"], cwd=self.repo).stdout.strip()
-        run(["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", self.repo,
-             "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=self.repo)
-        # The fetch reads the clone's settings while main is checked out, so an includeIf "onbranch:main" can name a
-        # store that the review's and the fix's checks, on the PR branch, do not see. Check for each engine of the job.
-        for engine in dict.fromkeys((self.reviewer, self.engine)):
-            launcher.ENGINES[engine].folder_ready(wt)
+        clone_main(self.repo, wt, (self.reviewer, self.engine))
         run(["git", "fetch", "--quiet", "origin", f"refs/pull/{self.pr['number']}/head"], cwd=wt)
         head, main = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
         if head != self.pr["headRefOid"]:

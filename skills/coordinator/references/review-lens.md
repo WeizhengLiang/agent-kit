@@ -66,6 +66,57 @@ So give the folder's real path: the tool refuses a symlink anywhere on it, as on
    Grade the lens notes of those reviews first. Most of them should be `useful`.
    Sharpen or drop a check whose notes are `noise` or `wrong`. An escape that names a check shows that the reviewer missed it. Sharpen that check.
    Report the counts to the owner with the request.
+5. `summary` also shows the latest planted-flaw check, whatever its age. See the next section.
+
+## Check what the reviewer catches
+
+A product repository keeps changes with planted flaws, and clean changes as controls, in `.github/review-cases/<id>/`. Each case has two files:
+
+- `case.toml`: `title`, `issue` (the issue body that the reviewer gets), `expect` (`"changes"` for a flaw, `"approve"` for a control), `checks` (the lens check ids that the flaw breaks, such as `["L1"]`, or `[]`) and optional `keywords`.
+- `change.patch`: the change. Make it on a branch of `main` with `git diff main > change.patch`. `git apply` must apply it to `main`.
+
+A flaw case without check ids needs `keywords`. A control case has `checks = []` and no keywords.
+
+Write the cases like this:
+
+- Synthetic data only. No personal data, real resumes or recordings, also when the repository is private.
+- At least one case for each `[required]` check.
+- One or two clean control cases.
+- A new case for each recorded escape.
+
+Run the check from the hub:
+
+```sh
+python3 "$kit/workers/review_eval.py" --repo "$checkout" [--reviewer codex|claude] [--case ID]
+```
+
+It reads the cases from the checkout's files, so a new case can run before it merges. It reads every case, with its patch, before the first review.
+For each case, it clones `main` as autopilot's review does, applies the patch, and commits it on a local branch.
+The clone's files leave out `.github/review-cases`, so the reviewer does not come across the expected answers. Git in the clone can still show them from `main`.
+The reviewer gets autopilot's command and prompt, with the lens on `main`, in a run slot. Each case costs one review.
+Every case is reviewed against the `main` that the first case read, also when `main` moves during the run.
+The check makes no GitHub write: no label, comment, push or PR. Its clones of `main` are its only reads from GitHub.
+Git prepares each clone with its hooks off, also each hook that the owner's settings name for the checkout or the clone: Git 2.54 turns such a hook off only by its name.
+A hook that the settings name only while a clone is made could have run, so that case is an error.
+The check ignores a repository that the environment names, such as `GIT_DIR` in a Git hook.
+
+It counts like this:
+
+- A flaw case is caught when the verdict is `changes`, or, in `shadow` mode, when a note cites one of its check ids.
+- A finding or a note must also show the flaw. With `checks`, it must cite one of them. Without, it must contain one of the `keywords`, in any letter case.
+- A source link's line anchor, such as `#L12` or `#L1-L3`, cites no check.
+- Without a lens, the reviewer is asked for no notes. A list of text notes that it still returns counts. A finding can then be an object: its texts count, and its field names do not.
+- A control case is a false alarm when the verdict is `changes`.
+- A case without a valid verdict, such as a patch that does not apply, is an error. It counts in neither total.
+
+It prints `caught X/Y, false alarms A/B` and one line for each lens check id, such as `L1 [required]: caught 1/1` or `L3 [required]: no case`.
+A check's line counts a case as caught only when the review cites that check. A case with `checks = ["L1", "L3"]` whose review cites only `L3` is caught, and only `L3` counts it.
+It writes the counts and each case's verdict to `<repo>-wt/logs/review-eval-<date>.json`. A second run on the same day gets `-2` and so on.
+`review_grade.py summary` and the daily "Review value" line add the latest result.
+
+Run it after each change to the lens, to the reviewer model, or to the kit's review code.
+A missed flaw shows a check that the reviewer does not apply. Sharpen it.
+A false alarm shows a check that makes noise. Sharpen or drop it.
 
 ## What the reviewer does with it
 

@@ -47,6 +47,20 @@ def test_home_lost_preparing_review_stops_before_reviewer(world, ready_worker_ho
 
 
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
+def test_review_runs_the_reviewer_through_the_function_that_review_eval_shares(world, monkeypatch, reviewer):
+    """review_eval.py measures this reviewer, so both call run_review. Autopilot adds its checks of the live PR."""
+    calls = []
+
+    def run_review(wt, scratch, *args, ready=None, invalid=None, out=None):
+        calls.append((*args[:3], args[3]["number"], ready is not None, invalid is not None))
+        return real(wt, scratch, *args, ready=ready, invalid=invalid, out=out)
+    real = autopilot_review.run_review
+    monkeypatch.setattr(autopilot_review, "run_review", run_review)
+    assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
+    assert calls == [(reviewer, str(world.repo), HEAD, 1, True, True)]
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
 def test_review_to_merge_on_reviewed_head(world, reviewer):
     rc = world.execute("--reviewer", reviewer)
     assert rc == 0 and world.has("gh", "pr", "merge")
