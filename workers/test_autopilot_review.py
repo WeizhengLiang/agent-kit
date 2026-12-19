@@ -11,6 +11,7 @@ import pytest
 
 import autopilot as ap
 import autopilot_review
+import review_grade
 import review_lens
 import run_workers
 import setup_claude_home
@@ -860,3 +861,127 @@ def test_native_codex_comments_reach_a_fix_and_notes_never_do(world, monkeypatch
     fix_prompt = world.prompts[-1]
     assert "Missing a result" in fix_prompt and "Add the page title" in fix_prompt
     assert "Consider a summary line" not in fix_prompt
+
+
+def stored_reviews(world):
+    folder = world.repo.parent / "project-wt/logs/reviews"
+    return {path.name: json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*")}
+
+
+def stored_review(world):
+    """The one stored review, without its time. The review row names it."""
+    [(name, stored)] = stored_reviews(world).items()
+    assert name == f"pr20-{HEAD[:12]}.json"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", stored.pop("reviewed_at"))
+    [row] = lens_rows(world, "review")
+    assert row[1] == "pr#20" and row[4] == str(world.repo.parent / "project-wt/logs/reviews" / name)
+    return stored
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+@pytest.mark.parametrize(("verdict", "stored_findings"), [
+    ({"verdict": "approve", "findings": [], "notes": ["Without a lens, no one reads this."]}, []),
+    ({"verdict": "changes", "findings": [{"message": "Done check 1 is unmet."}], "notes": "not a list"},
+     [{"message": "Done check 1 is unmet."}]),
+], ids=["approve", "changes"])
+def test_each_review_stores_its_verdict_beside_the_audit_log(world, monkeypatch, reviewer, verdict, stored_findings):
+    """Without a lens on main, the stored review has no lens mode, no check ids and no notes."""
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = verdict
+    assert world.execute("--reviewer", reviewer) == 0
+    assert world.has("gh", "pr", "merge") == (verdict["verdict"] == "approve")
+    assert stored_review(world) == {
+        "repository": "octo/project", "pr": 20, "issue": 1, "head": HEAD, "reviewer": reviewer,
+        "verdict": verdict["verdict"], "findings": stored_findings, "notes": [], "lens_mode": None, "lens_checks": []}
+
+
+@pytest.mark.parametrize("lens", [LENS, SHADOW_LENS], ids=["block", "shadow"])
+def test_a_lens_review_stores_the_lens_mode_its_check_ids_and_the_notes(world, monkeypatch, tmp_path, lens):
+    """The stored verdict is the one that the lens made stricter: the approval with a finding requests changes."""
+    lens_on_main(world, monkeypatch, tmp_path, lens)
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = {"verdict": "approve", "findings": ["L1: The role is missing."],
+                     "notes": ["L2: Consider a verb.", "L2: Also page two."]}
+    assert world.execute() == 0 and not world.has("gh", "pr", "merge")
+    assert stored_review(world) == {
+        "repository": "octo/project", "pr": 20, "issue": 1, "head": HEAD, "reviewer": "codex", "verdict": "changes",
+        "findings": ["L1: The role is missing."], "notes": ["L2: Consider a verb.", "L2: Also page two."],
+        "lens_mode": parse_lens(lens).mode, "lens_checks": ["L1", "L2"]}
+    # The fix round and the notes row read the same verdict as before reviews were stored.
+    [fix] = lens_rows(world, "fix")
+    assert fix[3] == "Review requested changes: " + json.dumps(["L1: The role is missing."])
+    [notes] = lens_rows(world, "notes")
+    assert notes[3] == "L2: Consider a verb. | L2: Also page two."
+
+
+@pytest.mark.parametrize("reviewer", ["claude", "codex"])
+def test_an_invalid_review_leaves_its_own_file_empty(world, reviewer):
+    """Each review row names a file of its own, which a valid verdict would have filled."""
+    world.verdict = {"verdict": "approve"}  # missing required findings
+    assert world.execute("--reviewer", reviewer) == 0
+    assert "autopilot-invalid-review-2" in ap.tags(world.prs[0])
+    folder = world.repo.parent / "project-wt/logs/reviews"
+    names = [f"pr20-{HEAD[:12]}.json", f"pr20-{HEAD[:12]}-2.json"]
+    assert [row[4] for row in lens_rows(world, "review")] == [str(folder / name) for name in names]
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == dict.fromkeys(names, b"")
+    assert not review_grade.stored(folder.parent)
+    assert [row[3] for row in lens_rows(world, "failure")] == ["invalid reviewer findings"] * 2
+
+
+def test_a_later_review_of_the_same_head_keeps_the_earlier_verdict_and_its_grades(world, monkeypatch):
+    """Review of PR #131: a failed fix or a restarted run reviews the same head again. The later verdict gets a file of
+    its own, so the earlier verdict stays, and the grade of its finding never covers the later finding."""
+    fix_ends_the_run(world, monkeypatch)
+    logs = world.repo.parent / "project-wt/logs"
+    logs.mkdir(parents=True)
+    earlier = review_grade.store(review_grade.reserve(logs, 20, HEAD), {
+        "repository": "octo/project", "pr": 20, "issue": 1, "head": HEAD, "reviewer": "codex", "verdict": "changes",
+        "findings": ["Done check 1 is unmet."], "notes": [], "lens_mode": None, "lens_checks": []})
+    assert review_grade.main(["--logs", str(logs), "grade", f"{earlier.name}#f1", "useful"]) == 0
+    kept = earlier.read_bytes()
+    world.verdict = {"verdict": "changes", "findings": ["Done check 2 is unmet."]}
+    assert world.execute() == 0
+    later = logs / "reviews" / f"pr20-{HEAD[:12]}-2.json"
+    [row] = lens_rows(world, "review")
+    assert row[4] == str(later) and earlier.read_bytes() == kept
+    assert json.loads(later.read_text(encoding="utf-8"))["findings"] == ["Done check 2 is unmet."]
+    assert list(review_grade.ungraded(logs)) == [(f"{later.name}#f1", "Done check 2 is unmet.")]
+
+
+@pytest.mark.parametrize("verdict", ["approve", "changes"])
+@pytest.mark.parametrize("fault", ["file", "symlink", "permission", "store"])
+def test_a_verdict_that_cannot_be_kept_still_applies(world, monkeypatch, tmp_path, verdict, fault):
+    """Review of PR #131: a reviews/ folder that refused the verdict failed the item, so the approved merge or the
+    requested fix never started, and each later poll paid for the review again. A failure row reports it instead.
+    A read-only folder does not refuse a runner with root's privileges, so reserve() raises the refusal itself."""
+    fix_ends_the_run(world, monkeypatch)
+    logs = world.repo.parent / "project-wt/logs"
+    logs.mkdir(parents=True)
+    folder, outside = logs / "reviews", tmp_path / "outside"
+    outside.mkdir()
+    if fault == "file":
+        folder.write_text("not a folder\n", encoding="utf-8")
+    elif fault == "symlink":
+        folder.symlink_to(outside, target_is_directory=True)
+    elif fault == "permission":
+        def reserve(logs, pr, head):
+            raise PermissionError(13, "Permission denied", str(folder))
+        monkeypatch.setattr(review_grade, "reserve", reserve)
+    else:
+        def store(path, review):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(review_grade, "store", store)
+    world.verdict = {"verdict": verdict, "findings": [] if verdict == "approve" else ["Done check 1 is unmet."]}
+    assert world.execute() == 0
+    assert world.has("gh", "pr", "merge") == (verdict == "approve")
+    assert [row[3] for row in lens_rows(world, "fix")] == (
+        [] if verdict == "approve" else ["Review requested changes: " + json.dumps(["Done check 1 is unmet."])])
+    [review] = lens_rows(world, "review")  # the next poll does not pay for it again
+    [failure] = lens_rows(world, "failure")
+    assert failure[1] == "pr#20" and "review_grade.py cannot grade this review" in failure[3]
+    if fault == "store":
+        reserved = folder / f"pr20-{HEAD[:12]}.json"
+        assert review[4] == failure[4] == str(reserved) and reserved.read_bytes() == b""
+    else:
+        assert review[4] == world.prs[0]["url"] and failure[4] == str(folder)
+    assert not list(outside.iterdir())

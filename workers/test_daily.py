@@ -1,6 +1,7 @@
 """The scheduled and on-demand production paths use only temporary hubs."""
 
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from test_new_hub import runner_hubs
+from test_review_grade import deadline
 
 
 def test_launchagent_install_and_uninstall(runner_hubs, monkeypatch, tmp_path, capsys):
@@ -107,3 +109,64 @@ def test_daily_reports_an_unusable_kit_checkout(runner_hubs, monkeypatch):
     assert daily.main(["--hub", str(owner)]) == 1
     report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
     assert "missing clone" in report and "autopilot" in report
+
+
+UNAVAILABLE = {"invalid": f"pr4-{'b' * 12}.json: invalid stored review", "symlink": "refusing to follow the symlink",
+               "fifo": "review-grades.tsv is not a regular file"}
+
+
+@pytest.mark.parametrize("project_logs", ["missing", "escapes-only", "unfilled", *UNAVAILABLE])
+def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypatch, deadline, project_logs):
+    """An unfilled file is a review without a valid verdict, so it is no review. Review of PR #131: a project's logs
+    symlink to the kit's logs counted the kit's reviews twice, and a FIFO in a logs folder blocked the report. Each
+    makes that folder's line unavailable, and the report still comes."""
+    import daily
+    import review_grade
+    owner, project = runner_hubs
+    logs, other = owner / "agent-kit-wt/logs", project / "project-wt/logs"
+    logs.mkdir(parents=True)
+    review_grade.store(review_grade.reserve(logs, 7, "a" * 40), {
+        "repository": "team/agent-kit", "pr": 7, "issue": 3, "head": "a" * 40, "reviewer": "codex",
+        "verdict": "changes", "findings": ["Done check 1 is unmet."], "notes": ["L1: Consider a verb."],
+        "lens_mode": "shadow", "lens_checks": ["L1"]})
+    assert review_grade.main(["--logs", str(logs), "grade", f"pr7-{'a' * 12}.json#f1", "useful"]) == 0
+    assert review_grade.main(["--logs", str(logs), "escape", "--pr", "7", "--text", "Missed a typo."]) == 0
+    if project_logs == "symlink":
+        other.parent.mkdir(exist_ok=True)
+        other.symlink_to(logs, target_is_directory=True)
+    elif project_logs != "missing":
+        other.mkdir(parents=True)
+        assert review_grade.main(["--logs", str(other), "escape", "--pr", "4", "--text", "Missed."]) == 0
+    if project_logs == "unfilled":
+        review_grade.reserve(other, 4, "b" * 40)
+    if project_logs == "invalid":
+        (other / "reviews").mkdir()
+        (other / "reviews" / f"pr4-{'b' * 12}.json").write_text("{", encoding="utf-8")
+    if project_logs == "fifo":
+        review_grade.store(review_grade.reserve(other, 4, "b" * 40), {
+            "repository": "team/project", "pr": 4, "issue": 2, "head": "b" * 40, "reviewer": "codex",
+            "verdict": "approve", "findings": [], "notes": [], "lens_mode": None, "lens_checks": []})
+        os.mkfifo(other / "review-grades.tsv")
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args:
+            return real_run(cmd, **kw)
+        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == (project_logs in UNAVAILABLE)
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    section = report.split("\n## Review value\n\n", 1)[1].split("\n\n", 1)[0]
+    assert section.splitlines() == [
+        f"- {logs} · Last 7 days: reviews 1, findings 1, notes 1, grades useful 1 / noise 0 / wrong 0, escapes 1",
+        f"- {other} · " + ("Unavailable." if project_logs in UNAVAILABLE else "No reviews."),
+    ]
+    failures = report.split("\n## Check failures\n\n", 1)[1].split("\n\n", 1)[0]
+    if project_logs in UNAVAILABLE:
+        [failure] = failures.splitlines()
+        assert failure.startswith(f"- {other}: ") and UNAVAILABLE[project_logs] in failure
+    else:
+        assert failures == "None."

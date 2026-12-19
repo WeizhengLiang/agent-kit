@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
@@ -11,6 +12,7 @@ from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, 
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
+import review_grade
 import run_workers as launcher
 
 
@@ -33,13 +35,29 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
     main: str = ""  # main's tip, read from origin before the job prepared its checkout. It must stay there.
     pinned: str = ""  # the only head that a merge publishes while GitHub shows an older base than main
+    kept: str = ""  # the file that the review row named, which the review fills with a valid verdict
 
     @property
     def item(self):
         return f"pr#{self.pr['number']}" if self.pr else f"issue#{self.issue['number']}"
 
     def record(self, action, reason, evidence=None):
+        unkept = None
+        if action == "review" and self.pr and self.log and not evidence:
+            # Each review of this head gets a file of its own, so the row's evidence stays its verdict. The checkout
+            # stops the job if the head moved. Without the file, the review still goes on.
+            try:
+                self.kept = evidence = str(review_grade.reserve(
+                    Path(self.log).parent, self.pr["number"], self.pr["headRefOid"]))
+            except (OSError, ValueError) as exc:
+                self.kept, unkept = "", exc
         audit(self.log, self.item, action, reason, evidence or (self.pr or self.issue)["url"])
+        if unkept:
+            self.unkept("reserving a file for the verdict", unkept, Path(self.log).parent / review_grade.REVIEWS)
+
+    def unkept(self, step, exc, evidence):
+        self.record("failure", f"{step} failed, so review_grade.py cannot grade this review: {detail(exc)}",
+                    evidence)
 
     def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
         n = self.issue["number"]
@@ -228,6 +246,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             _, current = self.live()
             if current["mergeStateStatus"] == "BEHIND":
                 raise Stale("the next poll updates the head and reviews the update once its checks pass")
+            self.record("review", "the kept approval does not cover the head")  # the queue's row named a merge
         if self.action == "review":
             verdict = self.review(wt, scratch)
             self.rereview = False

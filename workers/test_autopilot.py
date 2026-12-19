@@ -446,7 +446,7 @@ def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
     for name in ("autopilot.py", "autopilot_ci.py", "autopilot_fix.py", "autopilot_github.py", "autopilot_job.py",
                  "autopilot_merge.py", "autopilot_review.py", "run_workers.py", "setup_codex_home.py",
                  "setup_claude_home.py", "merge_pr.py", "new_hub.py", "cleanup_worktrees.py", "issue_check.py",
-                 "review_lens.py"):
+                 "review_lens.py", "review_grade.py"):
         shutil.copyfile(Path(ap.__file__).with_name(name), workers / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -531,6 +531,10 @@ else:
     assert ["git", "ls-tree", "main", "--", ".github/review-lens.md"] in calls and "\tlens\t" not in rows
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
     assert not list(logs.glob("item-*"))
+    # The item process stores the verdict where the queue's review row said it would.
+    review = logs / "reviews" / f"pr20-{'a' * 12}.json"
+    assert json.loads(review.read_text())["verdict"] == "approve"
+    assert f"\treview\thead checks passed\t{review}\n" in rows
 
 
 def test_deadline_reaps_an_active_item_process(world):

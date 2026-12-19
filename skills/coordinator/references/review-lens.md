@@ -45,7 +45,27 @@ A lens change is a normal issue and PR. The owner approves each lens change.
 Reviews read the lens on `main`. So a PR that changes the lens is reviewed against the lens on `main`.
 Start in `shadow` mode. There, a failed check is a note. A note never blocks a merge.
 Keep `shadow` mode for about 10 reviewed PRs. Read their `notes` rows in the autopilot log. Sharpen or drop the checks that only make noise.
+Read the counts in "Measure the reviewer" below.
 Then ask the owner to approve the switch to `block` mode. In `block` mode, a failed `[required]` check requests changes. An `[advice]` check stays a note.
+
+## Measure the reviewer
+
+Each review keeps its verdict in `<repo>-wt/logs/reviews/`, one JSON file for each review. It holds the findings, the notes, the lens mode and the lens check ids.
+A second review of the same PR head gets a file of its own, so a grade stays with the finding or note that it judged.
+`python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs"` grades them. It reads and writes only that folder, and never through a symlink.
+So give the folder's real path: the tool refuses a symlink anywhere on it, as one could lead to another repository's logs. It reads and writes only regular files there. It makes no network or GitHub call.
+
+1. Each week, run `list`. It prints each finding and note without a grade, with its id.
+   Grade about five of them with `grade ID useful|noise|wrong --why "<reason>"`.
+   `useful` found a real problem. `noise` is true but does not matter to the judge. `wrong` is false. A second grade of the same id replaces the first.
+2. The owner reports each problem that a merged PR's review missed. Record each one with `escape --pr N --text "<problem>"`.
+   Add `--check L<n>` when a lens check covers the problem.
+3. `summary --days 7` prints one line: the counts of reviews, findings, notes, grades by kind and escapes that the last seven days recorded.
+   It counts only the latest grade of each id. The daily report shows this line under "Review value" for each repository.
+4. Use the counts before you ask to switch a lens from `shadow` to `block`.
+   Grade the lens notes of those reviews first. Most of them should be `useful`.
+   Sharpen or drop a check whose notes are `noise` or `wrong`. An escape that names a check shows that the reviewer missed it. Sharpen that check.
+   Report the counts to the owner with the request.
 
 ## What the reviewer does with it
 
