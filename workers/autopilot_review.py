@@ -110,14 +110,50 @@ def review_diff(wt):
 
 
 def lens_prompt(lens):
-    """The review instructions that a lens with checks adds before the issue."""
+    """The review instructions that a lens with checks adds before the issue.
+
+    With the blocking bar "all", the default, they are the instructions of a lens before the bar, byte for byte.
+    """
     first = {level: next((c.id for c in lens.checks if c.level == level), None) for level in review_lens.LEVELS}
-    lines = [f"Apply this review lens from main. Its mode is {lens.mode}.", f"Judge: {lens.judge}", "Checks:",
+    contract = lens.blocking == "contract"
+    bar = ", and its blocking bar is contract" if contract else ""
+    lines = [f"Apply this review lens from main. Its mode is {lens.mode}{bar}.", f"Judge: {lens.judge}", "Checks:",
              *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
     if lens.ignore:
         lines += ["Ignore:", *(f"- {item}" for item in lens.ignore)]
-    lines += ["Rules:", "- An unmet Done check item is always a finding, as without the lens. Write it without a lens "
-              "check id, also when it repeats a lens check. The rules below cover the other lens problems."]
+    lines += ["Rules:", *(contract_rules if contract else all_rules)(lens, first),
+              "- An item under Ignore is never a finding or a note.",
+              "- Each finding and each note is a plain string. Any finding requests changes. "
+              "Notes never change the verdict."]
+    return "\n".join(lines) + "\n\n"
+
+
+def contract_rules(lens, first):
+    """The rules of the contract bar: only an unmet Done check item, or a failed [required] check in block mode, is a
+    finding. They change only what the reviewer is asked: apply_lens still makes any finding request changes."""
+    required = lens.mode == "block" and first["required"]
+    lines = ["- The blocking bar is contract. A finding is only an unmet Done check item" +
+             (", or a [required] check that the change fails." if required else "."),
+             "- An unmet Done check item is a finding without a lens check id, also when it repeats a lens check."]
+    if required:
+        lines.append("- A [required] check that the change fails is a finding that starts with the check id and a "
+                     f'colon, for example "{first["required"]}: ...".')
+    kinds = ["other bugs", "style", "edge cases"]
+    if lens.mode == "shadow":
+        kinds.append("failed [required] or [advice] checks, as the mode is shadow")
+    elif first["advice"]:
+        kinds.append("failed [advice] checks")
+    example = first["advice"] if lens.mode == "block" and first["advice"] else lens.checks[0].id
+    lines.append(f"- Every other problem is a note, never a finding: {', '.join(kinds[:-1])}, and {kinds[-1]}. "
+                 "Put each note only in the notes list, with a short reason. A note about a lens check starts with "
+                 f'the check id and a colon, for example "{example}: ...".')
+    return lines
+
+
+def all_rules(lens, first):
+    """The rules of the bar "all", the rules of a lens before the bar: any problem can be a finding."""
+    lines = ["- An unmet Done check item is always a finding, as without the lens. Write it without a lens "
+             "check id, also when it repeats a lens check. The rules below cover the other lens problems."]
     if lens.mode == "shadow":
         lines.append("- The mode is shadow, so a lens problem is a note that starts with the check id and a colon, "
                      f'for example "{lens.checks[0].id}: ...".')
@@ -128,10 +164,7 @@ def lens_prompt(lens):
         if first["advice"]:
             lines.append("- A problem with an [advice] check is a note that starts with the check id and a colon, "
                          f'for example "{first["advice"]}: ...".')
-    lines += ["- An item under Ignore is never a finding or a note.",
-              "- Each finding and each note is a plain string. Any finding requests changes. "
-              "Notes never change the verdict."]
-    return "\n".join(lines) + "\n\n"
+    return lines
 
 
 def apply_lens(review):
