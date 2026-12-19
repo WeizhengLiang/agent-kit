@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 import autopilot as ap
+import autopilot_job
 import merge_pr
 import review_grade
 import run_workers as launcher
@@ -121,6 +122,27 @@ def test_checkout_checks_the_clones_git_settings_before_it_fetches_the_pr(claude
     assert not claude_world.prompts and claude_world.slots == []
     assert not any(label.startswith(("autopilot-fix", "autopilot-invalid-review"))
                    for label in ap.tags(claude_world.prs[0]))
+
+
+@pytest.mark.parametrize("origin", [None, "https://github.com/octo/checked.git"], ids=["read", "given"])
+def test_clone_main_clones_the_origin_url_that_it_gets_or_reads(monkeypatch, tmp_path, origin):
+    """review_eval.py gives clone_main the origin URL that it read and checked once. Without that URL, clone_main runs
+    the Git commands that autopilot's checkout always ran: it reads origin's URL in the checkout and clones it."""
+    calls, ready = [], []
+
+    def run(cmd, **kw):
+        calls.append((cmd, kw["cwd"]))
+        return subprocess.CompletedProcess(cmd, 0, "https://github.com/octo/project.git\n" if "get-url" in cmd else "",
+                                           "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setitem(launcher.ENGINES, "codex", dataclasses.replace(launcher.ENGINES["codex"],
+                                                                       folder_ready=ready.append))
+    repo, wt = tmp_path / "project", tmp_path / "worktree"
+    autopilot_job.clone_main(repo, wt, ("codex", "codex"), **({} if origin is None else {"origin": origin}))
+    clone = ["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", repo, "--single-branch", "--branch",
+             "main", "--", origin or "https://github.com/octo/project.git", str(wt)]
+    assert calls == [*([(["git", "remote", "get-url", "origin"], repo)] if origin is None else []), (clone, repo)]
+    assert ready == [wt]
 
 
 def test_fork_fix_stays_in_the_fork_owners_hub(world):
