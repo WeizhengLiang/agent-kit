@@ -1,7 +1,9 @@
 """Review planted-flaw and clean cases with a stubbed reviewer, and count what it catches. No test calls a model."""
 import dataclasses
 import json
+import os
 import re
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,7 @@ import review_grade
 import run_workers
 from review_lens import parse_lens
 from test_new_hub import runner_hubs
+from test_review_grade import deadline
 from test_review_lens import LENS
 from test_setup_claude_home import held_slots, local_claude_runs
 from test_setup_codex_home import ready_worker_home
@@ -83,6 +86,7 @@ class Product:
 
     def __init__(self, hub, home, tmp_path, monkeypatch, lens=LENS, cases=CASES):
         self.checkout, self.origin, self.home = hub / "project", tmp_path / "origin.git", home
+        self.url = ORIGIN  # the checkout's origin URL, which the clones of main read
         self.claude_home = home.parent / "claude worker home"
         self.calls, self.spawned, self.reviews = [], [], []
         self.reviewer = careful_reviewer
@@ -122,7 +126,7 @@ class Product:
         self.calls.append(cmd)
         if cloned(cmd):
             # The eval clones main with git's hooks off.
-            assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == ORIGIN
+            assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == self.url
             cmd = [*cmd[:-2], str(self.origin), cmd[-1]]
         elif cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude":
             return self.review(cmd, **kw)
@@ -471,16 +475,22 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(["L1"]), "changes", ["Done check 1 is unmet."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L10: Not this check."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L12: Not this check either."], [], "block", "missed"),
-    # A source link's line anchor cites no check, also as a range or with columns. Markdown around a check id still
-    # cites it, also beside such a link.
+    # A finding or note cites a check as the lens prompt asks: it starts with the check id and a colon, after optional
+    # list markup and a priority tag, and Markdown emphasis or code marks around the id still cite it. A line reference
+    # elsewhere, such as a source link's label or anchor, cites no check.
+    (flaw(["L1"]), "changes", ["- [P1] L1: missing role"], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["1. [P2] **L1:** The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["`L1`: The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["L2: Wrong date [L1](resume.md#L1)"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["[L1](resume.md#L1): The role is missing."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["The date is unclear: [source](src/main.py#L1)."], [], "block", "missed"),
     (flaw(["L3"]), "changes", ["See https://github.com/octo/project/blob/main/resume.md#L1-L3."], [], "block",
      "missed"),
     (flaw(["L2"]), "changes", ["See [these lines](resume.md#L1C4-L2C9)."], [], "block", "missed"),
     (flaw(["L1"]), "approve", [], ["Style: [source](resume.md#L1)"], "shadow", "missed"),
-    (flaw(["L1"]), "changes", ["`L1`: The role is missing."], [], "block", "caught"),
-    (flaw(["L1"]), "changes", ["[L1] The role is missing ([source](resume.md#L3))."], [], "block", "caught"),
-    (flaw(["L1"]), "changes", ["The role is missing (L1), see resume.md#L1."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["[L1] The role is missing ([source](resume.md#L3))."], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["The role is missing (L1), see resume.md#L1."], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["The role is missing, see L1: the first screen."], [], "block", "missed"),
     # A note blocks nothing in block mode. In shadow mode, a note that cites the check is the catch.
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "block", "missed"),
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "shadow", "caught"),
@@ -497,7 +507,9 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(keywords=['role="alert"']), "changes", [{"body": 'The banner needs role="alert".'}], [], None, "caught"),
     (flaw(keywords=["measured result"]), "changes", [{"where": {"file": "resume.md", "line": 3},
                                                        "says": ["Vague.", "No measured result."]}], [], None, "caught"),
-    (flaw(["L1"]), "changes", [{"check": "L1", "body": "The role is missing."}], [], None, "caught"),
+    # A text of an object cites a check as a text finding does. A line reference such as {"line": "L1"} cites none.
+    (flaw(["L1"]), "changes", [{"body": "L1: The role is missing."}], [], None, "caught"),
+    (flaw(["L1"]), "changes", [{"check": "L1", "body": "The role is missing."}], [], None, "missed"),
     (flaw(["L1"]), "changes", [{"L1": "The role is missing."}], [], None, "missed"),
     (CONTROL, "changes", ["Done check 1 is unmet."], [], "block", "false alarm"),
     (CONTROL, "approve", [], ["L2: Consider a verb."], "shadow", "clean"),
@@ -521,6 +533,18 @@ def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mod
     case = flaw(["L1", "L3"])
     assert review_eval.caught_checks(case, verdict, findings, notes, mode) == caught
     assert review_eval.result(case, verdict, findings, notes, mode) == ("caught" if caught else "missed")
+
+
+@pytest.mark.parametrize(("text", "cited"), [
+    ("L2: Wrong date [L1](resume.md#L1)", ["L2"]),
+    ("- [P1] L1: missing role", ["L1"]),
+])
+def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited):
+    """Codex review of PR #133: the line number in a source link's label, such as [L1](resume.md#L1), counted as a
+    citation of the check L1."""
+    case = flaw(["L1", "L2"])
+    assert review_eval.caught_checks(case, "changes", [text], [], "block") == cited
+    assert review_eval.caught_checks(case, "approve", [], [text], "shadow") == cited
 
 
 def test_the_report_credits_each_check_that_a_review_cites(runner_hubs, ready_worker_home, tmp_path, monkeypatch,
@@ -573,6 +597,56 @@ def test_each_case_is_checked_before_any_review(product, capsys, fields, patch, 
     assert code == 1 and not out and err.startswith("review_eval: broken: ") and error in err
     assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
     assert not product.logs.exists()
+
+
+@pytest.mark.parametrize(("entry", "kind", "error"), [
+    ("change.patch", "symlink", "change.patch is unreadable: refusing to follow the symlink {path}"),
+    ("case.toml", "symlink", "cannot read {path}: refusing to follow the symlink {path}"),
+    (".", "symlink", "refusing to follow the symlink {path}"),
+    ("change.patch", "FIFO", "change.patch is unreadable: {path} is not a regular file"),
+    ("case.toml", "FIFO", "cannot read {path}: {path} is not a regular file"),
+    (".", "FIFO", "{path} is not a folder"),
+])
+def test_a_case_reads_only_real_folders_and_regular_files(product, capsys, tmp_path, deadline, entry, kind, error):
+    """Codex review of PR #133: case loading followed symlinks, which can lead out of the repository, and read FIFOs
+    and device files, whose read can block or never end. Such an entry as a case folder, case.toml or change.patch
+    makes its case an error before any review, and the eval reads no bytes from it, here a valid case's outside the
+    repository or the bytes that the FIFO holds."""
+    folder = product.checkout / ".github/review-cases/role-missing"
+    outside = tmp_path / "outside"
+    shutil.copytree(folder, outside)
+    path = folder / entry
+    shutil.rmtree(path) if path.is_dir() else path.unlink()
+    if kind == "symlink":
+        path.symlink_to(outside / entry)
+    else:
+        os.mkfifo(path)
+        # The FIFO holds its bytes while the test keeps both of its ends open. A read by the eval would take them.
+        ends = [os.open(path, os.O_RDONLY | os.O_NONBLOCK), os.open(path, os.O_WRONLY | os.O_NONBLOCK)]
+        os.write(ends[1], b"held")
+    try:
+        code, out, err = product.evaluate(capsys)
+        if kind == "FIFO":
+            assert os.read(ends[0], 4096) == b"held"
+    finally:
+        if kind == "FIFO":
+            for end in ends:
+                os.close(end)
+    assert code == 1 and not out and err == f"review_eval: role-missing: {error.format(path=path)}\n"
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
+    assert not product.logs.exists()
+
+
+@pytest.mark.parametrize("link", [".github", ".github/review-cases"])
+def test_a_symlink_on_the_path_to_the_cases_stops_the_eval(product, capsys, tmp_path, link):
+    """The eval reads only case files inside the repository, so it follows no symlink from the checkout to them."""
+    path = product.checkout / link
+    shutil.copytree(path, tmp_path / "outside")
+    shutil.rmtree(path)
+    path.symlink_to(tmp_path / "outside")
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and not out and err == f"review_eval: refusing to follow the symlink {path}\n"
+    assert not product.reviews and not product.logs.exists()
 
 
 @pytest.mark.parametrize(("options", "error"), [
@@ -633,6 +707,59 @@ def test_a_git_failure_with_byte_stderr_is_the_error_of_its_case(product, capsys
     assert clean["id"] == "clean-award" and clean["result"] == "error"
     assert clean["error"].startswith("fatal: ") and "\n" not in clean["error"]
     assert f"clean-award: error: {clean['error']}" in err.splitlines()
+
+
+# Synthetic only: no real credential.
+FAKE_TOKEN = "fake-token-0000-for-tests"
+ORIGIN_WITH_TOKEN = f"https://x-access-token:{FAKE_TOKEN}@github.com/octo/project.git"
+
+
+@pytest.mark.parametrize(("failure", "error"), [
+    ("timeout", "git clone timed out after 60 seconds"),
+    ("diagnostic", "fatal: unable to access 'https://<redacted>@github.com/octo/project.git/': Could not resolve "
+                   "host: github.com"),
+    ("silent", "git clone failed with exit status 128"),
+])
+def test_no_credential_in_origin_reaches_the_report_or_stderr(product, capsys, monkeypatch, failure, error):
+    """Codex review of PR #133: a clone that timed out was the error of its case with its whole command, which holds
+    origin's URL. That URL can hold a credential, and Git's diagnostics can show it. A command that times out or fails
+    without error output is named by its step, and each URL in an error hides its user information."""
+    git(product.checkout, "remote", "set-url", "origin", ORIGIN_WITH_TOKEN)
+    product.url, failed = ORIGIN_WITH_TOKEN, []
+    reads_origin = subprocess.run
+
+    def first_clone_fails(cmd, **kw):
+        """Raise what subprocess.run raises for the clone."""
+        if cloned(cmd) and not failed:
+            failed.append([str(part) for part in cmd])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            stderr = {"diagnostic": f"fatal: unable to access '{ORIGIN_WITH_TOKEN}/': Could not resolve host: "
+                                    "github.com\n", "silent": ""}[failure]
+            raise subprocess.CalledProcessError(128, cmd, "", stderr)
+        return reads_origin(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", first_clone_fails)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and ORIGIN_WITH_TOKEN in failed[0]
+    assert out == ["caught 1/2, false alarms 0/0, errors 1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    report = (product.logs / "review-eval-2026-12-18.json").read_text(encoding="utf-8")
+    assert FAKE_TOKEN not in report and FAKE_TOKEN not in err
+    clean = json.loads(report)["cases"][0]
+    assert clean["id"] == "clean-award" and clean["result"] == "error" and clean["error"] == error
+    assert f"clean-award: error: {error}" in err.splitlines()
+
+
+@pytest.mark.parametrize(("diagnostic", "shown"), [
+    ("fatal: unable to access 'https://agent:fake-token@github.com/octo/project.git/': timed out",
+     "fatal: unable to access 'https://<redacted>@github.com/octo/project.git/': timed out"),
+    ("fatal: HTTPS://fake-token@github.com/octo/project and ssh+git://a:p@ss@example.com:22/r failed",
+     "fatal: HTTPS://<redacted>@github.com/octo/project and ssh+git://<redacted>@example.com:22/r failed"),
+    ("fatal: https://github.com/octo/project@main, mail agent@example.com",
+     "fatal: https://github.com/octo/project@main, mail agent@example.com"),
+])
+def test_an_error_hides_the_user_information_of_each_url(diagnostic, shown):
+    for stderr in (diagnostic, diagnostic.encode()):
+        assert review_eval.failure(subprocess.CalledProcessError(128, ["git", "fetch"], stderr=stderr)) == shown
 
 
 def test_an_unready_home_stops_the_eval_without_a_report(product, capsys, monkeypatch):

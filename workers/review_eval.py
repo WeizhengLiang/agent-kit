@@ -8,7 +8,9 @@ A product repository keeps each case in .github/review-cases/<id>/, with synthet
 
 Usage: review_eval.py --repo CHECKOUT [--reviewer codex|claude] [--case ID]
 
-The cases come from the checkout's files, which the eval reads before the first review. Each case gets a clone of main
+The cases come from the checkout's files, which the eval reads before the first review. It reads them only as real
+folders and regular files inside the checkout: a symlink, FIFO or device file as a case folder, case.toml or
+change.patch makes that case an error, and the eval reads nothing from it. Each case gets a clone of main
 like autopilot's review clone, with its patch committed on a local branch. The clone's files leave out the cases, which
 name what the reviewer should find, but git in the clone can still show them from main. The reviewer gets autopilot's
 review command and prompt, with the lens on main, in a run slot. Every case reviews against the main that the first
@@ -18,10 +20,12 @@ that the environment names, such as GIT_DIR in a Git hook.
 
 A flaw case is caught when the verdict requests changes or, in shadow mode, when a note cites one of its check ids. A
 finding or a note must also show the flaw: cite one of its check ids or, for a case without check ids, contain one of
-its keywords in any letter case. A source link's line anchor, such as #L12, cites no check. Without a lens, a finding
-can be an object, whose texts count and whose field names do not, and a list of text notes still counts. A control
-case is a false alarm when the verdict requests changes. A case without a valid verdict is an error and counts in
-neither total.
+its keywords in any letter case. A finding or a note cites a check when it starts with the check id and a colon, after
+optional list markup and a priority tag such as [P1]. A line reference elsewhere, such as [L1](resume.md#L1), cites no
+check. Without a lens, a finding can be an object, whose texts count and whose field names do not, and a list of text
+notes still counts. A control case is a false alarm when the verdict requests changes. A case without a valid verdict
+is an error and counts in neither total. Its error names a command that timed out by its step, and hides the user
+information of each URL, which can hold a credential.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -32,6 +36,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,8 +76,11 @@ COMMIT = ["-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "
           "commit", "--quiet", "--no-verify"]
 # The variables of the environment that name Git's repository, but not its settings, which are the owner's.
 SETTINGS_FROM_THE_ENVIRONMENT = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
-# A source link's line anchor, such as #L12, #L12-L20 or #L3C5-L4C2, which cites no lens check.
-LINE_ANCHOR = re.compile(r"#L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?")
+# The start of a finding or note that cites a lens check, as the lens prompt asks: the check id and a colon, after
+# optional list markup and a priority tag such as [P1], and maybe in Markdown emphasis or code marks.
+CITATION = re.compile(rf"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[P\d+\]\s*)?[*_`]*({CHECK_ID.pattern})[*_`]*:")
+# A URL's user information, such as the user and token in https://user:token@host/, which can be a credential.
+USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s]+@")
 
 
 def leave_the_callers_repository():
@@ -130,11 +138,23 @@ def require_hooks_off(wt, names):
                            + ", ".join(sorted(late)))
 
 
-def load_case(folder):
-    """The case in folder, or raise ValueError with each error found."""
-    path = folder / "case.toml"
+def load_case(cases, case_id):
+    """The case case_id in the open folder cases, or raise ValueError with each error found."""
     try:
-        case = tomllib.loads(path.read_text(encoding="utf-8"))
+        fd = cases.open(case_id, os.O_RDONLY | os.O_DIRECTORY)
+    except NotADirectoryError:  # such as a FIFO or a device file
+        raise ValueError(f"{cases.path / case_id} is not a folder") from None
+    try:
+        return read_case(review_grade.Folder(fd, cases.path / case_id))
+    finally:
+        os.close(fd)
+
+
+def read_case(folder):
+    """The case in the open folder, from its regular files case.toml and change.patch."""
+    path = folder.path / "case.toml"
+    try:
+        case = tomllib.loads(folder.read(path.name))
     except (OSError, ValueError) as exc:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         raise ValueError(f"cannot read {path}: {exc}") from exc
     case.setdefault("keywords", [])
@@ -153,41 +173,57 @@ def load_case(folder):
     elif case.get("expect") == "approve" and (checks or keywords):
         errors.append("a control case has no flaw, so it takes no checks or keywords")
     # The patch goes with the issue and the expectations that the eval reads now, also when the file changes later.
+    patch, why = b"", "missing or empty"
     try:
-        patch = (folder / "change.patch").read_bytes()
-    except OSError:
-        patch = b""
+        with os.fdopen(folder.file("change.patch", os.O_RDONLY), "rb") as file:
+            patch = file.read()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:  # such as a symlink, a FIFO or a folder
+        why = f"unreadable: {exc}"
     if not patch:
-        errors.append("change.patch is missing or empty")
+        errors.append(f"change.patch is {why}")
     if errors:
         raise ValueError("; ".join(errors))
-    return {"id": folder.name, **case, "patch": patch}
+    return {"id": folder.path.name, **case, "patch": patch}
 
 
 def load_cases(repo, only=None):
     """The checkout's cases by id, or only the case only. Raise ValueError with each error of each case, before any
-    review spends a run."""
-    folder = Path(repo) / CASES
-    ids = sorted(p.name for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []
-    if not ids:
-        raise ValueError(f"{folder} holds no cases")
-    if only is not None:
-        if only not in ids:
-            raise ValueError(f"no case {only!r} in {folder}")
-        ids = [only]
-    cases, errors = [], []
-    for case_id in ids:
-        try:
-            cases.append(load_case(folder / case_id))
-        except ValueError as exc:
-            errors.append(f"{case_id}: {exc}")
+    review spends a run.
+
+    Each folder from the checkout to a case's files opens without following a symlink, which could lead out of the
+    repository, and only regular files are read: a read of a FIFO or a device file could block or never end. So each
+    entry of the cases folder that is not a regular file is a case, and one that is not a real folder is an error."""
+    folder = Path(repo).resolve() / CASES
+    try:
+        with review_grade.walk(folder) as at:
+            ids = sorted(name for name in os.listdir(at.fd)
+                         if (entry := at.entry(name)) and not stat.S_ISREG(entry.st_mode))
+            if not ids:
+                raise ValueError(f"{folder} holds no cases")
+            if only is not None:
+                if only not in ids:
+                    raise ValueError(f"no case {only!r} in {folder}")
+                ids = [only]
+            cases, errors = [], []
+            for case_id in ids:
+                try:
+                    cases.append(load_case(at, case_id))
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{case_id}: {exc}")
+    except FileNotFoundError:
+        raise ValueError(f"{folder} holds no cases") from None
     if errors:
         raise ValueError("; ".join(errors))
     return cases
 
 
 def cites(text, check):
-    return re.search(rf"\b{check}\b", LINE_ANCHOR.sub(" ", text)) is not None
+    """Whether a finding or note cites the check: it starts with the check id and a colon. A line reference elsewhere,
+    such as the label or the anchor of [L1](resume.md#L1), cites no check."""
+    match = CITATION.match(text)
+    return match is not None and match[1] == check
 
 
 def texts(items):
@@ -221,11 +257,32 @@ def result(case, verdict, findings, notes, mode):
     return "caught" if caught else "missed"
 
 
+def step(cmd):
+    """What a command does, for an error: its program and, for Git, its subcommand, such as git clone. Its other
+    arguments, such as a clone's URL, can hold a credential."""
+    words = cmd.split() if isinstance(cmd, str) else [os.fsdecode(word) for word in cmd]
+    program, rest = Path(words[0]).name, iter(words[1:])
+    if program == "git":
+        for word in rest:
+            if word in ("-c", "-C"):
+                next(rest, None)
+            elif not word.startswith("-"):
+                return f"git {word}"
+    return program
+
+
 def failure(exc):
-    """detail(exc), also for a Git command that ran for bytes, whose error output is bytes."""
-    if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes):
-        exc = subprocess.CalledProcessError(exc.returncode, exc.cmd, exc.output, exc.stderr.decode(errors="replace"))
-    return detail(exc)
+    """detail(exc) without a credential, also for a Git command that ran for bytes, whose error output is bytes. A
+    command that timed out or failed without error output is named by its step, and each URL in the text hides its user
+    information: origin's URL can hold a credential, and Git's diagnostics can show it."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{step(exc.cmd)} timed out after {exc.timeout:g} seconds"
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        if not stderr:
+            return f"{step(exc.cmd)} failed with exit status {exc.returncode}"
+        exc = subprocess.CalledProcessError(exc.returncode, exc.cmd, exc.output, stderr)
+    return USER_INFO.sub(r"\1<redacted>@", detail(exc))
 
 
 class Eval:
