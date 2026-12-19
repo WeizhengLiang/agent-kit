@@ -21,11 +21,13 @@ that the environment names, such as GIT_DIR in a Git hook.
 A flaw case is caught when the verdict requests changes or, in shadow mode, when a note cites one of its check ids. A
 finding or a note must also show the flaw: cite one of its check ids or, for a case without check ids, contain one of
 its keywords in any letter case. A finding or a note cites a check when it starts with the check id and a colon, after
-optional list markup and a priority tag such as [P1]. A line reference elsewhere, such as [L1](resume.md#L1), cites no
-check. Without a lens, a finding can be an object, whose texts count and whose field names do not, and a list of text
-notes still counts. A control case is a false alarm when the verdict requests changes. A case without a valid verdict
-is an error and counts in neither total. Its error names a command that timed out by its step, and hides the user
-information of each URL, which can hold a credential.
+optional list markup and a priority tag such as [P1]. A pair of Markdown emphasis or code marks can wrap the id. Each
+list item at the start of a line cites as a finding of its own, as each of Codex's native comments, which autopilot
+keeps in one finding. A line reference elsewhere, such as [L1](resume.md#L1), cites no check. Without a lens, a finding
+can be an object, whose texts count and whose field names do not, and a list of text notes still counts. A control case
+is a false alarm when the verdict requests changes. A case without a valid verdict is an error and counts in neither
+total. Its error names a command that timed out by its step, and hides the user information of each URL, which can
+hold a credential.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -77,10 +79,16 @@ COMMIT = ["-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "
 # The variables of the environment that name Git's repository, but not its settings, which are the owner's.
 SETTINGS_FROM_THE_ENVIRONMENT = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
 # The start of a finding or note that cites a lens check, as the lens prompt asks: the check id and a colon, after
-# optional list markup and a priority tag such as [P1], and maybe in Markdown emphasis or code marks.
-CITATION = re.compile(rf"\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[P\d+\]\s*)?[*_`]*({CHECK_ID.pattern})[*_`]*:")
-# A URL's user information, such as the user and token in https://user:token@host/, which can be a credential.
-USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s]+@")
+# optional list markup and a priority tag such as [P1]. A pair of Markdown emphasis or code marks can wrap the id, with
+# the colon inside or after them, as **L1:** or `L1`:.
+CITATION = re.compile(rf"\s*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\[P\d+\][ \t]*)?(?P<mark>\*{{1,3}}|_{{1,3}}|`)?"
+                      rf"(?P<check>{CHECK_ID.pattern})(?(mark)(?:(?P=mark):|:(?P=mark))|:)")
+# The start of a list item at the start of a line: a comment of its own, as each of Codex's native comments, which
+# autopilot keeps in one finding. A comment's body is indented.
+ITEM = re.compile(r"\n(?=(?:[-*+]|\d+[.)])[ \t])")
+# A URL's user information, such as the user and token in https://user:token@host/, which can be a credential. The
+# search starts at each :// whatever the scheme before it, so it reads a long word of Git's diagnostics only once.
+USER_INFO = re.compile(r"://[^/?#\s]+@")
 
 
 def leave_the_callers_repository():
@@ -192,10 +200,12 @@ def load_cases(repo, only=None):
     """The checkout's cases by id, or only the case only. Raise ValueError with each error of each case, before any
     review spends a run.
 
-    Each folder from the checkout to a case's files opens without following a symlink, which could lead out of the
+    Each folder from the root to a case's files opens without following a symlink, which could lead out of the
     repository, and only regular files are read: a read of a FIFO or a device file could block or never end. So each
-    entry of the cases folder that is not a regular file is a case, and one that is not a real folder is an error."""
-    folder = Path(repo).resolve() / CASES
+    entry of the cases folder that is not a regular file is a case, and one that is not a real folder is an error. The
+    checkout's path stays as owned_repo() checked it: a symlink that replaced the checkout or a folder above it since
+    then stops the eval."""
+    folder = Path(repo) / CASES
     try:
         with review_grade.walk(folder) as at:
             ids = sorted(name for name in os.listdir(at.fd)
@@ -220,10 +230,11 @@ def load_cases(repo, only=None):
 
 
 def cites(text, check):
-    """Whether a finding or note cites the check: it starts with the check id and a colon. A line reference elsewhere,
-    such as the label or the anchor of [L1](resume.md#L1), cites no check."""
-    match = CITATION.match(text)
-    return match is not None and match[1] == check
+    """Whether a finding or note cites the check: it, or a list item at the start of one of its lines, starts with the
+    check id and a colon. A line reference elsewhere, such as the label or the anchor of [L1](resume.md#L1), cites no
+    check."""
+    starts = (0, *(item.end() for item in ITEM.finditer(text)))
+    return any((match := CITATION.match(text, start)) and match["check"] == check for start in starts)
 
 
 def texts(items):
@@ -282,7 +293,7 @@ def failure(exc):
         if not stderr:
             return f"{step(exc.cmd)} failed with exit status {exc.returncode}"
         exc = subprocess.CalledProcessError(exc.returncode, exc.cmd, exc.output, stderr)
-    return USER_INFO.sub(r"\1<redacted>@", detail(exc))
+    return USER_INFO.sub("://<redacted>@", detail(exc))
 
 
 class Eval:
