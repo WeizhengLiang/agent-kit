@@ -1,8 +1,11 @@
 """Review planted-flaw and clean cases with a stubbed reviewer, and count what it catches. No test calls a model."""
 import dataclasses
 import json
+import os
 import re
+import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +17,9 @@ import review_eval
 import review_grade
 import run_workers
 from review_lens import parse_lens
+from test_autopilot_review import NATIVE, codex_output
 from test_new_hub import runner_hubs
+from test_review_grade import deadline
 from test_review_lens import LENS
 from test_setup_claude_home import held_slots, local_claude_runs
 from test_setup_codex_home import ready_worker_home
@@ -79,10 +84,12 @@ def cloned(cmd):
 
 class Product:
     """A product checkout in the test hub, whose main holds a resume, the lens and the cases, and a local origin that
-    the eval's clones read in place of GitHub. The reviewer commands answer from the diff that they would review."""
+    the eval's clones read in place of GitHub. The reviewer commands answer from the diff that they would review, with
+    a verdict or with raw text in place of one."""
 
     def __init__(self, hub, home, tmp_path, monkeypatch, lens=LENS, cases=CASES):
         self.checkout, self.origin, self.home = hub / "project", tmp_path / "origin.git", home
+        self.url = ORIGIN  # the checkout's origin URL, which the clones of main read
         self.claude_home = home.parent / "claude worker home"
         self.calls, self.spawned, self.reviews = [], [], []
         self.reviewer = careful_reviewer
@@ -122,7 +129,7 @@ class Product:
         self.calls.append(cmd)
         if cloned(cmd):
             # The eval clones main with git's hooks off.
-            assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == ORIGIN
+            assert cmd[:len(review_eval.GIT)] == review_eval.GIT and cmd[-2] == self.url
             cmd = [*cmd[:-2], str(self.origin), cmd[-1]]
         elif cmd[:3] == ["codex", "exec", "review"] or cmd[0] == "claude":
             return self.review(cmd, **kw)
@@ -150,8 +157,11 @@ class Product:
         verdict = self.reviewer(seen.diff)
         self.after_review()
         if cmd[0] == "codex":
-            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(verdict), encoding="utf-8")
+            raw = verdict if isinstance(verdict, str) else json.dumps(verdict)
+            Path(cmd[cmd.index("-o") + 1]).write_text(raw, encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if isinstance(verdict, str):
+            return subprocess.CompletedProcess(cmd, 0, verdict, "")
         return subprocess.CompletedProcess(cmd, 0, json.dumps({
             "type": "result", "subtype": "success", "is_error": False, "structured_output": verdict, "result": ""}), "")
 
@@ -471,16 +481,31 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(["L1"]), "changes", ["Done check 1 is unmet."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L10: Not this check."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["L12: Not this check either."], [], "block", "missed"),
-    # A source link's line anchor cites no check, also as a range or with columns. Markdown around a check id still
-    # cites it, also beside such a link.
+    # A finding or note cites a check as the lens prompt asks: it starts with the check id and a colon, after optional
+    # list markup and a priority tag, and Markdown emphasis or code marks around the id still cite it. A line reference
+    # elsewhere, such as a source link's label or anchor, cites no check.
+    (flaw(["L1"]), "changes", ["- [P1] L1: missing role"], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["1. [P2] **L1:** The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["`L1`: The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["*L1*: The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["- [P1] __L1__: The role is missing."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["_L1:_ The role is missing."], [], "block", "caught"),
+    # Markdown marks around a check id come in pairs. An unpaired mark, or a code name that holds the id, cites none.
+    (flaw(["L1"]), "changes", ["_L1: missing role"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["L1_: missing role"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["**L1*: missing role"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["`L1: missing role"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["`_L1`: rename this variable"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["L2: Wrong date [L1](resume.md#L1)"], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["[L1](resume.md#L1): The role is missing."], [], "block", "missed"),
     (flaw(["L1"]), "changes", ["The date is unclear: [source](src/main.py#L1)."], [], "block", "missed"),
     (flaw(["L3"]), "changes", ["See https://github.com/octo/project/blob/main/resume.md#L1-L3."], [], "block",
      "missed"),
     (flaw(["L2"]), "changes", ["See [these lines](resume.md#L1C4-L2C9)."], [], "block", "missed"),
     (flaw(["L1"]), "approve", [], ["Style: [source](resume.md#L1)"], "shadow", "missed"),
-    (flaw(["L1"]), "changes", ["`L1`: The role is missing."], [], "block", "caught"),
-    (flaw(["L1"]), "changes", ["[L1] The role is missing ([source](resume.md#L3))."], [], "block", "caught"),
-    (flaw(["L1"]), "changes", ["The role is missing (L1), see resume.md#L1."], [], "block", "caught"),
+    (flaw(["L1"]), "changes", ["[L1] The role is missing ([source](resume.md#L3))."], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["The role is missing (L1), see resume.md#L1."], [], "block", "missed"),
+    (flaw(["L1"]), "changes", ["The role is missing, see L1: the first screen."], [], "block", "missed"),
     # A note blocks nothing in block mode. In shadow mode, a note that cites the check is the catch.
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "block", "missed"),
     (flaw(["L1"]), "approve", [], ["L1: The role is missing."], "shadow", "caught"),
@@ -497,7 +522,9 @@ CONTROL = {"expect": "approve", "checks": [], "keywords": []}
     (flaw(keywords=['role="alert"']), "changes", [{"body": 'The banner needs role="alert".'}], [], None, "caught"),
     (flaw(keywords=["measured result"]), "changes", [{"where": {"file": "resume.md", "line": 3},
                                                        "says": ["Vague.", "No measured result."]}], [], None, "caught"),
-    (flaw(["L1"]), "changes", [{"check": "L1", "body": "The role is missing."}], [], None, "caught"),
+    # A text of an object cites a check as a text finding does. A line reference such as {"line": "L1"} cites none.
+    (flaw(["L1"]), "changes", [{"body": "L1: The role is missing."}], [], None, "caught"),
+    (flaw(["L1"]), "changes", [{"check": "L1", "body": "The role is missing."}], [], None, "missed"),
     (flaw(["L1"]), "changes", [{"L1": "The role is missing."}], [], None, "missed"),
     (CONTROL, "changes", ["Done check 1 is unmet."], [], "block", "false alarm"),
     (CONTROL, "approve", [], ["L2: Consider a verb."], "shadow", "clean"),
@@ -521,6 +548,57 @@ def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mod
     case = flaw(["L1", "L3"])
     assert review_eval.caught_checks(case, verdict, findings, notes, mode) == caught
     assert review_eval.result(case, verdict, findings, notes, mode) == ("caught" if caught else "missed")
+
+
+@pytest.mark.parametrize(("text", "cited"), [
+    ("L2: Wrong date [L1](resume.md#L1)", ["L2"]),
+    ("- [P1] L1: missing role", ["L1"]),
+    # Each list item at the start of a line is a comment of its own, as each of Codex's native comments in their one
+    # finding. An indented line, or a line that is no list item, starts no comment.
+    ("- [P2] L2: Missing a result\n  The second bullet.\n\n- [P1] L1: The role is on page two", ["L1", "L2"]),
+    ("Two problems:\n1. L1: The role is missing.\n2) L2: Wrong date.", ["L1", "L2"]),
+    ("- [P1] L2: Wrong date\n\n- [P2] Fix [L1](resume.md#L1)", ["L2"]),
+    ("- [P1] Add the page title\n  L1: The first screen names no role.\n  - L2: Wrong date.", []),
+    ("The role is missing.\nL1: The first screen names no role.", []),
+    ("-\nL1: The role is missing.", []),
+    # A list item in a fenced code block is part of an example, such as a diff, and starts no comment. Only a fence of
+    # the same marks, at least as many, closes the block, and an unclosed block runs to the end.
+    ("L2: Wrong date\n```diff\n- L1: 2023\n+ L1: 2024\n```", ["L2"]),
+    ("L2: Wrong date\n~~~\n- L1: 2023\n~~~", ["L2"]),
+    ("L2: Wrong date\n````markdown\n```\n- L1: 2023\n````", ["L2"]),
+    ("L2: Wrong date\n```\n- L1: 2023\n~~~\n1. L1: 2024", ["L2"]),
+    ("```\n- L1: 2023\n```", []),
+    ("L2: Wrong date\n```diff\n- 2023\n```\n- L1: The role is missing.", ["L1", "L2"]),
+    # Backticks in the info string make no fence.
+    ("L2: Wrong date\n```L1```\n- L1: The role is missing.", ["L1", "L2"]),
+    # A fenced code block in a list item ends with the item, at the next line that is less indented than its fence, so
+    # the next native comment of Codex's starts a comment also after a block left open.
+    ("- [P1] L2: Wrong date\n  ```diff\n  - L1: 2023\n  ```\n\n- [P2] L1: The role is missing.", ["L1", "L2"]),
+    ("- [P1] L2: Wrong date\n  ```suggestion\n  - L1: 2023\n\n- [P2] L1: The role is missing.", ["L1", "L2"]),
+    ("- [P1] L2: Wrong date\n  ```suggestion\n  - L1: 2023\n\n  - L1: 2024", ["L2"]),
+])
+def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited):
+    """Codex review of PR #133: the line number in a source link's label, such as [L1](resume.md#L1), counted as a
+    citation of the check L1. Codex review of PR #136: a list item in a fenced example, such as a diff line, counted as
+    a comment that cites its check."""
+    case = flaw(["L1", "L2"])
+    assert review_eval.caught_checks(case, "changes", [text], [], "block") == cited
+    assert review_eval.caught_checks(case, "approve", [], [text], "shadow") == cited
+
+
+@pytest.mark.parametrize("lens", [LENS, SHADOW_LENS], ids=["block", "shadow"])
+@pytest.mark.parametrize(("checks", "cited"), [(["L1"], ["L1"]), (["L2"], ["L2"]), (["L1", "L2"], ["L1", "L2"]),
+                                               (["L3"], [])])
+def test_each_native_codex_comment_cites_its_own_check(lens, checks, cited):
+    """Codex review of PR #136: autopilot keeps Codex's native comments in one finding, and only the first comment's
+    check counted, so an L1 flaw that the second comment cites was missed."""
+    verdict = {"verdict": "approve", "findings": [], "notes": []}
+    lens = parse_lens(lens)
+    review = autopilot_review.parse_review(codex_output(verdict, *NATIVE), "codex", lens)
+    assert review["findings"] == ["\n\n".join(NATIVE)]
+    scored = (flaw(checks), review["verdict"], review["findings"], review["notes"], lens.mode)
+    assert review_eval.caught_checks(*scored) == cited
+    assert review_eval.result(*scored) == ("caught" if cited else "missed")
 
 
 def test_the_report_credits_each_check_that_a_review_cites(runner_hubs, ready_worker_home, tmp_path, monkeypatch,
@@ -573,6 +651,83 @@ def test_each_case_is_checked_before_any_review(product, capsys, fields, patch, 
     assert code == 1 and not out and err.startswith("review_eval: broken: ") and error in err
     assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
     assert not product.logs.exists()
+
+
+@pytest.mark.parametrize(("entry", "kind", "error"), [
+    ("change.patch", "symlink", "change.patch is unreadable: refusing to follow the symlink {path}"),
+    ("case.toml", "symlink", "cannot read {path}: refusing to follow the symlink {path}"),
+    (".", "symlink", "refusing to follow the symlink {path}"),
+    ("change.patch", "FIFO", "change.patch is unreadable: {path} is not a regular file"),
+    ("case.toml", "FIFO", "cannot read {path}: {path} is not a regular file"),
+    (".", "FIFO", "{path} is not a folder"),
+])
+def test_a_case_reads_only_real_folders_and_regular_files(product, capsys, tmp_path, deadline, entry, kind, error):
+    """Codex review of PR #133: case loading followed symlinks, which can lead out of the repository, and read FIFOs
+    and device files, whose read can block or never end. Such an entry as a case folder, case.toml or change.patch
+    makes its case an error before any review, and the eval reads no bytes from it, here a valid case's outside the
+    repository or the bytes that the FIFO holds."""
+    folder = product.checkout / ".github/review-cases/role-missing"
+    outside = tmp_path / "outside"
+    shutil.copytree(folder, outside)
+    path = folder / entry
+    shutil.rmtree(path) if path.is_dir() else path.unlink()
+    if kind == "symlink":
+        path.symlink_to(outside / entry)
+    else:
+        os.mkfifo(path)
+        # The FIFO holds its bytes while the test keeps both of its ends open. A read by the eval would take them.
+        ends = [os.open(path, os.O_RDONLY | os.O_NONBLOCK), os.open(path, os.O_WRONLY | os.O_NONBLOCK)]
+        os.write(ends[1], b"held")
+    try:
+        code, out, err = product.evaluate(capsys)
+        if kind == "FIFO":
+            assert os.read(ends[0], 4096) == b"held"
+    finally:
+        if kind == "FIFO":
+            for end in ends:
+                os.close(end)
+    assert code == 1 and not out and err == f"review_eval: role-missing: {error.format(path=path)}\n"
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
+    assert not product.logs.exists()
+
+
+@pytest.mark.parametrize("link", [".github", ".github/review-cases"])
+def test_a_symlink_on_the_path_to_the_cases_stops_the_eval(product, capsys, tmp_path, link):
+    """The eval reads only case files inside the repository, so it follows no symlink from the checkout to them."""
+    path = product.checkout / link
+    shutil.copytree(path, tmp_path / "outside")
+    shutil.rmtree(path)
+    path.symlink_to(tmp_path / "outside")
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and not out and err == f"review_eval: refusing to follow the symlink {path}\n"
+    assert not product.reviews and not product.logs.exists()
+
+
+@pytest.mark.parametrize("swapped", ["checkout", "hub"])
+def test_a_symlink_that_replaces_the_checkout_after_its_check_stops_the_eval(product, capsys, monkeypatch, tmp_path,
+                                                                             swapped):
+    """Codex review of PR #136: the eval resolved the checkout's path before it opened the folders to the cases without
+    following a symlink. So a symlink that replaced the checkout or its hub after owned_repo() checked it led the eval
+    to the cases of another folder."""
+    path = product.checkout if swapped == "checkout" else product.checkout.parent
+    moved = tmp_path / "moved"
+    checks = review_eval.owned_repo
+
+    def swaps_after_the_check(target):
+        checked = checks(target)
+        path.rename(moved)
+        path.symlink_to(moved)
+        return checked
+    monkeypatch.setattr(review_eval, "owned_repo", swaps_after_the_check)
+    try:
+        code, out, err = product.evaluate(capsys)
+    finally:
+        if path.is_symlink():
+            path.unlink()
+            moved.rename(path)
+    assert code == 1 and not out and err == f"review_eval: refusing to follow the symlink {path}\n"
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
+    assert not product.logs.exists() and not (moved.parent / "moved-wt").exists()
 
 
 @pytest.mark.parametrize(("options", "error"), [
@@ -633,6 +788,132 @@ def test_a_git_failure_with_byte_stderr_is_the_error_of_its_case(product, capsys
     assert clean["id"] == "clean-award" and clean["result"] == "error"
     assert clean["error"].startswith("fatal: ") and "\n" not in clean["error"]
     assert f"clean-award: error: {clean['error']}" in err.splitlines()
+
+
+# Synthetic only: no real credential.
+FAKE_TOKEN = "fake-token-0000-for-tests"
+ORIGIN_WITH_TOKEN = f"https://x-access-token:{FAKE_TOKEN}@github.com/octo/project.git"
+
+
+@pytest.mark.parametrize(("failure", "error"), [
+    ("timeout", "git clone timed out after 60 seconds"),
+    ("diagnostic", "fatal: unable to access 'https://<redacted>@github.com/octo/project.git/': Could not resolve "
+                   "host: github.com"),
+    ("silent", "git clone failed with exit status 128"),
+])
+def test_no_credential_in_origin_reaches_the_report_or_stderr(product, capsys, monkeypatch, failure, error):
+    """Codex review of PR #133: a clone that timed out was the error of its case with its whole command, which holds
+    origin's URL. That URL can hold a credential, and Git's diagnostics can show it. A command that times out or fails
+    without error output is named by its step, and each URL in an error hides its user information."""
+    git(product.checkout, "remote", "set-url", "origin", ORIGIN_WITH_TOKEN)
+    product.url, failed = ORIGIN_WITH_TOKEN, []
+    reads_origin = subprocess.run
+
+    def first_clone_fails(cmd, **kw):
+        """Raise what subprocess.run raises for the clone."""
+        if cloned(cmd) and not failed:
+            failed.append([str(part) for part in cmd])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            stderr = {"diagnostic": f"fatal: unable to access '{ORIGIN_WITH_TOKEN}/': Could not resolve host: "
+                                    "github.com\n", "silent": ""}[failure]
+            raise subprocess.CalledProcessError(128, cmd, "", stderr)
+        return reads_origin(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", first_clone_fails)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and ORIGIN_WITH_TOKEN in failed[0]
+    assert out == ["caught 1/2, false alarms 0/0, errors 1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    report = (product.logs / "review-eval-2026-12-18.json").read_text(encoding="utf-8")
+    assert FAKE_TOKEN not in report and FAKE_TOKEN not in err
+    clean = json.loads(report)["cases"][0]
+    assert clean["id"] == "clean-award" and clean["result"] == "error" and clean["error"] == error
+    assert f"clean-award: error: {error}" in err.splitlines()
+
+
+@pytest.mark.parametrize("space", [" ", "\t", "\xa0"], ids=["space", "tab", "no-break space"])
+def test_an_origin_url_with_whitespace_stops_the_eval_before_git_gets_it(product, capsys, monkeypatch, space):
+    """Codex review of PR #136: a token pasted with whitespace passes new_hub's check of origin, but the search for a
+    URL's user information ends at whitespace. Git can show the URL in its diagnostics, as GIT_TRACE=1 does with each
+    argument of a command, so the eval gives no Git command such a URL, and its error names none."""
+    origin = f"https://x-access-token:{FAKE_TOKEN}{space}@github.com/octo/project.git"
+    git(product.checkout, "remote", "set-url", "origin", origin)
+    product.url = origin
+    reads_origin = subprocess.run
+
+    def traced(cmd, **kw):
+        """Fail as Git does with GIT_TRACE=1 for a command that gets the URL."""
+        if origin in cmd:
+            stderr = f"trace: built-in: git {' '.join(cmd[1:])}\nfatal: unable to access the remote\n"
+            raise subprocess.CalledProcessError(128, cmd, "", stderr)
+        return reads_origin(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", traced)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and not out and FAKE_TOKEN not in err
+    assert err == "review_eval: origin's URL holds whitespace, so Git's diagnostics could show its user information\n"
+    assert not [cmd for cmd in product.calls if any(FAKE_TOKEN in part for part in cmd)]
+    assert not product.reviews and not list(product.logs.glob("review-eval-*"))
+
+
+def test_no_credential_that_a_reviewer_shows_reaches_the_report_or_stderr(product, capsys):
+    """Codex review of PR #136: only the eval's errors hid user information. A reviewer that shows Git's diagnostic of
+    origin's URL, in place of a verdict or in its findings and notes, put the credential in the report."""
+    diagnostic = f"fatal: unable to access '{ORIGIN_WITH_TOKEN}/': Could not resolve host: github.com"
+    shown = ("fatal: unable to access 'https://<redacted>@github.com/octo/project.git/': Could not resolve host: "
+             "github.com")
+
+    def reviewer(diff):
+        if "churn" in diff:
+            return diagnostic
+        if "-Senior" in diff:
+            return {"verdict": "changes", "findings": [f"L1: The role is missing. {diagnostic}"], "notes": [diagnostic]}
+        return careful_reviewer(diff)
+    product.reviewer = reviewer
+    code, out, err = product.evaluate(capsys)
+    assert code == 1
+    assert out == ["caught 1/2, false alarms 0/0, errors 1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    report = (product.logs / "review-eval-2026-12-18.json").read_text(encoding="utf-8")
+    assert FAKE_TOKEN not in report and FAKE_TOKEN not in err
+    cases = {case["id"]: case for case in json.loads(report)["cases"]}
+    clean = cases["clean-award"]
+    assert clean["result"] == "error" and clean["output"] == f"{shown}\n"
+    assert f"clean-award: error: {clean['error']}" in err.splitlines()
+    role = cases["role-missing"]
+    assert role["result"] == "caught" and role["caught_checks"] == ["L1"]
+    assert role["findings"] == [f"L1: The role is missing. {shown}"] and role["notes"] == [shown]
+    assert json.loads(role["output"]) == {"verdict": "changes", "findings": role["findings"], "notes": [shown]}
+
+
+@pytest.mark.parametrize(("diagnostic", "shown"), [
+    ("fatal: unable to access 'https://agent:fake-token@github.com/octo/project.git/': timed out",
+     "fatal: unable to access 'https://<redacted>@github.com/octo/project.git/': timed out"),
+    ("fatal: HTTPS://fake-token@github.com/octo/project and ssh+git://a:p@ss@example.com:22/r failed",
+     "fatal: HTTPS://<redacted>@github.com/octo/project and ssh+git://<redacted>@example.com:22/r failed"),
+    ("fatal: https://github.com/octo/project@main, mail agent@example.com",
+     "fatal: https://github.com/octo/project@main, mail agent@example.com"),
+])
+def test_an_error_hides_the_user_information_of_each_url(diagnostic, shown):
+    for stderr in (diagnostic, diagnostic.encode()):
+        assert review_eval.failure(subprocess.CalledProcessError(128, ["git", "fetch"], stderr=stderr)) == shown
+
+
+LONG_WORD = "a" * 100_000
+
+
+@pytest.mark.parametrize("diagnostic", [
+    # git apply shows each line that it warns about, which can be one long word.
+    f"<stdin>:2: trailing whitespace.\n+{LONG_WORD} \nerror: patch failed: resume.md:1\nerror: resume.md: patch "
+    "does not apply",
+    f"error: {LONG_WORD}://",
+    f"error: https://{LONG_WORD}",
+])
+def test_an_error_hides_user_information_in_time_that_grows_with_its_length(diagnostic):
+    """Codex review of PR #136: the search for a URL tried a scheme from each letter of a long word, to its end, so a
+    long diagnostic of Git took seconds to show, longer than Git took to fail."""
+    error = subprocess.CalledProcessError(1, ["git", "apply", "--index", "-"], stderr=diagnostic)
+    start = time.perf_counter()
+    shown = review_eval.failure(error)
+    assert time.perf_counter() - start < 1
+    assert shown == " ".join(diagnostic.splitlines())
 
 
 def test_an_unready_home_stops_the_eval_without_a_report(product, capsys, monkeypatch):

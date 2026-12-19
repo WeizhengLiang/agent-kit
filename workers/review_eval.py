@@ -8,7 +8,9 @@ A product repository keeps each case in .github/review-cases/<id>/, with synthet
 
 Usage: review_eval.py --repo CHECKOUT [--reviewer codex|claude] [--case ID]
 
-The cases come from the checkout's files, which the eval reads before the first review. Each case gets a clone of main
+The cases come from the checkout's files, which the eval reads before the first review. It reads them only as real
+folders and regular files inside the checkout: a symlink, FIFO or device file as a case folder, case.toml or
+change.patch makes that case an error, and the eval reads nothing from it. Each case gets a clone of main
 like autopilot's review clone, with its patch committed on a local branch. The clone's files leave out the cases, which
 name what the reviewer should find, but git in the clone can still show them from main. The reviewer gets autopilot's
 review command and prompt, with the lens on main, in a run slot. Every case reviews against the main that the first
@@ -18,10 +20,16 @@ that the environment names, such as GIT_DIR in a Git hook.
 
 A flaw case is caught when the verdict requests changes or, in shadow mode, when a note cites one of its check ids. A
 finding or a note must also show the flaw: cite one of its check ids or, for a case without check ids, contain one of
-its keywords in any letter case. A source link's line anchor, such as #L12, cites no check. Without a lens, a finding
-can be an object, whose texts count and whose field names do not, and a list of text notes still counts. A control
-case is a false alarm when the verdict requests changes. A case without a valid verdict is an error and counts in
-neither total.
+its keywords in any letter case. A finding or a note cites a check when it starts with the check id and a colon, after
+optional list markup and a priority tag such as [P1]. A pair of Markdown emphasis or code marks can wrap the id. Each
+list item at the start of a line cites as a finding of its own, as each of Codex's native comments, which autopilot
+keeps in one finding, but not one in a fenced code block, which shows an example such as a diff. A line reference
+elsewhere, such as [L1](resume.md#L1), cites no check. Without a lens, a finding can be an object, whose texts count
+and whose field names do not, and a list of text notes still counts. A control case is a false alarm when the verdict
+requests changes. A case without a valid verdict is an error and counts in neither total. Its error names a command
+that timed out by its step. The report and the errors hide the user information of each URL, which can hold a
+credential, also in what the reviewer returns. An origin URL with whitespace, where that user information could
+continue unhidden, stops the eval before any Git command gets it.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -32,6 +40,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,8 +80,20 @@ COMMIT = ["-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "
           "commit", "--quiet", "--no-verify"]
 # The variables of the environment that name Git's repository, but not its settings, which are the owner's.
 SETTINGS_FROM_THE_ENVIRONMENT = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
-# A source link's line anchor, such as #L12, #L12-L20 or #L3C5-L4C2, which cites no lens check.
-LINE_ANCHOR = re.compile(r"#L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?")
+# The start of a finding or note that cites a lens check, as the lens prompt asks: the check id and a colon, after
+# optional list markup and a priority tag such as [P1]. A pair of Markdown emphasis or code marks can wrap the id, with
+# the colon inside or after them, as **L1:** or `L1`:.
+CITATION = re.compile(rf"\s*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\[P\d+\][ \t]*)?(?P<mark>\*{{1,3}}|_{{1,3}}|`)?"
+                      rf"(?P<check>{CHECK_ID.pattern})(?(mark)(?:(?P=mark):|:(?P=mark))|:)")
+# A list item, at the start of a line: a comment of its own, as each of Codex's native comments, which autopilot keeps
+# in one finding. A comment's body is indented.
+ITEM = re.compile(r"(?:[-*+]|\d+[.)])[ \t]")
+# A fence of a fenced code block, after any indentation: three or more backticks or tildes, and an opening fence's info
+# string.
+FENCE = re.compile(r"[ \t]*(?P<marks>`{3,}|~{3,})(?P<info>.*)")
+# A URL's user information, such as the user and token in https://user:token@host/, which can be a credential. The
+# search starts at each :// whatever the scheme before it, so it reads a long word of Git's diagnostics only once.
+USER_INFO = re.compile(r"://[^/?#\s]+@")
 
 
 def leave_the_callers_repository():
@@ -101,13 +122,28 @@ def hooks_off(names):
     return [*GIT, *(arg for name in sorted(names) for arg in ("-c", f"hook.{name}.enabled=false"))]
 
 
+class UnsafeOrigin(ValueError):
+    """origin's URL holds whitespace. Every case clones origin, so it stops the eval."""
+
+
+def origin_url(repo):
+    """origin's URL in the checkout repo, before any Git command gets it. Raise UnsafeOrigin when the URL holds
+    whitespace, such as after a token that was pasted with a space: new_hub's check of origin passes it, but USER_INFO
+    ends at whitespace, and Git can show the URL in its diagnostics, as GIT_TRACE=1 does with each argument of a
+    command."""
+    origin = run([*GIT, "remote", "get-url", "origin"], cwd=repo).stdout.strip()
+    if re.search(r"\s", origin):
+        raise UnsafeOrigin("origin's URL holds whitespace, so Git's diagnostics could show its user information")
+    return origin
+
+
 def clone_hook_names(repo, wt, branches):
     """The names of the hooks that Git's settings define for git clone into wt and for the clone on each of the
     branches: those of the checkout, where git clone runs, and those of the clone, whose settings can include a file
     only for its folder, for its branch or for its origin's URL. git clone, and git init, run reference-transaction
     hooks. So the clone's names come from a stand-in for it, which no Git command makes, and which goes before the
     clone comes."""
-    origin = run([*GIT, "remote", "get-url", "origin"], cwd=repo).stdout.strip()
+    origin = origin_url(repo)
     stand_in = wt / ".git"
     try:
         for folder in ("objects", "refs"):
@@ -130,11 +166,23 @@ def require_hooks_off(wt, names):
                            + ", ".join(sorted(late)))
 
 
-def load_case(folder):
-    """The case in folder, or raise ValueError with each error found."""
-    path = folder / "case.toml"
+def load_case(cases, case_id):
+    """The case case_id in the open folder cases, or raise ValueError with each error found."""
     try:
-        case = tomllib.loads(path.read_text(encoding="utf-8"))
+        fd = cases.open(case_id, os.O_RDONLY | os.O_DIRECTORY)
+    except NotADirectoryError:  # such as a FIFO or a device file
+        raise ValueError(f"{cases.path / case_id} is not a folder") from None
+    try:
+        return read_case(review_grade.Folder(fd, cases.path / case_id))
+    finally:
+        os.close(fd)
+
+
+def read_case(folder):
+    """The case in the open folder, from its regular files case.toml and change.patch."""
+    path = folder.path / "case.toml"
+    try:
+        case = tomllib.loads(folder.read(path.name))
     except (OSError, ValueError) as exc:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         raise ValueError(f"cannot read {path}: {exc}") from exc
     case.setdefault("keywords", [])
@@ -153,41 +201,79 @@ def load_case(folder):
     elif case.get("expect") == "approve" and (checks or keywords):
         errors.append("a control case has no flaw, so it takes no checks or keywords")
     # The patch goes with the issue and the expectations that the eval reads now, also when the file changes later.
+    patch, why = b"", "missing or empty"
     try:
-        patch = (folder / "change.patch").read_bytes()
-    except OSError:
-        patch = b""
+        with os.fdopen(folder.file("change.patch", os.O_RDONLY), "rb") as file:
+            patch = file.read()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:  # such as a symlink, a FIFO or a folder
+        why = f"unreadable: {exc}"
     if not patch:
-        errors.append("change.patch is missing or empty")
+        errors.append(f"change.patch is {why}")
     if errors:
         raise ValueError("; ".join(errors))
-    return {"id": folder.name, **case, "patch": patch}
+    return {"id": folder.path.name, **case, "patch": patch}
 
 
 def load_cases(repo, only=None):
     """The checkout's cases by id, or only the case only. Raise ValueError with each error of each case, before any
-    review spends a run."""
+    review spends a run.
+
+    Each folder from the root to a case's files opens without following a symlink, which could lead out of the
+    repository, and only regular files are read: a read of a FIFO or a device file could block or never end. So each
+    entry of the cases folder that is not a regular file is a case, and one that is not a real folder is an error. The
+    checkout's path stays as owned_repo() checked it: a symlink that replaced the checkout or a folder above it since
+    then stops the eval."""
     folder = Path(repo) / CASES
-    ids = sorted(p.name for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []
-    if not ids:
-        raise ValueError(f"{folder} holds no cases")
-    if only is not None:
-        if only not in ids:
-            raise ValueError(f"no case {only!r} in {folder}")
-        ids = [only]
-    cases, errors = [], []
-    for case_id in ids:
-        try:
-            cases.append(load_case(folder / case_id))
-        except ValueError as exc:
-            errors.append(f"{case_id}: {exc}")
+    try:
+        with review_grade.walk(folder) as at:
+            ids = sorted(name for name in os.listdir(at.fd)
+                         if (entry := at.entry(name)) and not stat.S_ISREG(entry.st_mode))
+            if not ids:
+                raise ValueError(f"{folder} holds no cases")
+            if only is not None:
+                if only not in ids:
+                    raise ValueError(f"no case {only!r} in {folder}")
+                ids = [only]
+            cases, errors = [], []
+            for case_id in ids:
+                try:
+                    cases.append(load_case(at, case_id))
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{case_id}: {exc}")
+    except FileNotFoundError:
+        raise ValueError(f"{folder} holds no cases") from None
     if errors:
         raise ValueError("; ".join(errors))
     return cases
 
 
+def comment_starts(text):
+    """Where the comments of a finding or a note start: at its start, and at each list item at the start of a line that
+    is not in a fenced code block, whose lines show an example, such as a diff. A fenced code block ends at a fence of
+    its marks, at least as many, or at the next line that is less indented than its opening fence: that line ends a
+    list item that holds the block, such as a native comment of Codex's, whose body is indented."""
+    starts, offset, fence = [0], 0, None  # fence: the marks and the indentation of the open block's fence
+    for line in text.split("\n"):
+        indent, found = len(line) - len(line.lstrip(" \t")), FENCE.match(line)
+        if fence and line.strip() and indent < fence[1]:
+            fence = None
+        if fence:
+            if found and found["marks"].startswith(fence[0]) and not found["info"].strip():
+                fence = None
+        elif found and not (found["marks"][0] == "`" and "`" in found["info"]):
+            fence = found["marks"], indent
+        elif offset and ITEM.match(line):
+            starts.append(offset)
+        offset += len(line) + 1
+    return starts
+
+
 def cites(text, check):
-    return re.search(rf"\b{check}\b", LINE_ANCHOR.sub(" ", text)) is not None
+    """Whether a finding or note cites the check: one of its comments starts with the check id and a colon. A line
+    reference elsewhere, such as the label or the anchor of [L1](resume.md#L1), cites no check."""
+    return any((match := CITATION.match(text, start)) and match["check"] == check for start in comment_starts(text))
 
 
 def texts(items):
@@ -221,11 +307,43 @@ def result(case, verdict, findings, notes, mode):
     return "caught" if caught else "missed"
 
 
+def step(cmd):
+    """What a command does, for an error: its program and, for Git, its subcommand, such as git clone. Its other
+    arguments, such as a clone's URL, can hold a credential."""
+    words = cmd.split() if isinstance(cmd, str) else [os.fsdecode(word) for word in cmd]
+    program, rest = Path(words[0]).name, iter(words[1:])
+    if program == "git":
+        for word in rest:
+            if word in ("-c", "-C"):
+                next(rest, None)
+            elif not word.startswith("-"):
+                return f"git {word}"
+    return program
+
+
+def redact(value):
+    """value with the user information of each URL hidden, in a text and in each text of a list or a dict: origin's URL
+    can hold a credential, and Git's diagnostics can show it, also through a reviewer."""
+    if isinstance(value, str):
+        return USER_INFO.sub("://<redacted>@", value)
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, dict):
+        return {redact(key): redact(item) for key, item in value.items()}
+    return value
+
+
 def failure(exc):
-    """detail(exc), also for a Git command that ran for bytes, whose error output is bytes."""
-    if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes):
-        exc = subprocess.CalledProcessError(exc.returncode, exc.cmd, exc.output, exc.stderr.decode(errors="replace"))
-    return detail(exc)
+    """detail(exc) without a credential, also for a Git command that ran for bytes, whose error output is bytes. A
+    command that timed out or failed without error output is named by its step, and the text is redacted."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{step(exc.cmd)} timed out after {exc.timeout:g} seconds"
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        if not stderr:
+            return f"{step(exc.cmd)} failed with exit status {exc.returncode}"
+        exc = subprocess.CalledProcessError(exc.returncode, exc.cmd, exc.output, stderr)
+    return redact(detail(exc))
 
 
 class Eval:
@@ -274,7 +392,7 @@ class Eval:
                 issue = {"number": NUMBER, "title": case["title"], "body": case["issue"]}
                 verdict = autopilot_review.run_review(wt, scratch, self.reviewer, self.repo, head, issue, lens,
                                                       out=out)
-        except launcher.HomeNotReady:  # every later case would fail alike
+        except (launcher.HomeNotReady, UnsafeOrigin):  # every later case would fail alike
             raise
         except ERRORS as exc:
             return {**record, "result": "error", "error": failure(exc), "output": out.getvalue()}
@@ -290,8 +408,9 @@ class Eval:
 
 
 def summarize(remote, reviewer, ran, records):
-    """The eval's report: its counts, each check's counts, and each case's record. A case without a valid verdict
-    counts in neither total. A check counts a catch only when the review cites it."""
+    """The eval's report, redacted: its counts, each check's counts, and each case's record, whose reviewer output,
+    findings and notes can show Git's diagnostics. A case without a valid verdict counts in neither total. A check
+    counts a catch only when the review cites it."""
     valid = [record for record in records if record["result"] != "error"]
     levels = {check.id: check.level for check in ran.lens.checks} if ran.lens else {}
     named = {check for record in records for check in record["checks"]} - set(levels)
@@ -301,14 +420,14 @@ def summarize(remote, reviewer, ran, records):
         reviewed = [record for record in cases if record["result"] != "error"]
         checks.append({"id": check, "level": levels.get(check), "cases": len(cases), "reviewed": len(reviewed),
                        "caught": sum(check in record["caught_checks"] for record in reviewed)})
-    return {
+    return redact({
         "repository": remote, "reviewer": reviewer, "main": ran.main, "lens_mode": ran.lens and ran.lens.mode,
         "lens_error": ran.lens_error or None,
         "caught": sum(record["result"] == "caught" for record in valid),
         "flaws": sum(record["expect"] == "changes" for record in valid),
         "false_alarms": sum(record["result"] == "false alarm" for record in valid),
         "controls": sum(record["expect"] == "approve" for record in valid),
-        "errors": len(records) - len(valid), "checks": checks, "cases": records}
+        "errors": len(records) - len(valid), "checks": checks, "cases": records})
 
 
 def lines(report):
