@@ -52,7 +52,7 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 
 `## Blocking`, directly after `## Mode`, says which problems block a merge. It holds one line: `all` or `contract`. A lens without it works as `all`.
 
-- With `all`, any problem that the reviewer finds is a finding, and any finding requests changes.
+- With `all`, the reviewer works as before the bar. A problem outside the checks, such as an edge case outside the Done check, can be a finding, and any finding requests changes. The checks keep the mode rules above: in `shadow` mode, a failed check is a note. In `block` mode, a failed `[required]` check is a finding, and a failed `[advice]` check is a note.
 - With `contract`, a finding is only an unmet Done check item or, in `block` mode, a failed `[required]` check. Every other problem is a note: other bugs, style, edge cases and failed `[advice]` checks. In `shadow` mode, only the Done check blocks.
 
 The template sets `contract`. Late findings on edge cases outside the Done check cost fix rounds and owner hand-offs.

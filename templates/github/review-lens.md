@@ -7,7 +7,8 @@ In `shadow` mode, a failed check is a note. A note never blocks a merge.
 In `block` mode, a failed `[required]` check requests changes. An `[advice]` check never blocks.
 `## Blocking` sets which problems block a merge. With `contract`, only an unmet Done check item, or a failed
 `[required]` check in `block` mode, requests changes. Every other problem, such as an edge case, is a note.
-With `all`, or without the section, any problem that the reviewer finds requests changes.
+With `all`, or without the section, a problem outside the checks, such as an edge case, can also request changes.
+The checks keep the mode rules above.
 A change to this file is a normal issue and PR. The owner approves each change.
 
 ## Mode

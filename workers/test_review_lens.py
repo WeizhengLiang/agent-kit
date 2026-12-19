@@ -1,5 +1,6 @@
 """Exercise the review lens parser and its command line."""
 import dataclasses
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,18 @@ def test_template_is_a_shadow_contract_lens_without_checks():
     assert headings == ["## Mode", "## Blocking", "## Judge", "## Checks", "## Ignore", "## Sources"]
     header = text[:text.index("## Mode")]
     assert "`contract`" in header and "`all`" in header
+
+
+@pytest.mark.parametrize("doc", [TEMPLATE, KIT / "skills/coordinator/references/review-lens.md"],
+                         ids=["template", "coordinator-guide"])
+def test_docs_keep_the_mode_rules_under_the_bar_all(doc):
+    """Under all, a failed check in shadow mode and a failed [advice] check stay notes, as all_rules() asks. The docs
+    said that every problem blocks under all, so a coordinator could block a PR that autopilot approves. Review of
+    PR #140."""
+    text = doc.read_text(encoding="utf-8")
+    assert "any problem that the reviewer finds" not in text
+    rule = re.split(r"\n\n|\n- ", text[text.index("With `all`"):], maxsplit=1)[0]
+    assert "outside the checks" in rule and "mode rules" in rule
 
 
 def test_template_names_no_machine_path():
