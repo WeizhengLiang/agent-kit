@@ -297,7 +297,9 @@ def test_create_repo_seeds_main_before_protection_and_labels(offline, check, vis
     assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
     lens = remote_git("show", "main:.github/review-lens.md")
     assert lens == (KIT / "templates/github/review-lens.md").read_bytes()
-    assert review_lens.parse_lens(lens.decode()).checks == ()  # reviews stay as they were until the owner adds checks
+    seeded = review_lens.parse_lens(lens.decode())
+    assert seeded.checks == ()  # reviews stay as they were until the owner adds checks
+    assert seeded.blocking == "contract"  # then only the Done check and the [required] checks block
     # The template names the default check `ci`. The seeded guide names the hub's required check instead.
     guide = (KIT / "templates/github/CONTRIBUTING.md").read_text(encoding="utf-8")
     assert guide.count("`ci`") >= 2

@@ -10,6 +10,10 @@ from pathlib import Path
 
 PATH = ".github/review-lens.md"
 SECTIONS = ("Mode", "Judge", "Checks", "Ignore", "Sources")
+# The optional section directly after ## Mode. With "contract", only the Done check and, in block mode, the [required]
+# checks make findings. A lens without it works as "all", as before the section.
+BLOCKING = "Blocking"
+BARS = ("all", "contract")
 MODES = ("shadow", "block")
 LEVELS = ("required", "advice")
 PRIVATE = "private copy in the hub"
@@ -39,6 +43,7 @@ class Source:
 @dataclass(frozen=True)
 class Lens:
     mode: str
+    blocking: str
     judge: str
     checks: tuple
     ignore: tuple
@@ -76,8 +81,10 @@ def parse_lens(text):
     text = re.sub(r"(?ms)^<!--(?:(?!-->).)*-->[ \t]*$", "", re.sub(r"\r\n?", "\n", text))
     parts = re.split(r"(?m)^## +(.*?)[ \t]*$", text)
     names, bodies = parts[1::2], parts[2::2]
-    if tuple(names) != SECTIONS:
-        raise LensError(["expected the sections " + ", ".join(f"## {name}" for name in SECTIONS) +
+    # A lens without ## Blocking gets the error of a lens before the section.
+    expected = (SECTIONS[0], BLOCKING, *SECTIONS[1:]) if BLOCKING in names else SECTIONS
+    if tuple(names) != expected:
+        raise LensError(["expected the sections " + ", ".join(f"## {name}" for name in expected) +
                          " in this order, got " + (", ".join(names) or "none")])
     body = dict(zip(names, bodies))
     errors, ids = [], set()
@@ -92,6 +99,11 @@ def parse_lens(text):
         errors.append("## Mode needs one line: shadow or block")
     elif mode[0] not in MODES:
         errors.append(f"unknown mode {mode[0]!r}; use shadow or block")
+    bar = body.get(BLOCKING, BARS[0]).split()
+    if len(bar) != 1:
+        errors.append("## Blocking needs one line: all or contract")
+    elif bar[0] not in BARS:
+        errors.append(f"unknown blocking bar {bar[0]!r}; use all or contract")
     judge = " ".join(body["Judge"].split())
 
     source_errors, sources = [], []
@@ -139,7 +151,7 @@ def parse_lens(text):
     errors += source_errors
     if errors:
         raise LensError(errors)
-    return Lens(mode[0], judge, tuple(checks), tuple(ignore), tuple(sources))
+    return Lens(mode[0], bar[0], judge, tuple(checks), tuple(ignore), tuple(sources))
 
 
 def main(argv=None):
