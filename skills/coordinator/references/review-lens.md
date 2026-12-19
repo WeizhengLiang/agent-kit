@@ -48,6 +48,18 @@ Keep `shadow` mode for about 10 reviewed PRs. Read their `notes` rows in the aut
 Read the counts in "Measure the reviewer" below.
 Then ask the owner to approve the switch to `block` mode. In `block` mode, a failed `[required]` check requests changes. An `[advice]` check stays a note.
 
+## Set the blocking bar
+
+`## Blocking`, directly after `## Mode`, says which problems block a merge. It holds one line: `all` or `contract`. A lens without it works as `all`.
+
+- With `all`, any problem that the reviewer finds is a finding, and any finding requests changes.
+- With `contract`, a finding is only an unmet Done check item or, in `block` mode, a failed `[required]` check. Every other problem is a note: other bugs, style, edge cases and failed `[advice]` checks. In `shadow` mode, only the Done check blocks.
+
+The template sets `contract`. Late findings on edge cases outside the Done check cost fix rounds and owner hand-offs.
+
+With `contract`, nothing outside the Done check and the `[required]` checks blocks a merge. So when you plan an issue, put every must-have into its Done check, or into a `[required]` check of the lens.
+Read the notes with `python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs" list`. File a follow-up issue for each note that matters. Then grade the notes as "Measure the reviewer" describes, so `list` shows only the new ones.
+
 ## Measure the reviewer
 
 Each review keeps its verdict in `<repo>-wt/logs/reviews/`, one JSON file for each review. It holds the findings, the notes, the lens mode and the lens check ids.
@@ -125,6 +137,8 @@ A false alarm shows a check that makes noise. Sharpen or drop it.
 - With a valid lens, the reviewer returns notes beside its findings. The log gets a `notes` row for the PR.
 - An unmet Done item is always a finding, also when it repeats a lens check.
 - In `block` mode, a failed `[required]` check is a finding that starts with the check id and a colon, such as `L3:`.
+- With the bar `contract`, the reviewer is asked to write every other problem as a note. A note about a lens check starts with its id and a colon.
+- The bar changes only what the reviewer is asked. A finding that the bar would make a note still requests changes.
 - The code only makes a verdict stricter. It never moves a finding to the notes.
 - With a lens, any finding requests changes, in both modes. This rule reads no check id, so no format gets around it.
 - Notes never change the verdict. A fix round gets only the findings.
