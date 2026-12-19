@@ -13,6 +13,7 @@ import pytest
 
 import autopilot as ap
 import merge_pr
+import review_grade
 import run_workers as launcher
 import setup_claude_home
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
@@ -740,3 +741,31 @@ def test_each_review_has_a_review_row_that_names_its_stored_verdict(world, monke
                                                         for head in (HEAD, SECOND_COMMIT)]
     assert {path.name: json.loads(path.read_text())["head"] for path in folder.iterdir()} == {
         f"pr20-{head[:12]}.json": head for head in (HEAD, SECOND_COMMIT)}
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["stored", "store-failed"])
+def test_a_review_row_names_its_verdict_where_audit_would_change_the_path(world, monkeypatch, tmp_path, stored):
+    """Review of PR #131: audit() writes each field with its runs of whitespace collapsed, so in a hub at "product  hub"
+    the review row named a file that does not exist. That row, and the failure row of a verdict that could not be
+    stored, name the file relative to the logs folder, which holds the audit log."""
+    hub = world.repo.parent.rename(world.repo.parent.with_name("product  hub"))
+    owner = tmp_path / "production"
+    (owner / "hubs.toml").write_text("hubs = " + json.dumps([str(owner), str(hub)]))
+    monkeypatch.chdir(hub / "notes/today")
+    world.repo = hub / "project"
+    if not stored:
+        def store(path, review):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(review_grade, "store", store)
+    assert world.execute() == 0
+    assert world.prs[0]["state"] == "MERGED"
+    logs = hub / "project-wt/logs"
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    [review] = [r for r in rows if r[2] == "review"]
+    assert review[4] == f"reviews/pr20-{HEAD[:12]}.json"
+    if stored:
+        assert json.loads((logs / review[4]).read_text(encoding="utf-8"))["head"] == HEAD
+        assert not [r for r in rows if r[2] == "failure"]
+    else:
+        [failure] = [r for r in rows if r[2] == "failure"]
+        assert failure[4] == review[4] and (logs / failure[4]).read_bytes() == b""
