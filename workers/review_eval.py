@@ -32,15 +32,15 @@ that timed out by its step.
 Git's diagnostics can show origin's URL, also through a reviewer. So the eval reads that URL once, before anything
 parses it or any Git command gets it, checks with it that origin is the checkout's repository in the hub, as new_hub
 does, and every clone reads that URL. It reads no push URL: it pushes nothing. The eval stops, and names no URL, when
-the URL could carry a credential: when it has user information, such as in https://user:token@host/, other than SSH's
-user git in ssh://git@host/... or git@host:owner/repo.git, or more than a host and a port before its path; when its
-path is more than owner/repo, such as with a query or a fragment; when it is neither an https:// or ssh:// URL nor
-git@host:owner/repo.git, such as //user:token@host/...; or when it holds whitespace, a control character or a character
-other than ASCII, such as a fullwidth @. It also stops, before git clone gets the URL, when Git's settings for a clone,
-such as url.<base>.insteadOf, would give it another URL, and, without Git's error output, which can show the URL, when
-Git cannot read the URL, such as with transfer.credentialsInUrl=die. Each clone names its remote origin, whatever
-clone.defaultRemoteName says. As a second guard, the report and the errors hide the user information of each URL, also
-in what the reviewer returns.
+origin has more than one URL, or when the URL could carry a credential: when it has user information, such as in
+https://user:token@host/, other than SSH's user git in ssh://git@host/... or git@host:owner/repo.git, or more than a
+host and a port before its path; when its path is more than owner/repo, such as with a query or a fragment; when it is
+neither an https:// or ssh:// URL nor git@host:owner/repo.git, such as //user:token@host/...; or when it holds
+whitespace, a control character or a character other than ASCII, such as a fullwidth @. It also stops, before git clone
+gets the URL, when Git's settings for a clone, such as url.<base>.insteadOf, would give it another URL, and, without
+Git's error output, which can show the URL, when Git cannot read the URL, such as with transfer.credentialsInUrl=die.
+Each clone names its remote origin, whatever clone.defaultRemoteName says. As a second guard, the report and the errors
+hide the user information of each URL, also in what the reviewer returns.
 
 It prints `caught X/Y, false alarms A/B` and a line for each lens check id, which counts the catches that cite that
 check, and stores the report in <repo>-wt/logs/review-eval-<date>.json. review_grade.py summary and the daily report
@@ -109,6 +109,11 @@ FENCE = re.compile(r"[ \t]*(?P<marks>`{3,}|~{3,})(?P<info>.*)")
 ONE_LINE_BLOCK = re.compile(r"[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|#{1,6}(?:[ \t].*)?)")
 # The start of a block quote, after any indentation, which ends a paragraph. Its own text can be a paragraph.
 QUOTE = re.compile(r"[ \t]*>")
+# A Setext heading's underline, after any indentation: one or more =, or one or more -, and only spaces and tabs after
+# them. After a paragraph's line it makes the paragraph a heading, also as a single -, which no list item can be there.
+SETEXT_UNDERLINE = re.compile(r"[ \t]*(?:=+|-+)[ \t]*")
+# A line's end, as Markdown reads it: a line feed, a carriage return, or a carriage return and a line feed.
+LINE_END = re.compile(r"(\r\n?|\n)")
 # A URL's user information, such as the user and token in https://user:token@host/, which can be a credential. The
 # search starts at each :// whatever the scheme before it, so it reads a long word of Git's diagnostics only once.
 USER_INFO = re.compile(r"://[^/?#\s]+@")
@@ -200,10 +205,15 @@ def origin_urls(folder, *options):
 
 def origin_url(repo):
     """origin's URL in the checkout repo, which the eval reads once, before anything parses it or any Git command gets
-    it, for its check of the checkout and every clone. Raise UnsafeOrigin when it could carry a credential. Only the
-    newline that ends Git's output goes: a space or a tab at either end is the URL's. Text mode would read a carriage
-    return as a newline."""
-    origin = origin_urls(repo).removesuffix(b"\n")
+    it, for its check of the checkout and every clone. Git can give origin more than one URL, and git remote get-url
+    shows only the first without --all. So the read takes every URL. Raise UnsafeOrigin when origin has more than one,
+    or when its URL could carry a credential. Git shows each URL on a line of its own, so a URL with a line break shows
+    as two. Only the newline that ends Git's output goes: a space or a tab at either end is the URL's. Text mode would
+    read a carriage return as a newline."""
+    origin = origin_urls(repo, "--all").removesuffix(b"\n")
+    if b"\n" in origin:
+        raise UnsafeOrigin("origin has more than one URL, or a URL with a line break, so the eval cannot tell which "
+                           "URL Git reads")
     origin = origin.decode(errors="replace")  # a byte that is not UTF-8 reads as U+FFFD, which check_origin refuses
     check_origin(origin)
     return origin
@@ -394,6 +404,13 @@ def list_item(line, listed):
     return text, line[listed.end():]
 
 
+def interrupts(line, listed):
+    """Whether the list item whose marker listed found in line can interrupt a paragraph, as Markdown reads it: only
+    with text on its first line and, for an ordered list item, only with the number 1."""
+    marker = listed["marker"]
+    return bool(line[listed.end():].strip()) and (marker in ("-", "*", "+") or marker[:-1].lstrip("0") == "1")
+
+
 def opening(line):
     """The fence at the start of line, after any indentation, if it opens a fenced code block: backticks in the info
     string of a fence of backticks make no fence."""
@@ -408,17 +425,25 @@ def comment_starts(text):
     after that. A line less indented than that text ends the item, unless it is blank or continues a paragraph in the
     item: a line of text that starts no other block, such as a fenced code block, a list item, a thematic break, a
     heading or a block quote. A list item that is not at the start of a line, such as one in another list item, starts
-    no comment, but holds its lines alike. A thematic break, such as - - -, is no list item. A list item's marker, and a
-    fence, opening or closing, are indented by up to three spaces more than the text of the list item that holds them,
-    if any: four make an indented code block or a paragraph's next line, which holds neither. A fenced code block, which
-    can open in a list item's first line, ends at a fence of its marks, at least as many, or with the list item that
-    holds it."""
+    no comment, but holds its lines alike. A thematic break, such as - - -, is no list item. In the list items that hold
+    a paragraph, a line of only = or only - after it, even a single -, makes it a Setext heading. There, a list item
+    interrupts the paragraph only with text on its first line, and an ordered one only with the number 1. Else the line
+    continues the paragraph. This holds for a block quote's paragraph only on a line that starts with a >. A list item
+    without text on its first line ends at a blank line after that: a list item starts with at most one. A list item's
+    marker, and a fence, opening or closing, are indented by up to three spaces more than the text of the list item that
+    holds them, if any: four make an indented code block or a paragraph's next line, which holds neither. A fenced code
+    block, which can open in a list item's first line, ends at a fence of its marks, at least as many, or with the list
+    item that holds it. A line ends with a line feed, a carriage return, or both, which no block includes."""
     starts, end = [0], 0
     items = []  # where the text of each list item that holds the line starts, the outermost first
     fence = None  # the marks of the open block's fence, and how many list items hold it
     paragraph = False  # whether the line before is a paragraph's, which the next line of text continues
-    for line in text.split("\n"):
-        offset, end = end, end + len(line) + 1
+    quoted = False  # whether that paragraph is in a block quote, which a line without a > continues only lazily
+    textless = False  # whether the line before starts a list item without text, which a blank line ends
+    parts = LINE_END.split(text)  # each line, then the line end after it
+    for line, ending in zip(parts[::2], [*parts[1::2], ""]):
+        offset, end = end, end + len(line) + len(ending)
+        after_textless, textless = textless, False
         indent = indentation(line)
         held = len(items) if not line.strip() else next(
             (n for n, column in enumerate(items) if indent < column), len(items))
@@ -427,6 +452,9 @@ def comment_starts(text):
         one_line = ONE_LINE_BLOCK.fullmatch(line)
         if paragraph and held < len(items) and (within > 3 or not (opens or listed or one_line or QUOTE.match(line))):
             continue  # the paragraph's next line, which stays in the list items that hold the paragraph
+        if paragraph and not quoted and held == len(items):  # the line is in the paragraph's own list items
+            one_line = one_line or SETEXT_UNDERLINE.fullmatch(line)
+            listed = listed if listed and interrupts(line, listed) else None
         if fence and held < fence[1]:
             fence = None  # the line ends a list item that holds the block
         del items[held:]
@@ -435,6 +463,8 @@ def comment_starts(text):
                 fence = None
             paragraph = False
         elif not line.strip():
+            if after_textless:
+                items.pop()  # a list item starts with at most one blank line
             paragraph = False
         elif within > 3:
             pass  # an indented code block or a paragraph's next line, which holds no fence and no list item
@@ -447,13 +477,17 @@ def comment_starts(text):
                 starts.append(offset)
             column, rest = list_item(line, listed)
             items.append(column)
+            textless = not line[listed.end():].strip()
             # The list item's text starts a fenced code block, a block of one line or a paragraph in the item.
             opens = opening(rest)
             if opens:
                 fence = opens["marks"], len(items)
             paragraph = bool(rest.strip()) and not (opens or ONE_LINE_BLOCK.fullmatch(rest))
+            quoted = bool(QUOTE.match(rest))
         else:
-            paragraph = bool(line.lstrip(" \t>"))  # a paragraph's line, also in a block quote, whose > it can follow
+            # A paragraph's line, also in a block quote, whose > it can follow, or which it continues lazily.
+            quoted = bool(QUOTE.match(line)) or (paragraph and quoted)
+            paragraph = bool(line.lstrip(" \t>"))
     return starts
 
 

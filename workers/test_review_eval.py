@@ -617,15 +617,40 @@ def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mod
     # A list item's text can open a fenced code block, whose lines are no paragraph that a less indented line continues.
     # Here the line after them ends the list item, and the last fence opens a block outside it that runs to the end.
     ("- [P1] L2: Wrong date\n- ~~~diff\n  - L1: old\nThe fix:\n  ~~~\n- [P1] L3: typo", ["L2"]),
+    # A line of only = or - after a paragraph's line, in the same list items, makes the paragraph a Setext heading. So
+    # a single - there is no list item.
+    ("L2: Wrong date\n-\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n---\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n  ===\nThe fix:\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    # A list item interrupts a paragraph only with text, and an ordered one only from 1. Else its line continues the
+    # paragraph.
+    ("L2: Wrong date\n2. The fix:\n   ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n1. The fix:\n   ~~~diff\n- L1: The role is missing.", ["L1", "L2"]),
+    ("L2: Wrong date\n*\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n1.\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("- [P1] L2: Wrong date\n  2. The fix:\n     ~~~diff\n  - L1: old\n  ~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    # A line less indented than a list item's text, or after a block quote's paragraph without a >, continues no
+    # paragraph in the same container. So a - or a 2. there starts a list item, which can hold a fence.
+    ("- [P1] L2: Wrong date\n-\n  ~~~diff\n- L1: The role is missing.", ["L1", "L2"]),
+    ("- [P1] L2: Wrong date\n2. The fix:\n   ~~~diff\n- L1: The role is missing.", ["L1", "L2"]),
+    ("> L2: Wrong date\n-\n  ~~~diff\n- L1: The role is missing.", ["L1"]),
+    ("> L2: Wrong date\nwrapped\n2. The fix:\n   ~~~diff\n- L1: The role is missing.", ["L1"]),
+    # A list item starts with at most one blank line, so one without text ends at a blank line, and the fence after
+    # that is outside it.
+    ("L2: Wrong date\n\n-\n\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n\n-\n  ~~~diff\n- L1: The role is missing.", ["L1", "L2"]),
 ])
-def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited):
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
+def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited, ending):
     """Codex review of PR #133: the line number in a source link's label, such as [L1](resume.md#L1), counted as a
     citation of the check L1. Codex review of PR #136: a list item in a fenced example, such as a diff line, counted as
     a comment that cites its check, also in a block whose fence is indented outside a list item. Codex review of PR
     #139: a fence in an indented list item was outside it, and one outside a list item whose marker had more than one
     space after it was inside it. Then a thematic break such as - - - started a list item, and a list item's paragraph
-    that went on in a less indented line ended the list item."""
-    case = flaw(["L1", "L2", "L3"])
+    that went on in a less indented line ended the list item. Then a Setext heading's underline -, or a list item that
+    cannot interrupt a paragraph, started a list item, and a thematic break that ended with a carriage return did. Each
+    line can end with a line feed, a carriage return and a line feed, or a carriage return, as Markdown reads them."""
+    case, text = flaw(["L1", "L2", "L3"]), text.replace("\n", ending)
     assert review_eval.caught_checks(case, "changes", [text], [], "block") == cited
     assert review_eval.caught_checks(case, "approve", [], [text], "shadow") == cited
 
@@ -886,6 +911,7 @@ NOT_A_REPOSITORY = ("origin's URL has another path than owner/repo, such as one 
                     "hold a credential")
 UNREAD = ("the eval cannot read origin's URL: git remote get-url failed with exit status 128. Git's error output, "
           "which can show the URL, is left out")
+MORE_THAN_ONE = "origin has more than one URL, or a URL with a line break, so the eval cannot tell which URL Git reads"
 
 
 @pytest.mark.parametrize(("origin", "error"), [
@@ -934,6 +960,25 @@ def test_an_origin_that_could_carry_a_credential_stops_the_eval_before_git_gets_
     code, out, err = product.evaluate(capsys)
     assert code == 1 and not out and FAKE_TOKEN not in err
     assert err == f"review_eval: {error}\n"
+    assert not [cmd for cmd in product.calls if any(FAKE_TOKEN in part for part in cmd)]
+    assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
+    assert not product.logs.exists()
+
+
+@pytest.mark.parametrize("urls", ["a second URL with a token", "a second URL", "a line break"])
+def test_an_origin_with_more_than_one_url_stops_the_eval(product, capsys, urls):
+    """Codex review of PR #139: git remote get-url shows only origin's first URL, so a second URL with a token passed
+    the eval's check. The eval reads every URL of origin in its one read, and stops when it gets more than one line,
+    without naming a URL: a URL with a line break shows as two."""
+    if urls == "a line break":
+        git(product.checkout, "config", "remote.origin.url", f"{ORIGIN}\n{ORIGIN_WITH_TOKEN}")
+    else:
+        git(product.checkout, "remote", "set-url", "--add", "origin", ORIGIN_WITH_TOKEN if "token" in urls else ORIGIN)
+    assert git(product.checkout, "remote", "get-url", "origin").splitlines()[0] == ORIGIN
+    code, out, err = product.evaluate(capsys)
+    assert code == 1 and not out and err == f"review_eval: {MORE_THAN_ONE}\n"
+    assert [cmd for cmd in product.calls if {"get-url", "--get-url", "remote.origin.url"} & set(cmd)] == [
+        [*review_eval.GIT, "remote", "get-url", "--all", "origin"]]
     assert not [cmd for cmd in product.calls if any(FAKE_TOKEN in part for part in cmd)]
     assert not product.reviews and not [cmd for cmd in product.calls if cloned(cmd)]
     assert not product.logs.exists()
@@ -1171,7 +1216,7 @@ def test_every_clone_reads_the_origin_url_that_the_eval_read_and_checked_once(pr
     assert len([cmd for cmd in product.calls if cloned(cmd)]) == 3 and len(product.reviews) == 3
     assert [cmd for cmd, folder in zip(product.calls, product.folders)
             if folder == product.checkout and {"get-url", "--get-url", "remote.origin.url"} & set(cmd)] == [
-        [*review_eval.GIT, "remote", "get-url", "origin"]]
+        [*review_eval.GIT, "remote", "get-url", "--all", "origin"]]
     assert not [cmd for cmd in product.calls if any(FAKE_TOKEN in part for part in cmd)]
     report = (product.logs / "review-eval-2026-12-18.json").read_text(encoding="utf-8")
     assert FAKE_TOKEN not in report and FAKE_TOKEN not in err
