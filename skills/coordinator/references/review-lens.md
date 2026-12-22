@@ -58,6 +58,8 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 The template sets `contract`. Late findings on edge cases outside the Done check cost fix rounds and owner hand-offs.
 
 With `contract`, nothing outside the Done check and the `[required]` checks blocks a merge. So when you plan an issue, put every must-have into its Done check, or into a `[required]` check of the lens.
+The reviewer judges each Done item by its own words and the tests it names. An input, setup or format that the item does not name is an edge case, so it is a note. For example, an item about "the URL" does not cover a second URL.
+So with `contract`, write each must-have case into a Done item or its named test, because the reviewer does not block on cases that the items do not name.
 Read the notes with `python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs" list`. File a follow-up issue for each note that matters. Then grade the notes as "Measure the reviewer" describes, so `list` shows only the new ones.
 
 ## Measure the reviewer
@@ -138,6 +140,7 @@ A false alarm shows a check that makes noise. Sharpen or drop it.
 - An unmet Done item is always a finding, also when it repeats a lens check.
 - In `block` mode, a failed `[required]` check is a finding that starts with the check id and a colon, such as `L3:`.
 - With the bar `contract`, the reviewer is asked to write every other problem as a note. A note about a lens check starts with its id and a colon.
+- With the bar `contract`, the reviewer is asked to judge a Done item by its own words and the tests it names. A finding about a Done item starts with `Done <n>:` and quotes the words of the item that the change fails. No code reads this prefix.
 - The bar changes only what the reviewer is asked. A finding that the bar would make a note still requests changes.
 - The code only makes a verdict stricter. It never moves a finding to the notes.
 - With a lens, any finding requests changes, in both modes. This rule reads no check id, so no format gets around it.

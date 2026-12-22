@@ -683,17 +683,45 @@ def test_lens_prompt_with_bar_all_or_no_bar_is_the_lens_prompt_on_main(lens, pro
     assert autopilot_review.lens_prompt(parse_lens(lens if bar is None else blocking(bar, lens))) == prompt
 
 
+# The schema of a lens review on main, byte for byte.
+LENS_SCHEMA_ON_MAIN = ('{"type": "object", "properties": {"verdict": {"type": "string", "enum": ["approve", '
+                       '"changes"]}, "findings": {"type": "array", "items": {"type": "string"}}, "notes": {"type": '
+                       '"array", "items": {"type": "string"}}}, "required": ["verdict", "findings"]}')
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "claude"])
+@pytest.mark.parametrize("bar", [None, "all"], ids=["no-bar", "bar-all"])
+@pytest.mark.parametrize(("lens", "prompt"), PROMPT_ON_MAIN[:2], ids=LENS_IDS[:2])
+def test_review_with_bar_all_or_no_bar_sends_the_prompt_on_main(world, monkeypatch, tmp_path, reviewer, bar, lens,
+                                                                prompt):
+    """The whole prompt, and not only the lens part. Issue #143 changes the prompt of the bar contract only."""
+    lens_on_main(world, monkeypatch, tmp_path, lens if bar is None else blocking(bar, lens))
+    assert world.execute("--reviewer", reviewer) == 0 and world.has("gh", "pr", "merge")
+    before = prompt_before_lenses(world, reviewer).replace(SCHEMA_BEFORE_LENSES, LENS_SCHEMA_ON_MAIN)
+    assert world.prompts == [before.replace("\n\nIssue #1: ", f"\n\n{prompt}Issue #1: ", 1)]
+    if reviewer == "claude":
+        assert json_schema(world) == LENS_SCHEMA_ON_MAIN
+
+
 CONTRACT_DONE = ("- An unmet Done check item is a finding without a lens check id, also when it repeats a lens "
                  "check.\n")
 CONTRACT_REQUIRED = ('- A [required] check that the change fails is a finding that starts with the check id and a '
                      'colon, for example "L1: ...".\n')
+# Issue #143: on PR #139, each finding stretched a Done item to a case that the item did not name: a second origin
+# URL where the item said "the URL", a Setext underline before a fence, and CRLF line endings in a thematic break.
+DONE_WORDS = [
+    "- Judge a Done check item by its own words and the tests it names.",
+    "- An input, setup or format that the item does not name is an edge case, so it is a note.",
+    '- A finding about a Done check item starts with "Done <n>:", where n is the item number, and quotes the words '
+    "of the item that the change fails.",
+]
 
 
 def contract_head(mode, checks, required):
     return (lens_head(mode, checks, ", and its blocking bar is contract") +
             "- The blocking bar is contract. A finding is only an unmet Done check item" +
-            (", or a [required] check that the change fails.\n" if required else ".\n") + CONTRACT_DONE +
-            (CONTRACT_REQUIRED if required else ""))
+            (", or a [required] check that the change fails.\n" if required else ".\n") +
+            "".join(f"{rule}\n" for rule in DONE_WORDS) + CONTRACT_DONE + (CONTRACT_REQUIRED if required else ""))
 
 
 def contract_notes(kinds, check_id):
@@ -720,11 +748,24 @@ def test_contract_lens_prompt_blocks_only_on_the_contract(lens, prompt):
     assert autopilot_review.lens_prompt(parse_lens(lens)) == prompt
 
 
+@pytest.mark.parametrize("lens", [CONTRACT_LENS, CONTRACT_SHADOW_LENS], ids=["block", "shadow"])
+def test_contract_lens_prompt_judges_a_done_item_by_its_own_words(lens):
+    """The rules come right after the line that says what a finding is. Issue #143."""
+    lines = autopilot_review.lens_prompt(parse_lens(lens)).splitlines()
+    finding = next(i for i, line in enumerate(lines) if line.startswith("- The blocking bar is contract."))
+    assert lines[finding + 1:finding + 4] == DONE_WORDS
+    assert sum(line in DONE_WORDS for line in lines) == len(DONE_WORDS)
+
+
 def test_contract_lens_prompt_reads_in_full():
     """The rules as the reviewer reads them, for the proof in the issue."""
     assert autopilot_review.lens_prompt(parse_lens(CONTRACT_LENS)).split("Rules:\n")[1] == (
         "- The blocking bar is contract. A finding is only an unmet Done check item, or a [required] check that the "
         "change fails.\n"
+        "- Judge a Done check item by its own words and the tests it names.\n"
+        "- An input, setup or format that the item does not name is an edge case, so it is a note.\n"
+        '- A finding about a Done check item starts with "Done <n>:", where n is the item number, and quotes the '
+        "words of the item that the change fails.\n"
         "- An unmet Done check item is a finding without a lens check id, also when it repeats a lens check.\n"
         '- A [required] check that the change fails is a finding that starts with the check id and a colon, for '
         'example "L1: ...".\n'
@@ -736,6 +777,10 @@ def test_contract_lens_prompt_reads_in_full():
         "verdict.\n\n")
     assert autopilot_review.lens_prompt(parse_lens(CONTRACT_SHADOW_LENS)).split("Rules:\n")[1] == (
         "- The blocking bar is contract. A finding is only an unmet Done check item.\n"
+        "- Judge a Done check item by its own words and the tests it names.\n"
+        "- An input, setup or format that the item does not name is an edge case, so it is a note.\n"
+        '- A finding about a Done check item starts with "Done <n>:", where n is the item number, and quotes the '
+        "words of the item that the change fails.\n"
         "- An unmet Done check item is a finding without a lens check id, also when it repeats a lens check.\n"
         "- Every other problem is a note, never a finding: other bugs, style, edge cases, and failed [required] or "
         "[advice] checks, as the mode is shadow. Put each note only in the notes list, with a short reason. A note "
@@ -805,6 +850,11 @@ def fix_ends_the_run(world, monkeypatch):
                  "approve", id="contract-notes-keep-approval"),
     pytest.param(CONTRACT_SHADOW_LENS, "approve", [], ["L1: The role is missing."], "approve",
                  id="contract-shadow-notes-keep-approval"),
+    # Issue #143: the bar asks for "Done <n>:", and no code reads it. It neither moves a finding nor makes a note block.
+    pytest.param(CONTRACT_LENS, "approve", ['Done 1: "names the role" fails, as the role is gone.'], [], "changes",
+                 id="contract-done-finding-overrides-approval"),
+    pytest.param(CONTRACT_SHADOW_LENS, "approve", [], ["Done 1: a second origin URL is not named, so a note."],
+                 "approve", id="contract-done-note-keeps-approval"),
 ])
 def test_lens_only_makes_a_verdict_stricter_and_notes_never_reach_a_fix(world, monkeypatch, tmp_path, lens, verdict,
                                                                          findings, notes, result):
@@ -818,8 +868,10 @@ def test_lens_only_makes_a_verdict_stricter_and_notes_never_reach_a_fix(world, m
     fixes = lens_rows(world, "fix")
     if result == "changes":
         assert [row[3] for row in fixes] == ["Review requested changes: " + json.dumps(findings, ensure_ascii=False)]
+        # The fix prompt holds the findings as a JSON list, so a quote in a finding shows as \".
         fix_prompt = world.prompts[-1]
-        assert all(f in fix_prompt for f in findings) and not any(note in fix_prompt for note in notes)
+        assert all(json.dumps(f, ensure_ascii=False)[1:-1] in fix_prompt for f in findings)
+        assert not any(note in fix_prompt for note in notes)
     else:
         assert not fixes and len(world.prompts) == 1
 
@@ -947,16 +999,18 @@ def test_parse_review_with_a_lens_accepts_a_verdict_with_or_without_notes(review
     "L2: An advice check.",
     "Not L1: the id comes later.",
     "Done check 1 is unmet.",
+    'Done 1: "the URL" holds, and a second origin URL is unchecked.',
     "",
 ])
 @pytest.mark.parametrize("reviewer", ["codex", "claude"])
 def test_lens_turns_an_approval_with_any_finding_into_changes(reviewer, finding):
     """The rule reads no check id, so no format of a finding lets an approval through, in either mode. Codex review
     of PR #128: an approval merged past a finding that no required check id led, and past any finding in shadow mode.
-    Without a lens, the verdict stays the reviewer's, as today."""
+    The bar contract asks for "Done <n>:", and no code reads it (issue #143). Without a lens, the verdict stays the
+    reviewer's, as today."""
     review = {"verdict": "approve", "findings": [finding]}
     raw = json.dumps(review if reviewer == "codex" else {"type": "result", "structured_output": review})
-    for lens in (LENS, SHADOW_LENS):
+    for lens in (LENS, SHADOW_LENS, CONTRACT_LENS, CONTRACT_SHADOW_LENS):
         assert parse_review(raw, reviewer, parse_lens(lens)) == {
             "verdict": "changes", "findings": [finding], "notes": []}
     assert parse_review(raw, reviewer) == review

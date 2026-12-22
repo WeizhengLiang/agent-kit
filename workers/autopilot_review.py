@@ -130,10 +130,19 @@ def lens_prompt(lens):
 
 def contract_rules(lens, first):
     """The rules of the contract bar: only an unmet Done check item, or a failed [required] check in block mode, is a
-    finding. They change only what the reviewer is asked: apply_lens still makes any finding request changes."""
+    finding. They change only what the reviewer is asked: apply_lens still makes any finding request changes, and no
+    code reads the "Done <n>:" that they ask for.
+
+    A Done check item holds as its words and its named tests read. On PR #139, each finding stretched an item to a
+    case that it did not name, such as a second origin URL where the item said "the URL".
+    """
     required = lens.mode == "block" and first["required"]
     lines = ["- The blocking bar is contract. A finding is only an unmet Done check item" +
              (", or a [required] check that the change fails." if required else "."),
+             "- Judge a Done check item by its own words and the tests it names.",
+             "- An input, setup or format that the item does not name is an edge case, so it is a note.",
+             '- A finding about a Done check item starts with "Done <n>:", where n is the item number, and quotes the '
+             "words of the item that the change fails.",
              "- An unmet Done check item is a finding without a lens check id, also when it repeats a lens check."]
     if required:
         lines.append("- A [required] check that the change fails is a finding that starts with the check id and a "
