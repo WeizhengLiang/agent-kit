@@ -97,21 +97,45 @@ SETTINGS_FROM_THE_ENVIRONMENT = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
 # the colon inside or after them, as **L1:** or `L1`:.
 CITATION = re.compile(rf"\s*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\[P\d+\][ \t]*)?(?P<mark>\*{{1,3}}|_{{1,3}}|`)?"
                       rf"(?P<check>{CHECK_ID.pattern})(?(mark)(?:(?P=mark):|:(?P=mark))|:)")
-# A list item's marker, after its indentation, and the end of the line or the spaces or tabs before the item's text.
-# A list item at the start of a line is a comment of its own, as each of Codex's native comments, which autopilot keeps
-# in one finding. A comment's body is indented.
-LIST_ITEM = re.compile(r"[ \t]*(?P<marker>[-*+]|\d+[.)])(?:[ \t]+|$)")
+# A list item's marker, after its indentation, and the end of the line or the spaces or tabs before the item's text. An
+# ordered list item's number has one to nine digits. A list item at the start of a line is a comment of its own, as each
+# of Codex's native comments, which autopilot keeps in one finding. A comment's body is indented.
+LIST_ITEM = re.compile(r"[ \t]*(?P<marker>[-*+]|[0-9]{1,9}[.)])(?:[ \t]+|$)")
 # A fence of a fenced code block, after any indentation: three or more backticks or tildes, and an opening fence's info
 # string.
 FENCE = re.compile(r"[ \t]*(?P<marks>`{3,}|~{3,})(?P<info>.*)")
-# A block of one line, after any indentation, which ends a paragraph: a thematic break, three or more of the same mark,
-# -, * or _, with only spaces and tabs among and after them, such as - - -, which is no list item, or a heading.
-ONE_LINE_BLOCK = re.compile(r"[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|#{1,6}(?:[ \t].*)?)")
-# The start of a block quote, after any indentation, which ends a paragraph. Its own text can be a paragraph.
-QUOTE = re.compile(r"[ \t]*>")
+# An ATX heading, after any indentation: one to six #, then the end of the line or a space or a tab.
+HEADING = re.compile(r"[ \t]*#{1,6}(?:[ \t]|$)")
+# The marks of a thematic break: three or more of one of them, with only spaces among and after them, such as - - -,
+# which is no list item.
+BREAK_MARKS = ("-", "*", "_")
 # A Setext heading's underline, after any indentation: one or more =, or one or more -, and only spaces and tabs after
 # them. After a paragraph's line it makes the paragraph a heading, also as a single -, which no list item can be there.
 SETEXT_UNDERLINE = re.compile(r"[ \t]*(?:=+|-+)[ \t]*")
+# The spaces at the start of a line's text, whose tabs are spaces by then.
+SPACES = re.compile(" *")
+# Each kind of HTML block, as CommonMark numbers them from 1 to 7: how it starts, after any indentation, and what ends
+# it on a line, also on its first, or None where a blank line ends it. The last kind, a lone tag, does not interrupt a
+# paragraph in the containers that its line matches. An HTML block holds no other block.
+HTML_TAG = r"[A-Za-z][A-Za-z0-9-]*"
+HTML_ATTRIBUTE = r"""\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^"'=<>`\x00-\x20]+|'[^']*'|"[^"]*"))?"""
+HTML_BLOCK_TAGS = ("address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|"
+                   "dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|"
+                   "iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|"
+                   "summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul")
+HTML_BLOCKS = [(re.compile(rf"[ \t]*{start}", re.IGNORECASE), end and re.compile(end, re.IGNORECASE))
+               for start, end in (
+    (r"<(?:script|pre|textarea|style)(?:\s|>|$)", r"</(?:script|pre|textarea|style)>"),
+    (r"<!--", r"-->"),
+    (r"<\?", r"\?>"),
+    (r"<![A-Za-z]", r">"),
+    (r"<!\[CDATA\[", r"\]\]>"),
+    (rf"</?(?:{HTML_BLOCK_TAGS})(?:\s|/?>|$)", None),
+    (rf"(?:<{HTML_TAG}(?:{HTML_ATTRIBUTE})*\s*/?>|</{HTML_TAG}\s*>)\s*$", None),
+)]
+# The open block of lines in the innermost container: a paragraph, an indented code block, and as ("fence", its marks)
+# a fenced code block, and as ("html", what ends it) an HTML block.
+PARAGRAPH, CODE = ("paragraph", None), ("code", None)
 # A line's end, as Markdown reads it: a line feed, a carriage return, or a carriage return and a line feed.
 LINE_END = re.compile(r"(\r\n?|\n)")
 # A URL's user information, such as the user and token in https://user:token@host/, which can be a credential. The
@@ -387,21 +411,9 @@ def load_cases(repo, only=None):
     return cases
 
 
-def indentation(text):
-    """The width of the spaces and tabs at the start of text, with each tab to the next multiple of four columns, as
-    Markdown reads them."""
-    return len(text[:len(text) - len(text.lstrip(" \t"))].expandtabs(4))
-
-
-def list_item(line, listed):
-    """The column where the text of the list item whose marker listed found in line starts, and the text that the line
-    holds: after the marker and the spaces after it. When the line holds no text, or when five or more spaces make the
-    text an indented code block, the text starts one space after the marker, and the line holds none of it that can
-    start a paragraph or a fenced code block."""
-    marker, text = (len(line[:end].expandtabs(4)) for end in (listed.end("marker"), listed.end()))
-    if listed.end() == len(line) or text - marker > 4:
-        return marker + 1, ""
-    return text, line[listed.end():]
+def indentation(line, at):
+    """How many spaces line holds from at. Its tabs are spaces by then, each to the next multiple of four columns."""
+    return SPACES.match(line, at).end() - at
 
 
 def interrupts(line, listed):
@@ -411,83 +423,130 @@ def interrupts(line, listed):
     return bool(line[listed.end():].strip()) and (marker in ("-", "*", "+") or marker[:-1].lstrip("0") == "1")
 
 
-def opening(line):
-    """The fence at the start of line, after any indentation, if it opens a fenced code block: backticks in the info
-    string of a fence of backticks make no fence."""
-    found = FENCE.match(line)
+def opening(line, start):
+    """The fence at start in line, if it opens a fenced code block: backticks in the info string of a fence of backticks
+    make no fence."""
+    found = FENCE.match(line, start)
     return found if found and not (found["marks"][0] == "`" and "`" in found["info"]) else None
 
 
+def block_start(line, at, paragraph, own, breaks):
+    """The block that starts in line from at, as CommonMark reads it, if any: ("quote", where its text starts),
+    ("item", (where its marker starts, how far its text is indented from at, where its text starts)), or ("leaf", the
+    block of lines that it leaves open, if any). paragraph tells whether a paragraph goes on in the line unless a block
+    starts, and own whether that paragraph is in each container that the line goes on in. A thematic break can start
+    only from breaks."""
+    indent = indentation(line, at)
+    start = at + indent
+    if start == len(line) or indent > 3 and paragraph:
+        return None  # a blank line, or the paragraph's next line
+    if indent > 3:
+        return "leaf", CODE
+    if line[start] == ">":
+        return "quote", start + 1 + line.startswith(" ", start + 1)
+    if found := opening(line, start):
+        return "leaf", ("fence", found["marks"])
+    for kind, (begins, ends) in enumerate(HTML_BLOCKS, 1):
+        if begins.match(line, start) and not (own and kind == len(HTML_BLOCKS)):
+            return "leaf", None if ends and ends.search(line, at) else ("html", ends)
+    if (HEADING.match(line, start) or own and SETEXT_UNDERLINE.fullmatch(line, start)
+            or start >= breaks and line.count(line[start], start) >= 3):
+        return "leaf", None
+    listed = LIST_ITEM.match(line, start)
+    if not listed or own and not interrupts(line, listed):
+        return None
+    marker, text = listed.end("marker"), listed.end()
+    if text == len(line) or text - marker > 4:
+        # Without text, or with an indented code block's, the item's text starts one column after the marker.
+        return "item", (start, marker + 1 - at, min(text, marker + 1))
+    return "item", (start, text - at, text)
+
+
 def comment_starts(text):
-    """Where the comments of a finding or a note start: at its start, and at each list item at the start of a line that
-    is not in a fenced code block, whose lines show an example, such as a diff. As Markdown reads them, the text of a
-    list item, such as a native comment of Codex's, whose body is indented, starts after its marker and the spaces
-    after that. A line less indented than that text ends the item, unless it is blank or continues a paragraph in the
-    item: a line of text that starts no other block, such as a fenced code block, a list item, a thematic break, a
-    heading or a block quote. A list item that is not at the start of a line, such as one in another list item, starts
-    no comment, but holds its lines alike. A thematic break, such as - - -, is no list item. In the list items that hold
-    a paragraph, a line of only = or only - after it, even a single -, makes it a Setext heading. There, a list item
-    interrupts the paragraph only with text on its first line, and an ordered one only with the number 1. Else the line
-    continues the paragraph. This holds for a block quote's paragraph only on a line that starts with a >. A list item
-    without text on its first line ends at a blank line after that: a list item starts with at most one. A list item's
-    marker, and a fence, opening or closing, are indented by up to three spaces more than the text of the list item that
-    holds them, if any: four make an indented code block or a paragraph's next line, which holds neither. A fenced code
-    block, which can open in a list item's first line, ends at a fence of its marks, at least as many, or with the list
-    item that holds it. A line ends with a line feed, a carriage return, or both, which no block includes."""
+    """Where the comments of a finding or a note start: at its start, and at each list item at the start of a line.
+    Such a list item is a comment of its own, as each of Codex's native comments, whose body is indented. A list item
+    elsewhere starts no comment: in another list item or a block quote, in a fenced or indented code block that shows
+    an example, such as a diff, in an HTML block, or as a paragraph's next line.
+
+    The blocks are read as GitHub's cmark-gfm reads them. A line goes on in each open container, a block quote or a list
+    item, that it matches. A block quote's line starts with a >. A list item's line is indented as far as the item's
+    text, or is blank after a block in the item. Then the line can start blocks, each indented by up to three spaces: a
+    block quote, a fenced code block, an HTML block, a heading, a thematic break or a list item. Four spaces start an
+    indented code block. A line of only = or - after a paragraph's line in the same containers makes the paragraph a
+    Setext heading. A list item interrupts such a paragraph only with text, and an ordered one only with the number 1. A
+    lone HTML tag does not interrupt it. A line that starts no block goes on in the open block of the containers that it
+    matches, such as a paragraph or a fenced code block. A line that misses a container continues the open paragraph, if
+    any, which keeps its containers. Else the containers that the line misses end. A line ends with a line feed, a
+    carriage return, or both."""
     starts, end = [0], 0
-    items = []  # where the text of each list item that holds the line starts, the outermost first
-    fence = None  # the marks of the open block's fence, and how many list items hold it
-    paragraph = False  # whether the line before is a paragraph's, which the next line of text continues
-    quoted = False  # whether that paragraph is in a block quote, which a line without a > continues only lazily
-    textless = False  # whether the line before starts a list item without text, which a blank line ends
+    containers = []  # each open block quote, as None, and list item, as [its text's indentation, whether it has text]
+    leaf = None  # the open block of lines in the innermost container
     parts = LINE_END.split(text)  # each line, then the line end after it
     for line, ending in zip(parts[::2], [*parts[1::2], ""]):
         offset, end = end, end + len(line) + len(ending)
-        after_textless, textless = textless, False
-        indent = indentation(line)
-        held = len(items) if not line.strip() else next(
-            (n for n, column in enumerate(items) if indent < column), len(items))
-        within = indent - (items[held - 1] if held else 0)  # the indentation in the list item that holds the line
-        found, listed, opens = FENCE.match(line), LIST_ITEM.match(line), opening(line)
-        one_line = ONE_LINE_BLOCK.fullmatch(line)
-        if paragraph and held < len(items) and (within > 3 or not (opens or listed or one_line or QUOTE.match(line))):
-            continue  # the paragraph's next line, which stays in the list items that hold the paragraph
-        if paragraph and not quoted and held == len(items):  # the line is in the paragraph's own list items
-            one_line = one_line or SETEXT_UNDERLINE.fullmatch(line)
-            listed = listed if listed and interrupts(line, listed) else None
-        if fence and held < fence[1]:
-            fence = None  # the line ends a list item that holds the block
-        del items[held:]
-        if fence:
-            if found and found["marks"].startswith(fence[0]) and not found["info"].strip() and within <= 3:
-                fence = None
-            paragraph = False
-        elif not line.strip():
-            if after_textless:
-                items.pop()  # a list item starts with at most one blank line
-            paragraph = False
-        elif within > 3:
-            pass  # an indented code block or a paragraph's next line, which holds no fence and no list item
-        elif opens:
-            fence, paragraph = (opens["marks"], len(items)), False
-        elif one_line:
-            paragraph = False
-        elif listed:
-            if offset and not indent:
-                starts.append(offset)
-            column, rest = list_item(line, listed)
-            items.append(column)
-            textless = not line[listed.end():].strip()
-            # The list item's text starts a fenced code block, a block of one line or a paragraph in the item.
-            opens = opening(rest)
-            if opens:
-                fence = opens["marks"], len(items)
-            paragraph = bool(rest.strip()) and not (opens or ONE_LINE_BLOCK.fullmatch(rest))
-            quoted = bool(QUOTE.match(rest))
+        line = line.expandtabs(4)
+        at = matched = 0  # where the line's text in the containers that it goes on in starts, and how many those are
+        for container in containers:
+            indent = indentation(line, at)
+            if container is None:
+                if indent > 3 or not line.startswith(">", at + indent):
+                    break
+                at += indent + 1 + line.startswith(" ", at + indent + 1)
+            elif at + indent == len(line):
+                if not container[1]:
+                    break  # a list item starts with at most one blank line
+            elif indent >= container[0]:
+                at += container[0]
+                container[1] = True
+            else:
+                break
+            matched += 1
+        indent = indentation(line, at)
+        blank = at + indent == len(line)
+        if matched == len(containers) and leaf not in (None, PARAGRAPH):
+            kind, ends = leaf
+            if kind == "fence":
+                found = FENCE.match(line, at)
+                if indent < 4 and found and found["marks"].startswith(ends) and not found["info"].strip(" "):
+                    leaf = None
+                continue
+            if kind == "html":
+                if ends.search(line, at) if ends else blank:
+                    leaf = None
+                continue
+            if blank or indent > 3:
+                continue  # the indented code block's line
+            leaf = None
+        mark = line.rstrip(" ")[-1:]
+        breaks = len(line.rstrip(mark + " ")) if mark in BREAK_MARKS else len(line)
+        paragraph = leaf is PARAGRAPH
+        own = paragraph and matched == len(containers)
+        while block := block_start(line, at, paragraph, own, breaks):
+            kind, value = block
+            del containers[matched:]
+            leaf, paragraph, own = None, False, False
+            if kind == "leaf":
+                leaf = value
+                break
+            if kind == "quote":
+                containers.append(None)
+                at = value
+            else:
+                marker, width, at = value
+                containers.append([width, at + indentation(line, at) < len(line)])
+                if offset and not marker:
+                    starts.append(offset)
+            matched += 1
         else:
-            # A paragraph's line, also in a block quote, whose > it can follow, or which it continues lazily.
-            quoted = bool(QUOTE.match(line)) or (paragraph and quoted)
-            paragraph = bool(line.lstrip(" \t>"))
+            if paragraph and matched < len(containers) and not blank:
+                continue  # the paragraph's lazy continuation line, which stays in each container of the paragraph
+            if matched < len(containers):
+                del containers[matched:]
+                leaf = None
+            if at + indentation(line, at) == len(line):
+                leaf = None
+            elif leaf is None:
+                leaf = PARAGRAPH
     return starts
 
 

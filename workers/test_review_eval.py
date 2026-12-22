@@ -639,6 +639,21 @@ def test_each_check_counts_a_catch_only_when_cited(verdict, findings, notes, mod
     # that is outside it.
     ("L2: Wrong date\n\n-\n\n  ~~~diff\n- L1: old\n~~~\n- [P1] L3: typo", ["L2", "L3"]),
     ("L2: Wrong date\n\n-\n  ~~~diff\n- L1: The role is missing.", ["L1", "L2"]),
+    # An HTML block is no paragraph, so a less indented line after it ends the list item that holds it. A comment
+    # interrupts a paragraph and ends at its -->, a block tag such as <div> ends at a blank line, and the lines of an
+    # HTML block hold no list item. A lone tag such as <span> starts an HTML block only where no paragraph goes on.
+    ("- L2: Wrong date\n<!-- example -->\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("- L2: Wrong date\n<div>\n\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("- L2: Wrong date\n\n  <span>\nExample:\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n<!--\n- L1: old\n-->\n- L3: typo", ["L2", "L3"]),
+    ("L2: Wrong date\n<span>\n- L1: The role is missing.", ["L1", "L2"]),
+    # A line without a > continues only a paragraph in a block quote, also in a list item in it, and stays in the list
+    # item that holds the block quote. After a heading, a fenced code block or a Setext heading in the block quote, the
+    # line ends that list item.
+    ("- L2: Wrong date\n  > # Heading\nExample:\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("- L2: Wrong date\n  > ~~~\n  > old\n  > ~~~\nExample:\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("- L2: Wrong date\n  > > Quoted\n  > > ---\nExample:\n  ~~~diff\n- L1: old\n~~~\n- L3: typo", ["L2", "L3"]),
+    ("- L2: Wrong date\n  > - Quoted\nwrapped\n  ~~~diff\n  - L1: old\n\n- L3: typo", ["L2", "L3"]),
 ])
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
 def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited, ending):
@@ -648,11 +663,27 @@ def test_a_finding_or_note_cites_only_the_check_that_it_starts_with(text, cited,
     #139: a fence in an indented list item was outside it, and one outside a list item whose marker had more than one
     space after it was inside it. Then a thematic break such as - - - started a list item, and a list item's paragraph
     that went on in a less indented line ended the list item. Then a Setext heading's underline -, or a list item that
-    cannot interrupt a paragraph, started a list item, and a thematic break that ended with a carriage return did. Each
-    line can end with a line feed, a carriage return and a line feed, or a carriage return, as Markdown reads them."""
+    cannot interrupt a paragraph, started a list item, and a thematic break that ended with a carriage return did. Then
+    an HTML comment, or a block quote whose last block is a heading or a closing fence, let the next line continue the
+    list item before it. Each line can end with a line feed, a carriage return and a line feed, or a carriage return,
+    as Markdown reads them."""
     case, text = flaw(["L1", "L2", "L3"]), text.replace("\n", ending)
     assert review_eval.caught_checks(case, "changes", [text], [], "block") == cited
     assert review_eval.caught_checks(case, "approve", [], [text], "shadow") == cited
+
+
+@pytest.mark.parametrize("text", [
+    "- " * 50_000 + "L1: deep",
+    "> " * 50_000 + "L1: deep",
+    "- " * 50_000 + "x -",
+    ("  " * 1_000 + "- L1: deep\n") * 50,
+    "<a" + " b" * 50_000,
+])
+def test_a_finding_or_note_is_read_in_time_that_grows_with_its_length(text):
+    """A list item or a block quote can hold another one on the same line, and each starts after the last."""
+    start = time.perf_counter()
+    review_eval.caught_checks(flaw(["L1"]), "changes", [text], [], "block")
+    assert time.perf_counter() - start < 1
 
 
 @pytest.mark.parametrize("lens", [LENS, SHADOW_LENS], ids=["block", "shadow"])
