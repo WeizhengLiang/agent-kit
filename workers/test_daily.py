@@ -204,6 +204,26 @@ def test_daily_review_value_adds_the_latest_eval(runner_hubs, monkeypatch):
     ]
 
 
+def test_daily_runs_no_script_of_an_unmerged_kit_branch(runner_hubs, monkeypatch, tmp_path):
+    """Review of PR #146: the report ran kit_map.py of a PR branch, with the owner's access to credentials."""
+    import daily
+    owner, _ = runner_hubs
+    kit = owner / "agent-kit"
+    write_kit(kit, tmp_path / "homes")
+    ran = tmp_path / "ran"
+    (kit / "workers/kit_map.py").write_text(f"open({str(ran)!r}, 'w').close()\nprint('from the PR branch')\n")
+    subprocess.run(["git", "-C", str(kit), "switch", "-q", "-c", "unmerged-pr"], check=True)
+    real_run, calls = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(list(map(str, cmd))) or real_run(cmd, **kw))
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 1
+    assert not ran.exists() and [cmd for cmd in calls if cmd[0] == sys.executable] == []
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    assert "\n## Kit map\n\nUnavailable.\n\n" in report and "from the PR branch" not in report
+    failures = report.split("\n## Check failures\n\n", 1)[1].split("\n\n", 1)[0]
+    assert "is on 'unmerged-pr', expected main" in failures and "Skipped the kit map" in failures
+
+
 @pytest.mark.parametrize("fault", [None, "invalid stack", "crash"])
 def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path, fault):
     """The map runs for real, on fixture settings and homes. Its failure costs the report only the map."""

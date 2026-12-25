@@ -2,7 +2,8 @@
 
 The values come from stack.toml, hubs.toml, each hub's hub.toml, and the model settings in the worker Codex home's
 config.toml and the worker Claude home's settings.json. The map reads no other file, runs no command and uses no
-network. It prints no other key of a worker home's file, which can hold a credential.
+network. It prints no other key of a worker home's file, which can hold a credential. A stack that the row checks of
+checks/stack_check.py reject has no map.
 """
 
 import argparse
@@ -17,9 +18,10 @@ import setup_claude_home
 import setup_codex_home
 from setup_codex_home import STACK_PATH, load_stack, pinned_row, worker_home
 
+sys.path.append(str(KIT / "checks"))
+from stack_check import ENGINE_KEYS, check_rows  # noqa: E402
+
 NO_MODEL = "no model"  # the step only runs scripts
-# The model and effort keys of each engine's build row, by the row's tool.
-ROW_KEYS = {"codex": setup_codex_home.MODEL_KEYS, "claude-code": setup_claude_home.MODEL_KEYS}
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.
 HOMES = {
     "codex": ("worker_codex_home", "config.toml", tomllib.loads, setup_codex_home.MODEL_KEYS),
@@ -31,10 +33,16 @@ def text(value):
     return value if isinstance(value, str) and value.strip() else None
 
 
-def row_value(row, key):
-    if not text(row.get(key)):
-        raise ValueError(f"the {row['job']} row needs a {key}")
-    return row[key]
+def checked_stack():
+    """The stack, or a ValueError with every problem that stack_check's row checks find. They check no installed tool."""
+    stack = load_stack()
+    try:
+        problems = check_rows(stack)
+    except TypeError as exc:  # check_rows() looks some values up before it checks their types
+        raise ValueError(f"a row has a value of the wrong type: {exc}") from exc
+    if problems:
+        raise ValueError("; ".join(problems))
+    return stack
 
 
 def with_effort(model, effort):
@@ -60,12 +68,10 @@ def home_model(stack, tool):
 
 
 def engine(stack, job):
-    """The tool of a build row, and its model with the effort."""
-    row = pinned_row(stack, job=job)
-    tool = row_value(row, "tool")
-    if tool not in ROW_KEYS:
-        raise ValueError(f"the {job} row's tool must be one of {', '.join(sorted(ROW_KEYS))}")
-    model, effort = [row_value(row, key) for key in ROW_KEYS[tool]]
+    """The tool of a build row, and its model with the effort. stack_check requires them in a row of kind cli."""
+    row = pinned_row(stack, job=job, kind="cli")
+    tool = row["tool"]
+    model, effort = [row[key] for key in ENGINE_KEYS[tool]]
     # A Codex row can say "latest", so show the model that setup last wrote to the home too.
     if tool == "codex" and (configured := home_model(stack, tool)[0]):
         model = f"{model} ({configured})"
@@ -73,10 +79,12 @@ def engine(stack, job):
 
 
 def phases(stack):
-    host = row_value(pinned_row(stack, job="plan-host"), "tool")
+    host = text(pinned_row(stack, job="plan-host")["tool"])
+    if not host:
+        raise ValueError("the plan-host row needs a tool")
     tool, model = engine(stack, "build")
     builder, build_model = f"{tool} worker", model
-    if any(isinstance(row, dict) and row.get("job") == "build-option" for row in stack["row"]):
+    if any(row["job"] == "build-option" for row in stack["row"]):
         option, option_model = engine(stack, "build-option")
         builder, build_model = f"{builder}; option: {option}", f"{build_model}; option: {option_model}"
     reviewer_model, reviewer_effort = home_model(stack, ENGINES[DEFAULT_REVIEWER].tool)
@@ -128,9 +136,7 @@ def table(head, rows):
 
 
 def kit_map():
-    stack = load_stack()
-    if not isinstance(stack.get("row"), list):
-        raise ValueError("the stack needs [[row]] tables")
+    stack = checked_stack()
     return "\n".join([
         "### Phases", "",
         *table(("Phase", "What happens", "Who does it", "Model", "Kit file"), phases(stack)), "",
