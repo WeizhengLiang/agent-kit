@@ -17,7 +17,8 @@ SCRIPT_PATH = re.compile(rf"(?<![\w.-])(?:[\w.-]+/)*[\w.-]+(?:{SCRIPT_SUFFIX})\b
 
 
 def test_coordinator_references_and_menu():
-    assert {p.name for p in SKILLS.iterdir() if p.is_dir()} == {"coordinator", "new-project", "tidy-memory"}
+    assert {p.name for p in SKILLS.iterdir() if p.is_dir()} == {
+        "coordinator", "kit-help", "kit-map", "new-project", "tidy-memory"}
     coordinator = SKILLS / "coordinator"
     refs = {f"references/{area}.md" for area in ACTIONS}
     assert {p.relative_to(coordinator).as_posix() for p in (coordinator / "references").glob("*.md")} == refs
@@ -38,6 +39,8 @@ def test_new_project_setup_command_has_one_source():
 
 @pytest.mark.parametrize(("name", "user_invocable", "disable_model"), [
     ("coordinator", False, False),
+    ("kit-help", True, False),
+    ("kit-map", True, False),
     ("new-project", True, True),
     ("tidy-memory", True, True),
 ])

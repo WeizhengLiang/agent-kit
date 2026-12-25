@@ -37,6 +37,10 @@ A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keep
 
 ## Optional commands
 
+`/kit-map` shows the agent and model of each phase, and the projects that use the kit.
+
+`/kit-help` lists every kit command with one line each: slash commands, plain-word skills and scripts.
+
 `/tidy-memory` audits the hub's Claude Code memory and resume note, shows proposed changes, and waits for your approval before editing.
 
 For “code speaks, not prose,” pstack supplies `/no-prose` and `/correct` (shown as `/pstack:no-prose` and `/pstack:correct` in Claude Code). These require pstack in Claude Code. To install it there, run `/plugin marketplace add cursor/plugins`, then `/plugin install pstack@cursor-plugins`. The hub check warns when the plugin is missing.

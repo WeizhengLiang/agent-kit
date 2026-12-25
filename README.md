@@ -38,6 +38,11 @@ python3 workers/kit_map.py
 
 The daily report starts with the same map.
 
+In a hub, use these commands in Claude Code:
+
+- `/kit-map` shows this map.
+- `/kit-help` lists every kit command with one line each.
+
 ## Kit owner
 
 Shared tooling for the owner's product repositories. Each product hub uses the same kit checkout. Start Claude Code in a hub and ask for work in plain words. The coordinator skill handles planning, issues, workers, review, and merging the checked PR head.
