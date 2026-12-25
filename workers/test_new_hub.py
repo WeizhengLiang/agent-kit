@@ -547,7 +547,7 @@ def test_install_check_and_reinstall(offline):
     assert (hub / "product/.git").is_dir()
     guide = (hub / "CLAUDE.md").read_text()
     assert len(guide.splitlines()) <= 7  # six lines, and one more on a machine without a kit-owner hub
-    assert "/coord-" not in guide and "/tidy-memory" not in guide
+    assert not any(name in guide for name in ("/coord-", "/kit-help", "/kit-map", "/tidy-memory"))
     for item in ("team/product", str(KIT), "Kit-owner hub: **no**", "coordinator skill"):
         assert item in guide
     assert (hub / "notes/coordinator-resume.md").is_file()
