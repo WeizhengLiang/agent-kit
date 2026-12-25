@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from test_kit_map import PHASES, TOKEN, tables, write_kit
 from test_new_hub import runner_hubs
 from test_review_grade import deadline
 
@@ -73,11 +74,11 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     assert daily.main(["--hub", str(owner)]) == 1
     assert "pull" in calls[0][0] and calls[0][1] == kit
     scripts = [(Path(cmd[1]).name, cmd) for cmd, _ in calls if cmd[0] == sys.executable]
-    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py"]
+    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py", "kit_map.py"]
     cleanups = [cmd for name, cmd in scripts if name == "cleanup_worktrees.py"]
     assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
     assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
-    assert scripts[-1][1][2:] == ["--repo", str(kit)]
+    assert scripts[-2][1][2:] == ["--repo", str(kit)]
     report = (notes / f"daily-{date.today()}.md").read_text()
     for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
         assert value in report
@@ -201,3 +202,63 @@ def test_daily_review_value_adds_the_latest_eval(runner_hubs, monkeypatch):
         f"- {other} · Last 7 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0; "
         f"latest eval {ran}: caught 2/3, false alarms 1/2",
     ]
+
+
+def test_daily_runs_no_script_of_an_unmerged_kit_branch(runner_hubs, monkeypatch, tmp_path):
+    """Review of PR #146: the report ran kit_map.py of a PR branch, with the owner's access to credentials."""
+    import daily
+    owner, _ = runner_hubs
+    kit = owner / "agent-kit"
+    write_kit(kit, tmp_path / "homes")
+    ran = tmp_path / "ran"
+    (kit / "workers/kit_map.py").write_text(f"open({str(ran)!r}, 'w').close()\nprint('from the PR branch')\n")
+    subprocess.run(["git", "-C", str(kit), "switch", "-q", "-c", "unmerged-pr"], check=True)
+    real_run, calls = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(list(map(str, cmd))) or real_run(cmd, **kw))
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 1
+    assert not ran.exists() and [cmd for cmd in calls if cmd[0] == sys.executable] == []
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    assert "\n## Kit map\n\nUnavailable.\n\n" in report and "from the PR branch" not in report
+    failures = report.split("\n## Check failures\n\n", 1)[1].split("\n\n", 1)[0]
+    assert "is on 'unmerged-pr', expected main" in failures and "Skipped the kit map" in failures
+
+
+@pytest.mark.parametrize("fault", [None, "invalid stack", "crash"])
+def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path, fault):
+    """The map runs for real, on fixture settings and homes. Its failure costs the report only the map."""
+    import daily
+    owner, project = runner_hubs
+    kit = owner / "agent-kit"
+    write_kit(kit, tmp_path / "homes")
+    if fault == "invalid stack":
+        (kit / "stack.toml").write_text("[[row")
+    elif fault == "crash":
+        (kit / "workers/kit_map.py").write_text("raise RuntimeError('synthetic crash')\n")
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args or args[1].endswith("kit_map.py"):
+            return real_run(cmd, **kw)
+        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == bool(fault)
+    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    title, first, *rest = report.split("\n## ")
+    assert title == f"# Production run {date.today()}\n" and first.startswith("Kit map\n\n")
+    assert [section.split("\n", 1)[0] for section in rest] == [
+        "Open kit issues by label", "Merges", "Review value", "Check failures", "Worktree cleanup",
+        "Worktree disk usage"]
+    failures = rest[3].split("\n\n", 1)[1].strip()
+    if fault:
+        assert first == "Kit map\n\nUnavailable.\n"
+        assert "kit_map.py" in failures and ("synthetic crash" if fault == "crash" else "stack.toml") in failures
+    else:
+        found = tables(first)
+        assert [row[0] for row in found["Phases"][1:]] == PHASES
+        assert [row[:2] for row in found["Projects"][1:]] == [[str(owner), "team/agent-kit"],
+                                                             [str(project), "octo/project"]]
+        assert failures == "None." and TOKEN not in report

@@ -29,6 +29,7 @@ from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub,
                      worktree_root)
 import run_workers as launcher
 
+DEFAULT_REVIEWER = "codex"  # kit_map.py shows it too
 HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
 
 
@@ -518,7 +519,7 @@ def main(argv=None, *, start_job=start_job):
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--hours", type=float, default=8, help="maximum run time in hours (default: 8)")
     parser.add_argument("--max-workers", type=int, default=3, help="maximum concurrent workers (default: 3)")
-    parser.add_argument("--reviewer", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--reviewer", choices=("codex", "claude"), default=DEFAULT_REVIEWER)
     parser.add_argument("--engine", choices=sorted(launcher.ENGINES),
                         help="engine for launches and fix rounds (default: the stack's build row)")
     parser.add_argument("--interval", type=float, default=180, help="seconds between ticks (default: 180)")

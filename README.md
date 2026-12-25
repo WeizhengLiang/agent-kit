@@ -12,6 +12,32 @@ In Claude Code, run:
 
 Setup keeps the kit in `~/.agent-kit/agent-kit` and pulls updates into it on each run. It asks where project hubs go, which engines build and which repository is your first project. Then it shows a checklist and does each step that needs no person. For each login, it gives you the command to run in your own terminal and checks the result. Run `/agent-kit:setup` again at any time to update the kit and repair a missing item.
 
+## How the kit works
+
+Each task goes through 7 phases. The autopilot runs Build to Merge for the issues that the owner approved.
+
+```mermaid
+flowchart LR
+    Plan[Plan: the owner approves an issue] --> Build[Build: a worker opens a PR]
+    Build --> Check[Check: the required check runs]
+    Check -->|passed| Review[Review: a reviewer reads the PR]
+    Review -->|changes requested| Fix[Fix: a worker updates the PR]
+    Check -->|failed| Fix
+    Fix --> Check
+    Review -->|approved| Merge[Merge: a script merges the PR]
+    Merge --> Report[Report: the daily report]
+```
+
+A PR gets at most two fix rounds. After that, it waits for the owner.
+
+To see the agent and model of each phase now, and the projects that use the kit, run this from the kit checkout:
+
+```sh
+python3 workers/kit_map.py
+```
+
+The daily report starts with the same map.
+
 ## Kit owner
 
 Shared tooling for the owner's product repositories. Each product hub uses the same kit checkout. Start Claude Code in a hub and ask for work in plain words. The coordinator skill handles planning, issues, workers, review, and merging the checked PR head.
