@@ -136,7 +136,10 @@ def daily(hub):
         except ERRORS as exc:
             errors.append(f"{folder}: {detail(exc)}")
 
-    lines = [f"# Production run {day}", "", "## Open kit issues by label", ""]
+    # A new process maps the pulled kit with its own code.
+    kit_map = step([sys.executable, str(workers / "kit_map.py")], hub)
+    lines = [f"# Production run {day}", "", "## Kit map", "", (kit_map or "Unavailable.").rstrip("\n"), "",
+             "## Open kit issues by label", ""]
     lines.extend(f"- {label} — {', '.join(items)}" for label, items in sorted(by_label.items()))
     if not by_label:
         lines.append("None." if issues is not None else "Unavailable.")

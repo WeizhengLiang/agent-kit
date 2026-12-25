@@ -379,6 +379,17 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
     assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
 
 
+def test_reviewer_defaults_to_the_shared_constant(world, monkeypatch):
+    """kit_map.py shows DEFAULT_REVIEWER, so the parser must use it too."""
+    assert ap.DEFAULT_REVIEWER == "codex"
+    reviewers, queue = [], ap.Queue
+    monkeypatch.setattr(ap, "Queue", lambda args, *rest: reviewers.append(args.reviewer) or queue(args, *rest))
+    assert world.execute("--dry-run") == 0
+    monkeypatch.setattr(ap, "DEFAULT_REVIEWER", "claude")
+    assert world.execute("--dry-run") == 0
+    assert reviewers == ["codex", "claude"]
+
+
 def test_empty_ticks_and_distinct_run_logs(world):
     world.prs = world.issues = []
     for _ in range(2):
