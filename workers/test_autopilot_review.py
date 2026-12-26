@@ -333,6 +333,13 @@ def test_codex_review_reads_the_checkout_under_the_review_profile(tmp_path, read
     assert "write" not in profile["filesystem"].values()
 
 
+def test_codex_review_loads_no_agent_guide_from_the_pr(tmp_path):
+    """Codex adds the checkout's AGENTS.md to its instructions, so a PR could instruct its own reviewer."""
+    cmd = autopilot_review.codex_review_cmd(tmp_path / "instructions.txt", tmp_path / "verdict.json")
+    settings = [value for flag, value in zip(cmd, cmd[1:]) if flag == "-c"]
+    assert [value for value in settings if value.startswith("project_doc")] == ["project_doc_max_bytes=0"]
+
+
 def test_codex_review_step_runs_the_review_command(world, monkeypatch, ready_worker_home):
     reviews = []
 

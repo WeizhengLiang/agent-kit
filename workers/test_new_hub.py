@@ -20,7 +20,7 @@ LABELS = ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2",
           "autopilot-invalid-review-1", "autopilot-invalid-review-2"]
 
 FAKE_GH = '''#!/usr/bin/env python3
-import json, os, subprocess, sys
+import base64, json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 root = Path(os.environ["FAKE_GH"])
@@ -84,6 +84,23 @@ elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
         if not state["form"]:
             sys.exit("gh: Not Found (HTTP 404)")
         print('{"type":"file"}')
+    elif endpoint.endswith(("/contents/AGENTS.md?ref=main", "/contents/CLAUDE.md?ref=main")):
+        # The state's guides, else the files that --create-repo pushed, else a complete guide.
+        name = endpoint.split("/contents/")[1].removesuffix("?ref=main")
+        if name in state.get("guide_errors", {}):
+            sys.exit(state["guide_errors"][name])
+        if "guides" in state:
+            content = state["guides"].get(name)
+        elif remote.exists():
+            shown = subprocess.run(["git", "--git-dir", remote, "show", "main:" + name], capture_output=True, text=True)
+            content = shown.stdout if shown.returncode == 0 else None
+        else:
+            content = {"AGENTS.md": "# Agent guide\\n", "CLAUDE.md": "@AGENTS.md\\n"}[name]
+        if not state["exists"] or content is None:
+            sys.exit("gh: Not Found (HTTP 404)")
+        if isinstance(content, str):  # A folder is a list of its entries.
+            content = {"type": "file", "encoding": "base64", "content": base64.encodebytes(content.encode()).decode()}
+        print(json.dumps(content))
     elif endpoint.count("/") == 2:
         if not state["exists"]:
             sys.exit(state.get("lookup_error", "gh: Not Found (HTTP 404)"))
@@ -293,18 +310,20 @@ def test_create_repo_seeds_main_before_protection_and_labels(offline, check, vis
     form = ".github/ISSUE_TEMPLATE/task.yml"
     files = remote_git("ls-tree", "-r", "--name-only", "main").decode().splitlines()
     workflow, = [path for path in files if path.startswith(".github/workflows/")]
-    assert set(files) == {form, workflow, "CONTRIBUTING.md", ".github/review-lens.md"}
+    assert set(files) == {form, workflow, "CONTRIBUTING.md", ".github/review-lens.md", "AGENTS.md", "CLAUDE.md"}
     assert remote_git("show", f"main:{form}") == (KIT / "templates/github/ISSUE_TEMPLATE/task.yml").read_bytes()
     lens = remote_git("show", "main:.github/review-lens.md")
     assert lens == (KIT / "templates/github/review-lens.md").read_bytes()
     seeded = review_lens.parse_lens(lens.decode())
     assert seeded.checks == ()  # reviews stay as they were until the owner adds checks
     assert seeded.blocking == "contract"  # then only the Done check and the [required] checks block
-    # The template names the default check `ci`. The seeded guide names the hub's required check instead.
-    guide = (KIT / "templates/github/CONTRIBUTING.md").read_text(encoding="utf-8")
-    assert guide.count("`ci`") >= 2
-    expected = guide if check == "ci" else guide.replace("`ci`", f"`{check}`")
-    assert remote_git("show", "main:CONTRIBUTING.md").decode() == expected
+    # The templates name the default check `ci`. The seeded guides name the hub's required check instead.
+    for name, mentions in (("CONTRIBUTING.md", 2), ("AGENTS.md", 1)):
+        guide = (KIT / "templates/github" / name).read_text(encoding="utf-8")
+        assert guide.count("`ci`") >= mentions
+        expected = guide if check == "ci" else guide.replace("`ci`", f"`{check}`")
+        assert remote_git("show", f"main:{name}").decode() == expected
+    assert remote_git("show", "main:CLAUDE.md") == b"@AGENTS.md\n"
     text = remote_git("show", f"main:{workflow}").decode()
     config = yaml.load(text, Loader=yaml.BaseLoader)
     assert {"push", "pull_request"} <= set(config["on"])
@@ -389,14 +408,14 @@ def test_existing_repo_ends_with_ordered_fix_steps(offline, capsys, updates, ste
 
 
 @pytest.mark.parametrize("check", ["ci", "build"])
-def test_existing_repo_step_2_puts_contributing_at_the_repository_root(offline, capsys, check):
+def test_existing_repo_step_2_puts_the_guides_at_the_repository_root(offline, capsys, check):
     assert run(offline, "--repo", "team/product", "--required-check", check) == 0
     repo_state(offline, form=False, protection={"strict": True, "contexts": [check]})
     capsys.readouterr()
     assert run(offline, "--check") == 1
     step, = [line.strip() for line in capsys.readouterr().out.splitlines() if line.strip().startswith("2. ")]
-    assert f"CONTRIBUTING.md that names the {check!r} check" in step
-    assert "CONTRIBUTING.md goes at the repository root, not in .github/." in step
+    assert f"CLAUDE.md, and a CONTRIBUTING.md and an AGENTS.md that name the {check!r} check" in step
+    assert "CONTRIBUTING.md, AGENTS.md and CLAUDE.md go at the repository root, not in .github/." in step
     assert f"Copy missing files from {KIT / 'templates/github'}." in step
     assert ".github/review-lens.md" in step and (KIT / "templates/github/review-lens.md").is_file()
 
@@ -408,6 +427,90 @@ def test_check_does_not_require_a_review_lens(offline, capsys):
     assert run(offline, "--check") == 0
     assert "review-lens" not in capsys.readouterr().out
     assert not any("review-lens" in arg for cmd in calls(offline) for arg in cmd)
+
+
+TEMPLATE_GUIDE = "<!-- agent-kit template: fill in each TODO, then delete this line. -->\n# Agent guide\n"
+GUIDE = {"AGENTS.md": "# Agent guide\n", "CLAUDE.md": "@AGENTS.md\n"}
+NO_AGENTS, NO_CLAUDE = "AGENTS.md is missing", "CLAUDE.md is missing"
+HAS_TEMPLATE_LINE = "AGENTS.md still has its template line"
+NO_IMPORT = "CLAUDE.md has no line @AGENTS.md"
+
+
+def guide_warnings(out):
+    return [line for line in out.splitlines() if "agent guide" in line]
+
+
+@pytest.mark.parametrize(("guides", "problems"), [
+    pytest.param(GUIDE, [], id="complete"),
+    pytest.param(GUIDE | {"CLAUDE.md": "# Notes\r\n@AGENTS.md\r\nUse uv.\r\n"}, [], id="import-among-other-lines"),
+    pytest.param({}, [NO_AGENTS, NO_CLAUDE], id="no-guide"),
+    pytest.param({"CLAUDE.md": "@AGENTS.md\n"}, [NO_AGENTS], id="no-AGENTS.md"),
+    pytest.param(GUIDE | {"AGENTS.md": [{"type": "file", "name": "a.md"}]}, [NO_AGENTS], id="AGENTS.md-is-a-folder"),
+    pytest.param(GUIDE | {"AGENTS.md": TEMPLATE_GUIDE}, [HAS_TEMPLATE_LINE], id="template-line"),
+    pytest.param({"AGENTS.md": "# Agent guide\n"}, [NO_CLAUDE], id="no-CLAUDE.md"),
+    pytest.param(GUIDE | {"CLAUDE.md": "Read AGENTS.md first.\n"}, [NO_IMPORT], id="no-import"),
+    pytest.param({"AGENTS.md": TEMPLATE_GUIDE, "CLAUDE.md": ""}, [HAS_TEMPLATE_LINE, NO_IMPORT], id="two-problems"),
+])
+def test_check_warns_once_about_each_problem_of_an_agent_guide(offline, capsys, guides, problems):
+    assert run(offline, "--repo", "team/product") == 0
+    repo_state(offline, guides=guides)
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    expected = [f"WARN team/product agent guide on main: {', '.join(problems)}"] if problems else []
+    assert guide_warnings(capsys.readouterr().out) == expected
+
+
+def test_check_warns_about_a_seeded_guide_until_the_repo_fills_it_in(offline, capsys):
+    repo_state(offline, exists=False, form=False, protection=None, merge={}, labels=[])
+    assert project(offline, "--create-repo").returncode == 0
+    assert run(offline, "--check") == 0
+    assert guide_warnings(capsys.readouterr().out) == [
+        f"WARN team/product agent guide on main: {HAS_TEMPLATE_LINE}"]
+
+
+def test_check_says_when_it_could_not_read_the_agent_guide(offline, capsys):
+    assert run(offline, "--repo", "team/product") == 0
+    error = "gh: Service Unavailable (HTTP 503)"
+    repo_state(offline, guides={}, guide_errors={"CLAUDE.md": error})
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    assert guide_warnings(capsys.readouterr().out) == [
+        f"WARN team/product agent guide on main: {NO_AGENTS}, could not read CLAUDE.md: {error}"]
+    # GitHub also answers 404 for a repository that the login cannot see. That says nothing about its files.
+    repo_state(offline, exists=False, guide_errors={})
+    assert run(offline, "--check") == 1
+    error = "gh: Not Found (HTTP 404)"
+    assert guide_warnings(capsys.readouterr().out) == [
+        f"WARN team/product agent guide on main: could not read AGENTS.md: {error}, could not read CLAUDE.md: {error}"]
+
+
+@pytest.mark.parametrize(("updates", "status"), [({}, 0), ({"form": False, "protection": None, "labels": []}, 1)],
+                         ids=["ready-repo", "first-setup"])
+def test_the_agent_guide_warning_changes_no_exit_status_or_setup_step(offline, capsys, updates, status):
+    assert run(offline, "--repo", "team/product") == 0
+    outputs = []
+    for guide in ({"guides": GUIDE}, {"guides": {}}, {"guide_errors": dict.fromkeys(GUIDE, "gh: HTTP 503")}):
+        repo_state(offline, **updates, **guide)
+        capsys.readouterr()
+        assert run(offline, "--check") == status
+        out = capsys.readouterr().out
+        warnings = guide_warnings(out)
+        assert len(warnings) == (guide != {"guides": GUIDE})
+        outputs.append([line for line in out.splitlines() if line not in warnings])
+    assert outputs[0] == outputs[1] == outputs[2]
+    assert ("First setup for team/product" in outputs[0]) == bool(status)
+
+
+def test_check_expects_no_agent_guide_in_the_kits_own_repo(offline, capsys):
+    """stack_check.py keeps agent guides out of the kit, so a warning there could never go away."""
+    owner_hub()
+    with (KIT.parent / "hub.toml").open("a") as config:
+        config.write('"team/other" = "ci"\n')
+    repo_state(offline, guides={})
+    capsys.readouterr()
+    run(KIT.parent, "--check")
+    assert guide_warnings(capsys.readouterr().out) == [
+        f"WARN team/other agent guide on main: {NO_AGENTS}, {NO_CLAUDE}"]
 
 
 def test_private_review_references_stay_in_the_folder_that_no_repo_can_take():

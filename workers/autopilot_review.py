@@ -196,9 +196,10 @@ def codex_review_cmd(instruction, result):
     A review reads PR content that workers wrote. Under -s read-only it could read the credential stores and quote
     them in the review that autopilot posts on the PR, so no -s: it would make Codex ignore the profile.
     The pinned Codex CLI makes --base and a positional prompt mutually exclusive, so the prompt is in a file.
+    With project_doc_max_bytes=0, Codex loads no AGENTS.md, so the PR's copy cannot instruct its own reviewer.
     """
     return ["codex", "exec", "review", "--base", "main", "--ephemeral",
-            "-c", f"default_permissions={json.dumps(REVIEW_PROFILE)}",
+            "-c", f"default_permissions={json.dumps(REVIEW_PROFILE)}", "-c", "project_doc_max_bytes=0",
             "-c", "developer_instructions=" + json.dumps(f"Follow the review instructions in {instruction}"),
             "-o", str(result)]
 
