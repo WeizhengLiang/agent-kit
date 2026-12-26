@@ -2,6 +2,8 @@
 
 Start Claude Code in the hub and say what you need. For example, “plan the next milestone,” “start workers for issues 12 and 15,” or “review the product PR.” The coordinator skill loads automatically, reads the reference for that step, and runs the kit tools.
 
+Workers make the changes to the product repos, and the coordinator manages the work. To have the coordinator make one change itself, say “do it here.”
+
 ## Runner boundaries
 
 Keep one project runner open in its hub while the owner works. It changes only repositories listed in that hub.
