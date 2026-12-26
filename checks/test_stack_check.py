@@ -479,10 +479,18 @@ def test_installed_checks_pstack_in_the_claude_worker_home(tmp_path, monkeypatch
         assert str(claude_home) in capsys.readouterr().out
 
 
-def test_installer_template_is_allowed_only_at_its_source_path(tmp_path):
-    path = tmp_path / "templates/hub/CLAUDE.md"
-    path.parent.mkdir(parents=True)
-    path.touch()
+def test_installer_templates_are_allowed_only_at_their_source_paths(tmp_path):
+    def add(guide):
+        path = tmp_path / guide
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    for guide in ("templates/hub/CLAUDE.md", "templates/github/AGENTS.md", "templates/github/CLAUDE.md"):
+        add(guide)
     assert stack_check.check_tree(tmp_path, []) == []
-    path.rename(path.parent / "AGENTS.md")
-    assert stack_check.check_tree(tmp_path, [])
+    others = ["templates/claude-workers/AGENTS.md", "templates/claude-workers/CLAUDE.md",
+              "templates/github/AGENTS.override.md", "templates/github/workflows/AGENTS.md", "templates/hub/AGENTS.md"]
+    for guide in others:
+        add(guide)
+    assert stack_check.check_tree(tmp_path, []) == [
+        f"{guide}: move agent guidance to skills/<tool>/SKILL.md" for guide in others]

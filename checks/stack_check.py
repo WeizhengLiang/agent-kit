@@ -60,6 +60,9 @@ CODE_SUFFIXES = {
 TESTED_DIRS = ("checks", "hooks", "workers")
 SKIP_PARTS = {"__pycache__", ".pytest_cache"}
 AGENT_GUIDES = {"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "SKILL.md"}
+# The installer writes these guides outside the kit: into a hub, and into a new product repo.
+GUIDE_TEMPLATES = {Path("templates/hub/CLAUDE.md"), Path("templates/github/AGENTS.md"),
+                   Path("templates/github/CLAUDE.md")}
 
 Runner = Callable[[list[str]], str]
 
@@ -182,8 +185,8 @@ def check_tree(root: Path, rows: list[dict]) -> list[str]:
                           for p in (base, *base.parents))
         for name in sorted(files):
             path = base / name
-            if path == Path("templates/hub/CLAUDE.md"):
-                continue  # The installer renders this file outside the kit.
+            if path in GUIDE_TEMPLATES:
+                continue
             if name in AGENT_GUIDES or (rule_folder and path.suffix in {".md", ".mdc"}):
                 problems.append(f"{path}: move agent guidance to skills/<tool>/SKILL.md")
     for row in rows:

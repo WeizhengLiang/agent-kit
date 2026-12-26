@@ -1,6 +1,7 @@
 """Install a coordinator hub or check its local and GitHub settings."""
 
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -383,12 +384,12 @@ def seed_files(check, public):
         # A public repo runs the code of every PR branch. Its jobs name a GitHub-hosted runner, so no repository
         # or organization CI_RUNS_ON variable can send them to a self-hosted runner.
         content = re.sub(r"(?m)^(\s+runs-on:) .*$", r"\1 ubuntu-latest", content)
-    # The contributing guide names the default check `ci`, which becomes the hub's required check.
-    guide = (template / "CONTRIBUTING.md").read_text(encoding="utf-8").replace("`ci`", f"`{check}`")
+    # The guides at the repo root name the default check `ci`, which becomes the hub's required check.
+    guides = {name: (template / name).read_text(encoding="utf-8").replace("`ci`", f"`{check}`").encode("utf-8")
+              for name in ("CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md")}
     # The lens has no checks, so reviews run as without one until the owner adds checks.
     return {f".github/{form}": (template / form).read_bytes(), f".github/{workflow}": content.encode(),
-            ".github/review-lens.md": (template / "review-lens.md").read_bytes(),
-            "CONTRIBUTING.md": guide.encode("utf-8")}
+            ".github/review-lens.md": (template / "review-lens.md").read_bytes(), **guides}
 
 
 def seed_main(checkout, files):
@@ -402,8 +403,8 @@ def seed_main(checkout, files):
             out.write(content)
     command("git", "add", "--", *files, cwd=checkout)
     command("git", "-c", "user.name=agent-kit", "-c", "user.email=agent-kit@localhost", "commit", "-m",
-            "Add the task issue form, starter CI workflow, review lens and contributing guide", "--", *files,
-            cwd=checkout)
+            "Add the task issue form, starter CI workflow, review lens, contributing guide and agent guide",
+            "--", *files, cwd=checkout)
     command("git", "-c", "credential.https://github.com.helper=",
             "-c", "credential.https://github.com.helper=!gh auth git-credential",
             "push", "--set-upstream", "origin", "refs/heads/main", cwd=checkout)
@@ -494,8 +495,8 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
             check_clone(hub, repo)
 
     if create_repo:
-        print(f"seed main with the task form, {check} workflow, review lens and CONTRIBUTING.md, configure merges, "
-              "protect main and add labels")
+        print(f"seed main with the task form, {check} workflow, review lens, CONTRIBUTING.md, AGENTS.md and CLAUDE.md, "
+              "configure merges, protect main and add labels")
         if not dry:
             check_push_targets(checkout, repo, owners)
             seed_main(checkout, files)
@@ -656,6 +657,52 @@ def check_repo(report, hub, repo, check, create_labels):
     return visibility
 
 
+def read_main(repo, name):
+    """The text of a file on the repo's main, or None when main has no such file."""
+    try:
+        data = json.loads(command("gh", "api", f"repos/{repo}/contents/{name}?ref=main"))
+    except subprocess.CalledProcessError as exc:
+        # GitHub also answers 404 for a repo that this login cannot see. That is a read error, not a missing file.
+        if "(HTTP 404)" in exc.stderr and repo_exists(repo):
+            return None
+        raise
+    if not isinstance(data, dict) or data.get("type") != "file":  # A folder is a list of its entries.
+        return None
+    return base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+
+
+def is_kit(repo):
+    try:
+        return checkout_repo(KIT).casefold() == repo.casefold()
+    except ERRORS:
+        return False
+
+
+def check_agent_guide(repo):
+    """Warn when a worker would start without the repo's agent guide. Codex reads AGENTS.md, and Claude Code reads it
+    only through the import in CLAUDE.md. The warning is no setup item, so it changes no exit status."""
+    if is_kit(repo):
+        return  # checks/stack_check.py keeps agent guides out of the kit.
+
+    def problem(name):
+        try:
+            text = read_main(repo, name)
+        except ERRORS as exc:
+            return f"could not read {name}: {detail(exc)}"
+        if text is None:
+            return f"{name} is missing"
+        lines = [line.strip() for line in text.splitlines()]
+        if name == "AGENTS.md" and any(line.startswith("<!-- agent-kit template:") for line in lines):
+            return "AGENTS.md still has its template line"
+        if name == "CLAUDE.md" and "@AGENTS.md" not in lines:
+            return "CLAUDE.md has no line @AGENTS.md"
+        return None
+
+    problems = [found for found in map(problem, ("AGENTS.md", "CLAUDE.md")) if found]
+    if problems:
+        print(f"WARN {repo} agent guide on main: {', '.join(problems)}")
+
+
 def print_setup_steps(hub, repo, check, missing, public):
     print(f"First setup for {repo}")
     if "settings" in missing:
@@ -666,9 +713,11 @@ def print_setup_steps(hub, repo, check, missing, public):
         runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
                   if public else "")
         print(f"  2. Open a first PR with .github/ISSUE_TEMPLATE/task.yml, a workflow running the {check!r} job, "
-              f".github/review-lens.md and a CONTRIBUTING.md that names the {check!r} check. "
+              ".github/review-lens.md, CLAUDE.md, and a CONTRIBUTING.md and an AGENTS.md that name the "
+              f"{check!r} check. "
               f"Copy missing files from {KIT / 'templates/github'}. "
-              "CONTRIBUTING.md goes at the repository root, not in .github/. The other files go into .github/. "
+              "CONTRIBUTING.md, AGENTS.md and CLAUDE.md go at the repository root, not in .github/. "
+              "The other files go into .github/. "
               f"{runner}If the repo is empty, initialize main with a README first.")
         print(f"  3. Squash merge the PR when {check!r} is green.")
     if "protection" in missing:
@@ -751,6 +800,7 @@ def check_hub(hub, create_labels):
     for repo, check in repos.items():
         if check_repo(report, hub, repo, check, create_labels) == "public":
             public.add(repo)
+        check_agent_guide(repo)
     # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
     # Codex by default, so both worker homes must be ready. A kit user who builds with Claude only has no Codex home.
     homes = [("worker Claude home", setup_claude_home)]
