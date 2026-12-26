@@ -51,7 +51,7 @@ id = "coordinator-conflict-resolution"
 rule = "The coordinator edits a worker's PR branch only to resolve merge conflicts."
 source = "2026-12-05 #15: Branch ownership needed an exception for coordinator conflict resolution."
 judgment = true
-review_by = "2026-12-31"
+review_by = "2027-03-31"
 
 [[rule]]
 id = "one-worker-per-issue"
@@ -147,3 +147,10 @@ enforced_by = [
 id = "clean-finished-worker-worktrees"
 source = "2026-12-06 #40: Finished worker worktrees accumulated and cleanup had to preserve uncommitted work and logs."
 enforced_by = ["workers/cleanup_worktrees.py", "workers/merge_pr.py", "workers/test_cleanup_worktrees.py"]
+
+[[rule]]
+id = "coordinator-delegates-repo-changes"
+rule = "A worker makes each change to a repo in hub.toml, except in the cases that the coordinator skill lists."
+source = "2026-12-26 #149: In one product hub the coordinator session made every change itself. 7 of the last 7 merged PRs of one repo closed no issue, no worker ever ran, and the session lost context 7 times."
+judgment = true
+review_by = "2027-03-31"
