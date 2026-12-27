@@ -21,8 +21,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, WAITING, approved, audit, blockers, gh,
-                              network_failure, refs, remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, NETWORK, PR_FIELDS, Network, Outage, approved, audit,
+                              blockers, gh, network_failure, refs, remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
@@ -32,7 +32,6 @@ from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub,
 import run_workers as launcher
 
 DEFAULT_REVIEWER = "codex"  # kit_map.py shows it too
-OUTAGE_LIMIT_S = 60 * 60  # the longest network outage that does not stop the run. The usage text states it too.
 HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
 
 
@@ -99,7 +98,7 @@ class Queue:
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
-        self.outage = None  # when the network failed first, until a tick in which GitHub and origin answered
+        self.network = Network(functools.partial(self.record, "network"))  # also takes in what each item reports
         self.identity = None
         self.labels_ready = False
 
@@ -142,15 +141,16 @@ class Queue:
                         self.rereviews.add(job.pr["number"])
                     else:
                         self.rereviews.discard(job.pr["number"])
-                lost = (Path(scratch.name) / "network").is_file()
+                network = Path(scratch.name) / "network"
+                report = json.loads(network.read_text(encoding="utf-8")) if network.is_file() else None
                 scratch.cleanup()
                 del self.running[n]
-                if lost and self.outage is None:  # the tick finds out whether the outage goes on
-                    self.outage = monotonic()
                 if not result:
                     self.failures = 0
-                elif not lost:
+                elif not (report and report["lost"]):
                     self.failures += 1
+                if report:
+                    self.network.take(report)
                 if self.failures >= 3:
                     break
         return finished
@@ -270,7 +270,7 @@ class Queue:
         return compared.strip() in {"ahead", "identical"}
 
     def tick(self):
-        if self.outage is not None:  # GitHub's API can answer while origin does not, and then each item would fail
+        if self.network.unsettled():  # GitHub's API can answer while origin does not, and then each item would fail
             run(["git", "fetch", "-q", "origin", "main"], cwd=self.repo)
         if not self.identity:
             identity = gh(self.repo, "repo", "view", self.args.remote, "--json", "nameWithOwner,url")
@@ -582,7 +582,7 @@ def main(argv=None, *, start_job=start_job):
             log = log_for_run(directory)
         queue = Queue(args, log, start_job)
         stack.callback(queue.stop)
-        stack.callback(WAITING.reset, WAITING.set(functools.partial(queue.record, "network")))
+        stack.callback(NETWORK.reset, NETWORK.set(queue.network))
         empty = 0
         while monotonic() < deadline:
             try:
@@ -595,23 +595,23 @@ def main(argv=None, *, start_job=start_job):
                 queue.record("stop", str(exc))
                 print(exc, file=sys.stderr)
                 return 1
+            except Outage as exc:  # in the items
+                queue.record("stop", str(exc))
+                return 1
+            lost = False
             if queue.failures < 3:
                 try:
                     active = queue.tick()
+                except Outage as exc:
+                    queue.record("stop", str(exc))
+                    return 1
                 except ERRORS as exc:
                     lost = network_failure(exc)
                     queue.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
                     active = True
                     if not lost:
                         queue.failures += 1
-                    elif queue.outage is None:
-                        queue.outage = monotonic()
-                    elif monotonic() - queue.outage > OUTAGE_LIMIT_S:
-                        queue.record("stop", f"network outage of more than {OUTAGE_LIMIT_S // 60} minutes: "
-                                             f"{detail(exc)}")
-                        return 1
                 else:
-                    queue.outage = None
                     if not finished and not queue.running:
                         queue.failures = 0
                 empty = 0 if active else empty + 1
@@ -619,7 +619,7 @@ def main(argv=None, *, start_job=start_job):
                 queue.record("stop", "three consecutive failures")
                 return 1
             if args.dry_run:
-                return int(bool(queue.failures or queue.outage is not None))
+                return int(bool(queue.failures or lost))
             if empty == 2:
                 queue.record("stop", "two empty ticks")
                 return 0

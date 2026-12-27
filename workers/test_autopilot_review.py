@@ -1256,7 +1256,7 @@ def test_kept_review_covers_only_its_own_head_and_scope(world, change, actions):
     def start(job, scratch):
         started.append(job.action)
         if len(started) == 1:  # what the item reports
-            (scratch / "network").touch()
+            (scratch / "network").write_text(json.dumps({"lost": True, "answered": {}, "failed": {}}))
             (scratch / "verdict").write_text(json.dumps({"head": HEAD, "findings": FINDINGS}))
             (scratch / "rereview").write_text("0")
             if change == "push":
@@ -1302,3 +1302,49 @@ def test_an_outage_that_stops_the_run_after_a_review_starts_no_second_one(world,
     reviews = lose_the_network_after_the_review(world, monkeypatch, ["gh"], TLS, seconds=9000)
     assert world.execute("--interval", "180") == 1
     assert len(reviews) == 1 and reasons(world, "stop")[0].startswith("network outage of more than 60 minutes")
+
+
+@pytest.mark.parametrize("push", ["reset", "hung"])
+def test_a_fix_push_whose_result_origin_does_not_tell_starts_no_second_review(world, monkeypatch, push):
+    """Review of PR #154: the network reset the push of the fix, and then the read of the branch from origin ran out of
+    time. The item dropped the review, so the next poll paid for another one of the same head. If the push ran out of
+    time too, the item is a failure, as before."""
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = {"verdict": "changes", "findings": FINDINGS}
+    pushes = []
+
+    def fails(cmd):
+        if cmd[:2] == ["git", "push"] and not pushes:
+            pushes.append(cmd)
+            return subprocess.TimeoutExpired(cmd, 60) if push == "hung" else "Connection reset by peer"
+        if cmd[:2] == ["git", "ls-remote"] and cmd[-1] == f"refs/heads/{world.prs[0]['headRefName']}":
+            return subprocess.TimeoutExpired(cmd, 60)
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute() == 0
+    steps = [r[2] for r in world.rows() if r[1] == "pr#20" and r[2] in {"review", "fix", "push", "network", "failure"}]
+    assert steps == ["review", "fix", "network" if push == "reset" else "failure", "fix", "push"]
+    assert reasons(world, "fix")[1] == f"kept review of {HEAD} requests changes"
+    assert len(world.prompts) == 3  # the review and two fix rounds, each with the findings
+    assert all(json.dumps(FINDINGS, ensure_ascii=False) in prompt for prompt in world.prompts[1:])
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["kept-review", "no-review"])
+def test_the_fix_of_a_conflict_on_a_reviewed_head_gets_its_findings(world, monkeypatch, kept):
+    """Review of PR #154: main moved into a conflict with the PR while the network was out after its review. The
+    conflict fix pushed a new head, and its worker never saw the findings."""
+    fix_ends_the_run(world, monkeypatch)
+    pull = world.prs[0]
+    if kept:
+        world.verdict = {"verdict": "changes", "findings": FINDINGS}
+        reviews = lose_the_network_after_the_review(world, monkeypatch, ["gh", "issue", "view"], TLS)
+        started = world.after_review
+        world.after_review = lambda: (started(), pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING"))
+    else:
+        pull.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+    assert world.execute() == 0
+    assert len(world.prompts) == 1 + kept and world.has("git", "push")
+    assert not kept or len(reviews) == 1
+    task = ("Resolve the merge conflicts with origin/main. Stage each resolution with git add or git rm and leave the "
+            "merge uncommitted.")
+    findings = "\nReview requested changes:\n" + json.dumps(FINDINGS, ensure_ascii=False) if kept else ""
+    assert world.prompts[-1].endswith(f"\nFix PR #20 at {HEAD}.\n{task}{findings}\n")

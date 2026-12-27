@@ -822,25 +822,136 @@ def test_a_change_that_the_network_failed_waits_for_the_next_poll(world, monkeyp
     assert pull["state"] == "MERGED" if during == "update" else "needs-owner" in ap.tags(pull)
 
 
+REFUSED = "gh: Resource not accessible by personal access token (HTTP 403)"
+
+
 @pytest.mark.parametrize("answer", ["back", "still lost", "refused"])
 def test_a_read_that_fails_in_the_merge_wait_keeps_the_approval(world, monkeypatch, answer):
-    """merge_pr reads GitHub itself and leaves the error of a failed read in the item's output."""
-    refusal, errors = "gh: Resource not accessible by personal access token (HTTP 403)", []
+    """merge_pr left the error of a failed read in the item's output. Review of PR #154: the merge step then repeated
+    each failed read at once, so a refusal whose repeat got an answer became a skip."""
+    tries = []
 
     def fails(cmd):
-        if cmd[-1] != "headRefOid,mergeStateStatus" or len(errors) >= {"back": 1, "still lost": 6, "refused": 2}[answer]:
-            return None
-        # Only run(), which asks again, reads the error.
-        errors.append(None if not errors else TLS if answer == "still lost" else refusal)
-        return subprocess.CalledProcessError(1, cmd, None, errors[-1])
+        if cmd[-1] == "headRefOid,mergeStateStatus" and len(tries) < {"back": 1, "still lost": 5, "refused": 1}[answer]:
+            tries.append(world.clock)
+            return REFUSED if answer == "refused" else TLS
     fail_reads(world, monkeypatch, fails)
     assert world.execute() == 0
     assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
-    assert any(r == f"kept approval of {HEAD}; head checks passed" for r in reasons(world, "merge"))
-    if answer == "back":
-        assert any("GitHub answers it again" in r for r in reasons(world, "skip"))
-    assert len(reasons(world, "network")) == (5 if answer == "still lost" else 0)
-    assert [refusal in r for r in reasons(world, "failure")] == ([True] if answer == "refused" else [])
+    assert set(reasons(world, "skip")) <= {"open closing PR"}  # the issue's own row, not the PR's
+    waits = [r.split(":")[0] for r in reasons(world, "network") if r.startswith("trying")]
+    assert waits == [f"trying gh pr view again in {s} s" for s in {"back": [5], "still lost": [5, 15, 30, 60],
+                                                                   "refused": []}[answer]]
+    assert len(reasons(world, "network")) - len(waits) == (answer == "still lost")
+    assert [REFUSED in r for r in reasons(world, "failure")] == ([True] if answer == "refused" else [])
+    # The item goes on after its wait. Otherwise a later poll merges with the kept approval.
+    kept = [] if answer == "back" else [f"kept approval of {HEAD}; head checks passed"]
+    assert reasons(world, "merge")[:-1] == kept
+
+
+def test_a_read_in_the_merge_wait_never_waits_past_it(world, monkeypatch):
+    seen = []
+
+    def fails(cmd):
+        if cmd[-1] == "headRefOid,mergeStateStatus" and world.clock < 100:
+            seen.append(world.clock)
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute("--merge-wait", "40") == 0
+    assert seen[:3] == [0, 5, 20] and seen[3] < 40  # the next poll's first try, and not one 30 s later
+    assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED" and not reasons(world, "failure")
+
+
+@pytest.mark.parametrize("error", [TLS, REFUSED], ids=["network", "refused"])
+def test_a_merge_that_the_network_failed_is_no_failure_and_never_repeated_blindly(world, monkeypatch, error):
+    """Review of PR #154: gh pr merge printed its error to the item's output, so a reset connection counted as a
+    failure once the reads of the PR's state got their answers. Three of them stopped the run."""
+    merges = []
+
+    def fails(cmd):
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            merges.append(len(world.calls))
+            return error if len(merges) <= 4 else None
+    fail_reads(world, monkeypatch, fails)
+    code = world.execute()
+    assert len(world.prompts) == 1
+    if error == REFUSED:
+        assert code == 1 and len(merges) == 3 and reasons(world, "stop") == ["three consecutive failures"]
+        assert all(REFUSED in r for r in reasons(world, "failure")) and not reasons(world, "network")
+        return
+    assert code == 0 and len(merges) == 5 and world.prs[0]["state"] == "MERGED"
+    assert len(reasons(world, "network")) == 4 and all(TLS in r for r in reasons(world, "network"))
+    assert not reasons(world, "failure")
+    for before, after in zip(merges, merges[1:]):  # each merge comes after a new read of the PR and its checks
+        between = [c[:3] for c in world.calls[before + 1:after]]
+        assert ["gh", "pr", "view"] in between and any(c[:2] == ["gh", "api"] for c in between)
+
+
+@pytest.mark.parametrize("error", [TLS, None], ids=["handshake", "hung"])
+def test_a_launch_waits_out_an_outage_after_its_worker_ended(world, monkeypatch, error):
+    """Review of PR #154: a read that hung as the launch checked the issue before its commit ended the launch. Its
+    worktree kept later polls from launching the issue again, so the run ended well without a PR."""
+    world.prs, ended = [], []
+    world.after_fix = lambda: ended.append(world.clock)
+    worktrees = subprocess.run
+
+    def run(cmd, **kw):
+        result = worktrees(cmd, **kw)
+        if cmd[:3] == ["git", "worktree", "add"]:
+            world.worktrees = f"worktree {cmd[-2]}\nHEAD {HEAD}\nbranch refs/heads/{cmd[-3]}\n\n"
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    fail_reads(world, monkeypatch, lambda cmd: (error or subprocess.TimeoutExpired(cmd, 60)) if (
+        ended and world.clock < ended[0] + 1800 and cmd[:3] == ["gh", "issue", "view"]) else None)
+    assert world.execute() == 0
+    assert sum(c[:3] == ["gh", "pr", "create"] for c in world.calls) == 1 and world.clock >= 1800
+    assert len(reasons(world, "opened")) == 1 and world.prs[0]["state"] == "MERGED"
+    assert not reasons(world, "failure")
+    assert all(r.startswith("trying gh issue view") for r in reasons(world, "network"))
+
+
+def test_an_outage_that_outlasts_a_waiting_launch_stops_the_run(world, monkeypatch):
+    world.prs, ended = [], []
+    world.after_fix = lambda: ended.append(world.clock)
+    fail_reads(world, monkeypatch, lambda cmd: TLS if ended and cmd[:3] == ["gh", "issue", "view"] else None)
+    assert world.execute() == 1
+    assert reasons(world, "stop") == [f"network outage of more than 60 minutes: {TLS}"]
+    assert not world.has("git", "commit") and not reasons(world, "failure")
+
+
+@pytest.mark.parametrize("error", ["The requested URL returned error: 403", "fatal: remote error: upload-pack: not our "
+                                   "ref"], ids=["refused", "commit-gone"])
+def test_a_refused_fetch_for_the_comparison_asks_origin_once(world, monkeypatch, error):
+    """Review of PR #154: the merge step fetched the approved commit, and after a refusal the comparison fetched it
+    again. The head is not covered, as before, so its next review waits for its checks."""
+    pull = world.prs[0]
+    world.ci_seconds = 400
+
+    def advance_main():
+        if pull["headRefOid"] == HEAD:
+            pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+    world.after_review = advance_main
+    fetches, compare = [], merge_pr.unreviewed_files
+
+    def unreviewed_files(checkout, *args):
+        if checkout.name == "worktree":  # the world leaves out merge_pr's own fetch, here in the item's clone
+            subprocess.run(["git", "--no-replace-objects", "fetch", "origin", HEAD], cwd=checkout, check=True)
+        return compare(checkout, *args)
+    monkeypatch.setattr(merge_pr, "unreviewed_files", unreviewed_files)
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["git", "cat-file", "-e"] and cmd[3].startswith(HEAD):
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "fetch" in cmd and cmd[-1] == HEAD:
+            fetches.append(cmd)
+            raise subprocess.CalledProcessError(128, cmd, "", error)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--merge-wait", "60") == 0
+    assert len(fetches) == 1 and not reasons(world, "network") and not reasons(world, "failure")
+    assert reasons(world, "unreviewed") == [f"approval of {HEAD} does not cover {COMMIT}: cannot compare reviewed head "
+                                            f"{HEAD} with {COMMIT}: {error}"]
+    assert len(world.prompts) == 2 and COMMIT in world.prompts[1] and pull["state"] == "MERGED"
 
 
 def test_network_failure_in_the_comparison_with_the_approved_head_keeps_the_approval(world, monkeypatch):

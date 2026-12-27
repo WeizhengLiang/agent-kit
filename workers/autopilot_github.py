@@ -3,6 +3,7 @@ import json
 import math
 import re
 import subprocess
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from time import monotonic, sleep
@@ -19,9 +20,10 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyErro
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
 TIMEOUT_S = 60  # of each command that names no time limit of its own
 RETRY_DELAYS_S = (5, 15, 30, 60)  # before each repeat of a read that the network failed
-# An autopilot run sets it to a function that logs the reason of each wait for the network. Without it, as in
-# issue_check.py and review_eval.py, run() repeats nothing.
-WAITING = ContextVar("autopilot_waiting", default=None)
+OUTAGE_LIMIT_S = 60 * 60  # the longest network outage that does not stop the run. autopilot.py's usage states it too.
+# The Network of an autopilot run or of one of its items. Without it, as in issue_check.py and review_eval.py, run()
+# repeats nothing.
+NETWORK = ContextVar("autopilot_network", default=None)
 
 # GitHub or origin answered, whatever else the error says: an HTTP status, a GraphQL error or a refused login.
 ANSWERED = re.compile(
@@ -55,8 +57,23 @@ def remaining():
     return seconds
 
 
+@contextmanager
+def within(seconds):
+    """Bound the run's deadline, for run() and its waits, by the given time from now."""
+    token = DEADLINE.set(min(DEADLINE.get(), monotonic() + seconds))
+    try:
+        yield
+    finally:
+        DEADLINE.reset(token)
+
+
 class Stale(RuntimeError):
     """Owner, scope or revision changed while an item was in flight."""
+
+
+class Outage(Exception):
+    """The network failed a call for longer than the limit, so the run ends. It is none of ERRORS, which some callers
+    of a read take for a missing answer."""
 
 
 def verb(cmd):
@@ -85,43 +102,155 @@ def repeatable(cmd):
     return words[1:] in (["list"], ["view"])
 
 
-def network_failure(exc):
-    """Whether a gh or git call got no answer from GitHub or origin. An answer that refuses the call, such as a refused
-    login, a refused permission or any HTTP status, is no network failure."""
-    while type(exc) is RuntimeError and exc.__cause__:  # an error that names what the failed call was for
+def remote(cmd):
+    """Whether cmd calls GitHub or origin."""
+    return verb(cmd)[0] == "gh" or verb(cmd) == ("git", "push") or repeatable(cmd)
+
+
+def failed_call(exc):
+    """The error of the gh or git call behind exc, which can name what the call was for."""
+    while type(exc) is RuntimeError and exc.__cause__:
         exc = exc.__cause__
-    if isinstance(exc, subprocess.TimeoutExpired):
-        # A small read that got its full time. A clone or a job log can be too large for the limit. The callers of
-        # git ls-remote decide what its timeout means: origin_main() defers the item, and after a push whose result is
-        # unknown it stays a failure.
-        return exc.timeout >= TIMEOUT_S and repeatable(exc.cmd) and (
-            verb(exc.cmd) == ("git", "fetch") or verb(exc.cmd)[0] == "gh" and verb(exc.cmd)[1] != "run")
-    if not isinstance(exc, subprocess.CalledProcessError):
+    return exc
+
+
+def unanswered(exc):
+    """Whether exc is the error of a gh or git call that got no answer from GitHub or origin. An answer that refuses the
+    call, such as a refused login, a refused permission or any HTTP status, is an answer."""
+    if not isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) or not remote(exc.cmd):
         return False
-    remote = verb(exc.cmd)[0] == "gh" or verb(exc.cmd) == ("git", "push") or repeatable(exc.cmd)
+    if isinstance(exc, subprocess.TimeoutExpired):  # less than the full time is the end of the run or the merge wait
+        return exc.timeout >= TIMEOUT_S
     stderr = str(exc.stderr or "")
-    return remote and not ANSWERED.search(stderr) and bool(NO_ANSWER.search(stderr))
+    return not ANSWERED.search(stderr) and bool(NO_ANSWER.search(stderr))
+
+
+def network_failure(exc):
+    """Whether the network, and not an answer or the code, ended a poll or an item with exc."""
+    exc = failed_call(exc)
+    if unanswered(exc) and verb(exc.cmd) == ("git", "ls-remote"):
+        # A failed push or merge asks origin for the present state. If origin does not answer either, the change's own
+        # error tells whether the network failed it.
+        change = exc.__context__
+        while isinstance(change, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and repeatable(change.cmd):
+            change = change.__context__
+        if isinstance(change, subprocess.CalledProcessError) and remote(change.cmd):
+            return unanswered(change)
+        if isinstance(change, subprocess.TimeoutExpired) and isinstance(exc, subprocess.TimeoutExpired):
+            return not remote(change.cmd)  # nothing tells whether origin took the push, so that stays a failure
+    return unanswered(exc)
+
+
+def call_name(cmd):
+    """The name under which Network follows cmd. A read is the same call only with the same arguments. A change names
+    another commit or text each time, and a clone another folder, so each call of their kind is the same one."""
+    whole = repeatable(cmd) and verb(cmd) != ("git", "clone")
+    return " ".join(map(str, cmd if whole else verb(cmd)))
+
+
+class Network:
+    """What the gh and git calls of the queue, or of one item, show of the network.
+
+    A call is out from its first network failure until the same call gets an answer. An answer to another call does not
+    end that: GitHub can list the issues while each read of one issue fails. Two failures of a call that are further
+    apart than the limit are two outages, as nothing shows that the first one went on in between.
+    """
+
+    def __init__(self, record, *, item=False, patient=False):
+        """record logs why a read waits. An item repeats a read that ran out of time at once, where the queue leaves
+        it to the next poll. A patient item repeats a read for as long as an outage may last."""
+        self.record, self.item, self.patient = record, item, patient
+        self.answered = {}  # call: the time of its last answer. Every process on the machine reads the same clock.
+        self.failed = {}  # call: the times of its first and its last failure since then, and the last error
+
+    def heard(self, cmd):
+        """Note that cmd got an answer now."""
+        self.answer(call_name(cmd), monotonic())
+
+    def answer(self, call, at):
+        self.answered[call] = at
+        if call in self.failed and self.failed[call][1] <= at:
+            del self.failed[call]
+
+    def fail(self, call, first, last, error):
+        known = self.failed.get(call)
+        if known and first - known[1] <= OUTAGE_LIMIT_S:
+            first, last = min(first, known[0]), max(last, known[1])
+        self.failed[call] = first, last, error
+
+    def note(self, exc):
+        """Note a network failure. Return the name of the call."""
+        exc, now = failed_call(exc), monotonic()
+        call = call_name(exc.cmd)
+        self.fail(call, now, now, launcher.detail(exc))
+        return call
+
+    def too_long(self, call):
+        first, last, _ = self.failed[call]
+        return last - first > OUTAGE_LIMIT_S
+
+    def check(self, call):
+        if self.too_long(call):
+            raise Outage(f"network outage of more than {OUTAGE_LIMIT_S // 60} minutes: {self.failed[call][2]}")
+
+    def unsettled(self):
+        """Whether a call that the network failed within the limit still has no answer."""
+        return any(monotonic() - last <= OUTAGE_LIMIT_S for _, last, _ in self.failed.values())
+
+    def delay(self, exc, tries):
+        """Note that the network failed a call. Return the seconds before its next try, or None if the caller gets the
+        error. In the queue, raise Outage once the call has been out for too long."""
+        call = self.note(exc)
+        if not self.item:
+            self.check(call)
+        if not repeatable(exc.cmd):
+            return None
+        if isinstance(exc, subprocess.TimeoutExpired) and (
+                # A clone that was stopped leaves its folder, and origin_main() defers the item.
+                not self.item or verb(exc.cmd) in (("git", "clone"), ("git", "ls-remote"))):
+            return None
+        if tries < len(RETRY_DELAYS_S):
+            return RETRY_DELAYS_S[tries]
+        return RETRY_DELAYS_S[-1] if self.patient and not self.too_long(call) else None
+
+    def report(self, lost):
+        """What the queue takes in from an item. lost says whether the network ended the item."""
+        return json.dumps({"lost": lost, "answered": self.answered, "failed": self.failed})
+
+    def take(self, report):
+        """Take in an item's report. Raise Outage if one of its calls has been out for too long."""
+        for call, at in report["answered"].items():
+            self.answer(call, at)
+        for call, failure in report["failed"].items():
+            self.fail(call, *failure)
+        for call in report["failed"]:
+            self.check(call)
 
 
 def run(cmd, **kw):
     """Run a command within the run's deadline. In an autopilot run, a read or fetch that the network failed waits and
     runs again, unless the wait would pass the deadline. A change never does: GitHub can have made it although its
-    answer got lost, so the next poll reads the present state first. Neither does a command that ran out of time, which
-    already waited: the next poll repeats it."""
+    answer got lost, so the next poll reads the present state first."""
     kw.setdefault("text", True)
     kw.setdefault("check", True)
-    limit, waiting = kw.get("timeout", TIMEOUT_S), WAITING.get()
-    delays = iter(RETRY_DELAYS_S if waiting and repeatable(cmd) else ())
+    limit, network, tries = kw.get("timeout", TIMEOUT_S), NETWORK.get(), 0
     while True:
         kw["timeout"] = min(limit, remaining())
         try:
-            return subprocess.run(cmd, capture_output=True, **kw)
-        except subprocess.CalledProcessError as exc:
-            delay = next(delays, None)
-            if delay is None or not network_failure(exc) or DEADLINE.get() - monotonic() <= delay:
+            result = subprocess.run(cmd, capture_output=True, **kw)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if not network or not unanswered(exc):
                 raise
-            waiting(f"trying {' '.join(verb(cmd))} again in {delay} s: {exc.stderr}")
+            delay = network.delay(exc, tries)
+            if delay is None or DEADLINE.get() - monotonic() <= delay:
+                raise
+            network.record(f"trying {' '.join(verb(cmd))} again in {delay} s: {launcher.detail(exc)}")
+        else:
+            if network and remote(cmd) and not result.returncode:
+                network.heard(cmd)
+            return result
         sleep(delay)
+        tries += 1
 
 
 def gh(repo, *args):

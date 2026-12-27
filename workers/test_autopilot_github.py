@@ -94,9 +94,10 @@ def network(monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(autopilot_github, "monotonic", lambda: state.clock)
     monkeypatch.setattr(autopilot_github, "sleep", lambda s: setattr(state, "clock", state.clock + s))
-    token = autopilot_github.WAITING.set(state.waits.append)
+    state.network = autopilot_github.Network(state.waits.append, item=True)
+    token = autopilot_github.NETWORK.set(state.network)
     yield state
-    autopilot_github.WAITING.reset(token)
+    autopilot_github.NETWORK.reset(token)
 
 
 @pytest.mark.parametrize("error", UNREACHED.values(), ids=UNREACHED)
@@ -107,7 +108,8 @@ def test_a_read_that_the_network_failed_waits_and_runs_again(network, cmd, error
     first, second = autopilot_github.RETRY_DELAYS_S[:2]
     assert network.calls == [(0, cmd), (first, cmd), (first + second, cmd)]
     name = " ".join(cmd[:3 if cmd[0] == "gh" else 2])
-    assert network.waits == [f"trying {name} again in {delay} s: {error}" for delay in (first, second)]
+    assert network.waits == [f"trying {name} again in {delay} s: {' '.join(error.splitlines())}"
+                             for delay in (first, second)]
 
 
 def test_a_read_that_the_network_keeps_failing_gives_up_with_the_error_of_the_call(network):
@@ -169,13 +171,13 @@ def test_a_local_git_command_reports_no_network_failure(network):
 
 def test_a_tool_outside_an_autopilot_run_reads_once_as_before(network):
     """issue_check.py and review_eval.py share run(). Neither has a log that could tell its user of a wait."""
-    token = autopilot_github.WAITING.set(None)
+    token = autopilot_github.NETWORK.set(None)
     try:
         network.errors = [TLS]
         with pytest.raises(subprocess.CalledProcessError):
             autopilot_github.run(VIEW)
     finally:
-        autopilot_github.WAITING.reset(token)
+        autopilot_github.NETWORK.reset(token)
     assert len(network.calls) == 1 and network.clock == 0
 
 
@@ -191,18 +193,112 @@ def test_a_read_never_waits_past_the_run_deadline(network):
     assert [at for at, _ in network.calls] == [0, first]
 
 
-@pytest.mark.parametrize(("cmd", "seconds", "lost"), [
-    (VIEW, 60, True), (FETCH, 60, True), (["gh", "pr", "merge", "20"], 60, False),
-    (VIEW, 12.5, False), (["git", "clone", "url", "wt"], 60, False), (["gh", "run", "view", "123", "--log"], 60, False),
-    (["git", "ls-remote", "origin"], 60, False), (["git", "diff"], 60, False),
-], ids=["read", "fetch", "change", "end-of-the-run", "clone", "log", "ls-remote", "local"])
-def test_a_command_that_ran_out_of_time_is_left_to_the_next_poll(network, cmd, seconds, lost):
-    """It already waited for a minute. Only a small read tells of the network: a clone or a log can be too large."""
-    network.errors = [subprocess.TimeoutExpired(cmd, seconds)]
+CLONE, ORIGIN = ["git", "clone", "url", "wt"], ["git", "ls-remote", "origin", "refs/heads/main"]
+
+
+@pytest.mark.parametrize(("cmd", "seconds", "lost", "tries"), [
+    (VIEW, 60, True, 5), (FETCH, 60, True, 5), (["gh", "run", "view", "123", "--log"], 60, True, 5),
+    (ORIGIN, 60, True, 1), (CLONE, 60, True, 1), (["gh", "pr", "edit", "20"], 60, True, 1),
+    (["git", "push", "origin", "abc"], 60, True, 1), (VIEW, 12.5, False, 1), (["git", "diff"], 60, False, 1),
+], ids=["read", "fetch", "log", "origin-tip", "clone", "change", "push", "end-of-the-run", "local"])
+def test_an_item_repeats_a_read_that_ran_out_of_time(network, cmd, seconds, lost, tries):
+    """Review of PR #154: only the next poll repeated a read that hung, and it launches no issue again whose worktree
+    exists. A clone that was stopped leaves its folder, and an item defers itself when origin does not tell main's
+    tip."""
+    network.errors = [subprocess.TimeoutExpired(cmd, seconds) for _ in range(99)]
     with pytest.raises(subprocess.TimeoutExpired) as raised:
         autopilot_github.run(cmd)
     assert autopilot_github.network_failure(raised.value) == lost
-    assert len(network.calls) == 1 and not network.waits
+    assert len(network.calls) == tries and len(network.waits) == tries - 1
+
+
+def test_the_queue_leaves_a_read_that_ran_out_of_time_to_its_next_poll(network):
+    network.network.item = False
+    network.errors = [subprocess.TimeoutExpired(VIEW, 60)]
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        autopilot_github.run(VIEW)
+    assert autopilot_github.network_failure(raised.value) and len(network.calls) == 1 and not network.waits
+
+
+def test_a_patient_item_repeats_a_read_until_the_outage_is_too_long(network):
+    network.network.patient = True
+    network.errors = [TLS] * 40
+    autopilot_github.run(VIEW)
+    assert len(network.calls) == 41 and 30 * 60 < network.clock < autopilot_github.OUTAGE_LIMIT_S
+    network.errors, started = [TLS] * 999, network.clock
+    with pytest.raises(subprocess.CalledProcessError):
+        autopilot_github.run(VIEW)
+    assert 0 < network.clock - started - autopilot_github.OUTAGE_LIMIT_S <= autopilot_github.RETRY_DELAYS_S[-1]
+
+
+PUSH = ["git", "push", "origin", "abc:refs/heads/topic"]
+
+
+@pytest.mark.parametrize(("change", "probe", "lost"), [
+    ("reset", "hung", True), ("reset", "lost", True), ("refused", "hung", False), ("refused", "lost", False),
+    ("hung", "lost", True), ("hung", "hung", False), ("local", "hung", True)])
+def test_a_failed_change_tells_of_the_network_although_origin_then_does_not_answer(network, change, probe, lost):
+    """Review of PR #154: after a push that the network reset, the read of the branch from origin ran out of time. That
+    error replaced the push's, and the item counted as a failure. If both ran out of time, nothing tells whether origin
+    took the push, so that stays a failure as before."""
+    error = {"reset": subprocess.CalledProcessError(1, PUSH, "", UNREACHED["git-reset"]),
+             "refused": subprocess.CalledProcessError(1, PUSH, "", ANSWERED["git-forbidden"]),
+             "hung": subprocess.TimeoutExpired(PUSH, 60),
+             "local": subprocess.CalledProcessError(1, ["codex", "exec"], "", "the engine failed")}[change]
+    network.errors = [subprocess.TimeoutExpired(ORIGIN, 60) if probe == "hung" else TLS for _ in range(99)]
+    with pytest.raises(subprocess.SubprocessError) as raised:
+        try:
+            raise error
+        except subprocess.SubprocessError:
+            autopilot_github.run(ORIGIN)
+    assert raised.value is not error and autopilot_github.network_failure(raised.value) == lost
+    assert len(network.calls) == (1 if probe == "hung" else 5)  # the read itself waits for the network either way
+
+
+def test_a_call_is_out_until_the_same_call_gets_an_answer(network):
+    minute, other = 60, ["gh", "issue", "view", "2"]
+    def lose(cmd, at):
+        network.clock = at
+        network.network.note(subprocess.CalledProcessError(1, cmd, "", TLS))
+    def out(cmd):
+        return network.network.too_long(autopilot_github.call_name(cmd))
+    lose(VIEW, 0)
+    lose(VIEW, 40 * minute)
+    network.network.heard(other)
+    lose(VIEW, 61 * minute)
+    assert out(VIEW) and network.network.unsettled()
+    with pytest.raises(autopilot_github.Outage, match="network outage of more than 60 minutes: .*TLS handshake"):
+        network.network.check(autopilot_github.call_name(VIEW))
+    network.network.heard(VIEW)
+    assert not network.network.unsettled()
+    lose(VIEW, 62 * minute)
+    assert not out(VIEW)
+    lose(VIEW, 124 * minute)  # nothing shows that the outage went on for the 62 minutes in between
+    assert not out(VIEW) and network.network.unsettled()
+    network.clock = 185 * minute
+    assert not network.network.unsettled()
+    # A push names a new commit each time.
+    for at, commit in ((200, "a"), (230, "b"), (261, "c")):
+        lose(["git", "push", "origin", f"{commit}:refs/heads/topic"], at * minute)
+    assert out(PUSH)
+
+
+def test_the_queue_takes_in_what_its_items_learned(network):
+    """Each item reports for itself. The queue finds the outage that they share."""
+    queue = autopilot_github.Network(network.waits.append)
+    def item(at, answered=()):
+        network.clock = at
+        learned = autopilot_github.Network(network.waits.append, item=True)
+        for cmd in answered:
+            learned.heard(cmd)
+        learned.note(subprocess.CalledProcessError(1, VIEW, "", TLS))
+        return json.loads(learned.report(True))
+    for at in (0, 1800, 3600):
+        queue.take(item(at))
+    with pytest.raises(autopilot_github.Outage):
+        queue.take(item(3700, [FETCH]))
+    queue.take(item(3800, [FETCH, VIEW]))  # it lost the call only after an answer
+    queue.take(item(7000))
 
 
 def test_the_cause_of_a_wrapped_error_tells_of_the_network():

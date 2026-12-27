@@ -19,6 +19,7 @@ from test_new_hub import runner_hubs, write_inventory
 import autopilot as ap
 import autopilot_github
 import autopilot_merge
+from autopilot_github import OUTAGE_LIMIT_S
 import merge_pr
 from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
@@ -415,11 +416,14 @@ NO_ROUTE = "ssh: connect to host github.com port 22: Operation timed out\nfatal:
 
 
 def fail_reads(world, monkeypatch, fails):
-    """Fail each command for which fails(cmd) returns an error: what the command prints, or the exception itself."""
+    """Fail each command for which fails(cmd) returns an error: what the command prints, or the exception itself. Only a
+    caller that captures what the command prints gets it."""
     def run(cmd, **kw):
         if error := fails(list(map(str, cmd))):
             world.calls.append(list(map(str, cmd)))
-            raise error if isinstance(error, Exception) else subprocess.CalledProcessError(1, cmd, "", error)
+            captured = kw.get("capture_output") or kw.get("stderr") == subprocess.PIPE
+            raise error if isinstance(error, Exception) else subprocess.CalledProcessError(
+                1, cmd, "", error if captured else None)
         return previous(cmd, **kw)
     previous = subprocess.run
     monkeypatch.setattr(subprocess, "run", run)
@@ -472,9 +476,87 @@ def test_an_outage_past_its_limit_stops_the_run_and_names_the_network(world, mon
     assert stop.startswith("network outage of more than 60 minutes: ")
     assert {"GitHub": "TLS handshake timeout", "a hung GitHub": "timed out after 60 seconds",
             "origin": "port 22: Operation timed out"}[lost] in stop
-    assert ap.OUTAGE_LIMIT_S < world.clock < ap.OUTAGE_LIMIT_S + 900
+    assert OUTAGE_LIMIT_S < world.clock < OUTAGE_LIMIT_S + 900
     assert not reasons(world, "failure") and not world.prompts
-    assert f"up to {ap.OUTAGE_LIMIT_S // 60} minutes" in ap.__doc__  # the usage text states the limit
+    assert f"up to {OUTAGE_LIMIT_S // 60} minutes" in ap.__doc__  # the usage text states the limit
+
+
+def test_an_outage_that_ends_during_the_waits_past_its_limit_stops_the_run(world, monkeypatch):
+    """Review of PR #154: the limit was checked only once every try of a read had failed. A read that failed after the
+    limit, and got its answer on a later try of the same poll, let the run go on."""
+    failures = []
+    def fails(cmd):
+        if world.clock < 3800 and cmd[:3] == ["gh", "issue", "list"]:
+            failures.append(world.clock)
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute() == 1 and not world.prompts
+    assert reasons(world, "stop") == [f"network outage of more than 60 minutes: {TLS}"]
+    assert failures[-2] - failures[0] <= OUTAGE_LIMIT_S < failures[-1] - failures[0]  # the first failure past the limit
+    assert world.clock == failures[-1] < 3800
+
+
+ITEM_CALLS = {  # calls that the queue does not make itself, and how the network fails them
+    "hung-read": (lambda cmd: cmd[:3] == ["gh", "issue", "view"], subprocess.TimeoutExpired),
+    "read": (lambda cmd: cmd[:3] == ["gh", "pr", "view"], None),
+    "merge-wait-read": (lambda cmd: cmd[-1] == "headRefOid,mergeStateStatus", None),
+    "merge": (lambda cmd: cmd[:3] == ["gh", "pr", "merge"], None),
+    "hung-origin-tip": (lambda cmd: cmd[:2] == ["git", "ls-remote"], subprocess.TimeoutExpired),
+    "fetch": (lambda cmd: cmd[:3] == ["git", "fetch", "--quiet"], None),
+    "hung-clone": (lambda cmd: cmd[:2] == ["git", "clone"], subprocess.TimeoutExpired),
+}
+
+
+@pytest.mark.parametrize(("matches", "error"), ITEM_CALLS.values(), ids=ITEM_CALLS)
+def test_an_outage_that_only_the_items_meet_stops_the_run_past_its_limit(world, monkeypatch, matches, error):
+    """Review of PR #154: each poll that read the queue cleared the outage, so a run whose every item met the same
+    network failure went on until its time limit."""
+    fail_reads(world, monkeypatch, lambda cmd: matches(cmd) and (error(cmd, 60) if error else TLS))
+    assert world.execute("--interval", "180", "--hours", "3") == 1
+    [stop] = reasons(world, "stop")
+    assert stop.startswith("network outage of more than 60 minutes: ")
+    assert ("timed out after 60 seconds" if error else TLS) in stop
+    assert OUTAGE_LIMIT_S < world.clock < OUTAGE_LIMIT_S + 900
+    assert not reasons(world, "failure") and len(world.prompts) <= 1 and world.prs[0]["state"] == "OPEN"
+
+
+@pytest.mark.parametrize("between", ["the check runs", "the item works"])
+def test_two_short_outages_of_the_items_are_no_long_one(world, monkeypatch, between):
+    """The second outage starts more than an hour after the first. In between no item runs, or the next one gets its
+    answers and then works for that long."""
+    second = OUTAGE_LIMIT_S + 600
+    fail_reads(world, monkeypatch, lambda cmd: TLS if cmd[:3] == ["gh", "issue", "view"] and (
+        world.clock < 300 or second < world.clock < second + 300) else None)
+    if between == "the check runs":
+        failing = subprocess.run
+        def run(cmd, **kw):
+            pending = 200 < world.clock < second + 1  # from the poll after the item that the network ended
+            world.checks = [check(name=REQUIRED, **(dict(status="in_progress", conclusion=None) if pending else {}))]
+            return failing(cmd, **kw)
+        monkeypatch.setattr(subprocess, "run", run)
+    else:
+        world.after_review = lambda: setattr(world, "clock", max(world.clock, second + 1))
+    assert world.execute("--interval", "180", "--hours", "4") == 0
+    assert world.clock > second and world.prs[0]["state"] == "MERGED" and len(world.prompts) == 1
+    lost = [r for r in reasons(world, "network") if not r.startswith("trying")]
+    assert len(lost) >= 2 and not reasons(world, "failure") and reasons(world, "stop") == ["two empty ticks"]
+
+
+def test_an_outage_of_a_read_that_only_defers_its_pr_stops_the_run_past_its_limit(world, monkeypatch):
+    """The queue takes a failed comparison of a kept approval's head with main as a wait, so the poll itself ends
+    well. GitHub skipped the required check, so the approval waits, and shows the head behind main."""
+    world.checks = [check(name="lint"), check(name=REQUIRED, conclusion="skipped")]
+    world.after_review = lambda: world.prs[0].update(mergeStateStatus="BEHIND")
+    updated = subprocess.run
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "update-branch"]:
+            return subprocess.CompletedProcess(cmd, 0, "PR branch already up-to-date", "")
+        return updated(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    fail_reads(world, monkeypatch, lambda cmd: TLS if "/compare/" in " ".join(cmd[:3]) else None)
+    assert world.execute("--interval", "180", "--hours", "3") == 1
+    assert reasons(world, "stop") == [f"network outage of more than 60 minutes: {TLS}"]
+    assert OUTAGE_LIMIT_S < world.clock < OUTAGE_LIMIT_S + 900 and not reasons(world, "failure")
 
 
 def test_short_outages_never_add_up_to_the_limit(world, monkeypatch):
