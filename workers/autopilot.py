@@ -150,7 +150,7 @@ class Queue:
                 elif not (report and report["lost"]):
                     self.failures += 1
                 if report:
-                    self.network.take(report)
+                    self.network.take(report["events"])
                 if self.failures >= 3:
                     break
         return finished

@@ -13,7 +13,10 @@ import pytest
 
 import autopilot as ap
 import autopilot_job
+import autopilot_merge
+from autopilot_github import OUTAGE_LIMIT_S, Stale
 import merge_pr
+import new_hub
 import review_grade
 import run_workers as launcher
 import setup_claude_home
@@ -21,6 +24,8 @@ from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, T
                             claude_world, fail_reads, inline_job, labels, ready_claude_home, ready_worker_home,
                             reasons, runner_hubs, world)
 from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN, synthetic_store
+
+REAL_UNREVIEWED_FILES = merge_pr.unreviewed_files  # before a world replaces it
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -979,3 +984,123 @@ def test_network_failure_in_the_comparison_with_the_approved_head_keeps_the_appr
     assert len(fetches) == 6 and not reasons(world, "unreviewed") and not reasons(world, "failure")
     assert len(reasons(world, "network")) == 5
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
+def test_a_hung_fetch_for_merge_prs_own_comparison_defers_the_merge_until_the_outage_is_too_long(world, monkeypatch):
+    """Review of PR #154: merge_pr fetched the update of the approved head in the owner's checkout with one attempt of
+    its own. The merge step deferred the merge when that ran out of time, and the queue never heard of the outage."""
+    pull, fetches = world.prs[0], []
+
+    def advance_main():
+        if pull["headRefOid"] == HEAD:
+            pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+    world.after_review = advance_main
+
+    def unreviewed_files(checkout, *args):
+        return (world.unreviewed_files if checkout.name == "worktree" else REAL_UNREVIEWED_FILES)(checkout, *args)
+    monkeypatch.setattr(merge_pr, "unreviewed_files", unreviewed_files)
+
+    def run(cmd, **kw):
+        if cmd[:4] == ["git", "--no-replace-objects", "cat-file", "-e"]:
+            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+        if cmd[:3] == ["git", "--no-replace-objects", "fetch"]:
+            fetches.append(world.clock)
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--interval", "180", "--hours", "3") == 1
+    assert fetches[:3] == [0, 5, 20]
+    [stop] = reasons(world, "stop")
+    assert stop.startswith("network outage of more than 60 minutes: ") and "'fetch'" in stop and "timed out" in stop
+    assert OUTAGE_LIMIT_S < world.clock < OUTAGE_LIMIT_S + 900
+    assert any("ran out of time" in r for r in reasons(world, "skip")) and not reasons(world, "failure")
+    assert not reasons(world, "unreviewed") and len(world.prompts) == 1 and pull["state"] == "OPEN"
+    assert any(r.startswith(f"kept approval of {HEAD}") for r in reasons(world, "merge"))
+
+
+def test_an_item_reports_the_remote_call_behind_a_deferred_merge(world, monkeypatch, tmp_path):
+    """Review of PR #154: its report said that the network ended it, and named no call."""
+    def perform(job, scratch):
+        try:
+            raise subprocess.TimeoutExpired(["git", "--no-replace-objects", "fetch", "origin", HEAD], 60)
+        except subprocess.TimeoutExpired as exc:
+            raise Stale("comparing ran out of time") from exc
+    monkeypatch.setattr(ap.Job, "perform", perform)
+    job = ap.Job(str(world.repo), "octo/project", world.prs[0]["url"], "codex", str(tmp_path / "log"), world.issues[0],
+                 "merge", world.prs[0], approved=HEAD)
+    assert ap.worker(job, tmp_path) == 0
+    report = json.loads((tmp_path / "network").read_text())
+    [[at, call, error]] = report["events"]
+    assert report["lost"] and call == f"git --no-replace-objects fetch origin {HEAD}" and "timed out" in error
+    assert (tmp_path / "approval").read_text() == HEAD
+
+
+@pytest.mark.parametrize("answer", ["back", "still lost", "refused"])
+def test_a_fetch_for_the_rules_check_that_the_network_failed_does_not_hand_the_pr_to_its_owner(
+        world, monkeypatch, answer):
+    """merge_pr takes any failed fetch of the head for a refusal by the product rules, which pauses the PR."""
+    tries = []
+
+    def run(cmd, **kw):
+        if cmd[:4] == ["git", "--no-replace-objects", "cat-file", "-e"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if cmd[:3] == ["git", "--no-replace-objects", "fetch"]:
+            tries.append(world.clock)
+            if len(tries) <= {"back": 1, "still lost": 5, "refused": 1}[answer]:
+                raise subprocess.CalledProcessError(128, cmd, "", "fatal: remote error: upload-pack: not our ref"
+                                                    if answer == "refused" else TLS)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert len(world.prompts) == 1 and not reasons(world, "failure")
+    if answer == "refused":
+        assert "needs-owner" in ap.tags(world.prs[0]) and len(tries) == 1 and not reasons(world, "network")
+        return
+    assert world.prs[0]["state"] == "MERGED" and "needs-owner" not in ap.tags(world.prs[0])
+    assert tries == ([0, 5] if answer == "back" else [0, 5, 20, 50, 110, tries[-1]])
+
+
+@pytest.mark.parametrize("answer", ["back", "still lost", "refused"])
+def test_the_comparison_of_a_finished_worktree_waits_for_the_network(world, monkeypatch, capsys, answer):
+    """Review of PR #154: after the merge, the cleanup asks GitHub whether the head contains the worktree's commit. One
+    TLS timeout left the worktree behind."""
+    pull = world.prs[0]
+    pull["headRefName"] = "1-task-1"
+    path = (world.repo.parent / "project-wt" / "1-task-1").resolve()
+    path.mkdir(parents=True)
+    compared, removed = [], []
+
+    def run(cmd, **kw):
+        cmd = list(map(str, cmd))
+        done = "" if kw.get("text") else b""
+        if cmd[:3] == ["git", "worktree", "list"] and "-z" in cmd:
+            listed = f"worktree {path}\0HEAD {SECOND_COMMIT}\0branch refs/heads/1-task-1\0\0"
+            return subprocess.CompletedProcess(cmd, 0, listed, "")
+        if cmd[:4] == ["git", "merge-base", "--is-ancestor", SECOND_COMMIT]:
+            return subprocess.CompletedProcess(cmd, 128, done, done)  # the owner's checkout lacks the merged head
+        if cmd[:2] == ["gh", "api"] and f"/compare/{SECOND_COMMIT}...{HEAD}" in cmd[2]:
+            compared.append(world.clock)
+            if answer != "back" or len(compared) == 1:
+                raise subprocess.CalledProcessError(1, cmd, "", REFUSED if answer == "refused" else TLS)
+            return subprocess.CompletedProcess(cmd, 0, "ahead\n", "")
+        if cmd[:2] == ["git", "--no-optional-locks"] or cmd[:2] == ["git", "update-ref"]:
+            return subprocess.CompletedProcess(cmd, 0, done, done)
+        if cmd[:3] == ["git", "worktree", "remove"]:
+            removed.append(cmd[3])
+            return subprocess.CompletedProcess(cmd, 0, done, done)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert pull["state"] == "MERGED" and sum(c[:3] == ["gh", "pr", "merge"] for c in world.calls) == 1
+    assert compared == {"back": [0, 5], "still lost": [0, 5, 20, 50, 110], "refused": [0]}[answer]
+    assert removed == ([str(path)] if answer == "back" else [])
+    assert ("local cleanup failed" in capsys.readouterr().err) == (answer != "back")
+    assert not reasons(world, "failure") and len(reasons(world, "merge")) == 1
+
+
+def test_an_item_leaves_the_modules_that_it_shares_as_they_were(world):
+    """The item has merge_pr and the cleanup wait for the network. The daily cleanup and merge_pr.py itself do not."""
+    before = merge_pr.merge_pr
+    assert world.execute() == 0
+    assert merge_pr.merge_pr is before
+    assert all(module.subprocess is subprocess for module in (merge_pr, autopilot_merge, new_hub))

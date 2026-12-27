@@ -2,20 +2,25 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
-from autopilot_github import (ERRORS, ISSUE_FIELDS, NETWORK, PR_FIELDS, Network, Stale, audit, gh, network_failure,
-                              refs, repeatable, require_homes, run, tags, within)
+from autopilot_github import (ERRORS, ISSUE_FIELDS, NETWORK, PR_FIELDS, Network, Stale, audit, change_before,
+                              failed_call, gh, network_failure, refs, repeatable, require_homes, run, tags,
+                              unanswered, within)
+import autopilot_merge
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 import merge_pr
+import new_hub
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
 import review_grade
 import run_workers as launcher
@@ -40,29 +45,54 @@ def clone_main(repo, wt, engines, git=("git",), *, origin=None):
 
 
 @contextmanager
-def gh_errors_kept(repo):
-    """Have merge_pr's gh commands keep the error that they print, for the merge step.
+def merge_waits_for_the_network():
+    """Have a merge run its reads and fetches through run(), which waits for the network and notes its failures.
 
-    merge_pr and the merge step leave that error to the item's output, so nothing can tell a network failure from a
-    refusal. A read runs through run(), which waits for the network within the merge wait. The merge command still runs
-    once, behind the merge step's guard."""
-    merge = merge_pr.merge_pr
-
-    def kept(*args, run_gh, **options):
-        def run_kept(cmd, **kw):
-            if repeatable(cmd):
-                with within(kw["timeout"]):
-                    return run(cmd, cwd=repo)
-            result = run_gh(cmd, stderr=subprocess.PIPE, text=True, **kw)
+    merge_pr, its cleanup of the finished worktree and the merge step call subprocess.run themselves, once, and other
+    tools share the first two. A caller's time limit, such as what is left of the merge wait, bounds the waits. The
+    merge command still runs once, behind the merge step's guard. Its error, which it leaves to the item's output, is
+    kept as well, so that a network failure can be told from a refusal."""
+    def kept(cmd, *, check=False, text=False, timeout=None, **kw):
+        if list(cmd[:3]) == ["gh", "pr", "merge"]:
+            result = subprocess.run(cmd, check=check, text=True, timeout=timeout, stderr=subprocess.PIPE, **kw)
             NETWORK.get().heard(cmd)
             print(result.stderr, end="", file=sys.stderr, flush=True)
             return result
-        return merge(*args, run_gh=run_kept, **options)
-    merge_pr.merge_pr = kept
+        if not repeatable(cmd):
+            return subprocess.run(cmd, check=check, text=text, timeout=timeout, **kw)
+        for output in ("capture_output", "stdout", "stderr"):  # run() captures both
+            kw.pop(output, None)
+        try:
+            with within(math.inf if timeout is None else timeout):
+                result = run(cmd, **kw)
+        except subprocess.CalledProcessError as exc:
+            if check:
+                raise
+            result = subprocess.CompletedProcess(exc.cmd, exc.returncode, exc.stdout, exc.stderr)
+        if not text:
+            result.stdout, result.stderr = ((output or "").encode() for output in (result.stdout, result.stderr))
+        return result
+
+    merge = merge_pr.merge_pr
+
+    def merged(*args, **options):
+        try:
+            return merge(*args, **options)
+        except merge_pr.RulesRefused as exc:
+            if unanswered(exc.__cause__):  # the rules judged nothing, so the PR does not go to its owner
+                raise exc.__cause__
+            raise
+    modules = (autopilot_merge, merge_pr, new_hub)  # new_hub runs the commands of cleanup_worktrees
+    calls = SimpleNamespace(**{**vars(subprocess), "run": kept})
     try:
+        merge_pr.merge_pr = merged
+        for module in modules:
+            module.subprocess = calls
         yield
     finally:
         merge_pr.merge_pr = merge
+        for module in modules:
+            module.subprocess = subprocess
 
 
 @dataclass
@@ -232,8 +262,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                                        f"GitHub shows the older base {shown}")
                 self.approved = head
         try:
-            with gh_errors_kept(self.repo):
-                super().merge(wt)
+            super().merge(wt)
         finally:
             self.pinned = ""
             # The queue keeps the review's approval, unless the merge step dropped it. Coverage is not transitive:
@@ -352,7 +381,8 @@ def worker(job, scratch):
     network = Network(partial(job.record, "network"), item=True, patient=job.action == "launch")
     token = NETWORK.set(network)
     try:
-        job.perform(scratch)
+        with merge_waits_for_the_network():
+            job.perform(scratch)
     except launcher.HomeNotReady as exc:
         # The coordinator must stop even if the home is repaired before its next poll.
         (scratch / "home-refusal").write_text(str(exc), encoding="utf-8")
@@ -360,16 +390,22 @@ def worker(job, scratch):
         return 1
     except Stale as exc:
         lost = isinstance(exc.__cause__, subprocess.TimeoutExpired)  # origin did not answer in time
+        if unanswered(exc.__cause__):
+            network.note(exc.__cause__)
         verdict = job.verdict if lost else verdict
         job.record("skip", str(exc))
     except ERRORS as exc:
-        lost = network_failure(exc)
-        if lost:
-            network.note(exc)  # run() sees neither the merge command nor an error that its caller reads itself
-        # A push and then origin can both run out of time. That is a failure, but the review still holds for its head.
-        hung = isinstance(exc, subprocess.TimeoutExpired) and repeatable(exc.cmd)
-        verdict = job.verdict if lost or hung else {}
-        job.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+        lost, call = network_failure(exc), failed_call(exc)
+        # Origin can refuse a push and then not answer. That is a failure, but the review still holds for its head.
+        verdict = job.verdict if unanswered(call) else {}
+        if unanswered(call):
+            network.note(call)  # run() sees neither the merge command nor an error that its caller reads itself
+        reason = f"{exc} {getattr(exc, 'stderr', '') or ''}"
+        if lost and isinstance(change_before(call), subprocess.TimeoutExpired):
+            # Git can have published the commit, so the owner sees a failure. The queue does not count it.
+            job.record("failure", f"network: nothing tells whether origin has the pushed commit: {reason}")
+        else:
+            job.record("network" if lost else "failure", reason)
         return 1
     finally:
         NETWORK.reset(token)

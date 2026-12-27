@@ -496,6 +496,75 @@ def test_an_outage_that_ends_during_the_waits_past_its_limit_stops_the_run(world
     assert world.clock == failures[-1] < 3800
 
 
+@pytest.mark.parametrize("lost", ["everything", "GitHub"])
+def test_an_outage_whose_later_polls_fail_at_another_call_stops_the_run_past_its_limit(world, monkeypatch, lost):
+    """Review of PR #154: the first poll failed at a read from GitHub, and each later one at its probe of origin, or at
+    an earlier read while origin answered. The limit then ran from the second poll, and the outage ended before it."""
+    failures = []
+
+    def fails(cmd):
+        if world.clock >= 3800 or lost == "GitHub" and cmd[0] == "git":
+            return None
+        if (failures and cmd[0] == "gh") or cmd[:3] == ["gh", "pr", "list"] or cmd[:2] == ["git", "fetch"]:
+            failures.append((world.clock, cmd[:3]))
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute("--interval", "180") == 1
+    assert reasons(world, "stop") == [f"network outage of more than 60 minutes: {TLS}"]
+    assert {call[0] for at, call in failures if at} >= {"git" if lost == "everything" else "gh"}
+    second = next(at for at, call in failures if call != ["gh", "pr", "list"])
+    assert failures[-1][0] - second < OUTAGE_LIMIT_S < failures[-1][0] == world.clock
+    assert not world.prompts and not reasons(world, "failure")
+
+
+def test_an_outage_that_ends_during_an_items_waits_past_its_limit_stops_the_run(world, monkeypatch):
+    """Review of PR #154: an item whose read failed past the limit, and got its answer on a later try, reported no
+    failure. The queue read GitHub all along, so the run went on."""
+    failures = []
+
+    def fails(cmd):
+        if world.clock < 3800 and cmd[:3] == ["gh", "issue", "view"]:
+            failures.append(world.clock)
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute("--interval", "180") == 1
+    assert reasons(world, "stop") == [f"network outage of more than 60 minutes: {TLS}"]
+    assert failures[-1] - failures[0] > OUTAGE_LIMIT_S and world.clock > 3800 and not reasons(world, "failure")
+    assert len(world.prompts) == 1  # the item that got its answer went on
+
+
+def test_pushes_that_hang_with_origin_do_not_stop_the_run(world, monkeypatch):
+    """Review of PR #154: three fix rounds at once met an outage. Each push ran out of time, and then the read of its
+    branch from origin. Each counted as a failure, so the run stopped."""
+    world.issues = [issue(n, f"src/{n}/**") for n in (1, 2, 3)]
+    world.prs = [pr(20 + n, n) for n in (1, 2, 3)]
+    world.checks = [check(conclusion="failure")]
+    world.staged = world.committed = b""
+    branches, pushes, inner = {}, [], subprocess.run
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["git", "checkout", "--quiet"]:
+            branches[kw["cwd"]] = cmd[4]
+        if cmd[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(cmd, 0, branches[kw["cwd"]], "")
+        if cmd[:2] == ["git", "diff"] and "-z" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"src/{branches[kw['cwd']][-1]}/x\0".encode(), b"")
+        if cmd[:2] == ["git", "push"] or cmd[:2] == ["git", "ls-remote"] and "topic" in cmd[-1]:
+            if cmd[1] == "push":
+                pushes.append(cmd[-1])
+                if len(pushes) == 3:  # the owner takes over, so the run ends
+                    for item in world.prs:
+                        item["labels"] += labels("needs-owner")
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return inner(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert len(pushes) == 3 and reasons(world, "stop") == ["two empty ticks"]
+    rows = reasons(world, "failure")  # which name the network, and count for nothing
+    assert len(rows) == 3 and all(r.startswith("network: nothing tells whether origin has the push") for r in rows)
+    assert all("autopilot-fix-1" in ap.tags(item) for item in world.prs)
+
+
 ITEM_CALLS = {  # calls that the queue does not make itself, and how the network fails them
     "hung-read": (lambda cmd: cmd[:3] == ["gh", "issue", "view"], subprocess.TimeoutExpired),
     "read": (lambda cmd: cmd[:3] == ["gh", "pr", "view"], None),

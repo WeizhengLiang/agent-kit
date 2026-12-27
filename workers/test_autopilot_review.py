@@ -1256,7 +1256,7 @@ def test_kept_review_covers_only_its_own_head_and_scope(world, change, actions):
     def start(job, scratch):
         started.append(job.action)
         if len(started) == 1:  # what the item reports
-            (scratch / "network").write_text(json.dumps({"lost": True, "answered": {}, "failed": {}}))
+            (scratch / "network").write_text(json.dumps({"lost": True, "events": []}))
             (scratch / "verdict").write_text(json.dumps({"head": HEAD, "findings": FINDINGS}))
             (scratch / "rereview").write_text("0")
             if change == "push":
@@ -1308,7 +1308,7 @@ def test_an_outage_that_stops_the_run_after_a_review_starts_no_second_one(world,
 def test_a_fix_push_whose_result_origin_does_not_tell_starts_no_second_review(world, monkeypatch, push):
     """Review of PR #154: the network reset the push of the fix, and then the read of the branch from origin ran out of
     time. The item dropped the review, so the next poll paid for another one of the same head. If the push ran out of
-    time too, the item is a failure, as before."""
+    time too, the row is a failure that names the network, as Git can have published the fix."""
     fix_ends_the_run(world, monkeypatch)
     world.verdict = {"verdict": "changes", "findings": FINDINGS}
     pushes = []
@@ -1323,6 +1323,8 @@ def test_a_fix_push_whose_result_origin_does_not_tell_starts_no_second_review(wo
     assert world.execute() == 0
     steps = [r[2] for r in world.rows() if r[1] == "pr#20" and r[2] in {"review", "fix", "push", "network", "failure"}]
     assert steps == ["review", "fix", "network" if push == "reset" else "failure", "fix", "push"]
+    assert all(r.startswith("network: nothing tells whether origin has the push") for r in reasons(world, "failure"))
+    assert "autopilot-fix-1" in ap.tags(world.prs[0])  # origin can have the push, so its round stays used
     assert reasons(world, "fix")[1] == f"kept review of {HEAD} requests changes"
     assert len(world.prompts) == 3  # the review and two fix rounds, each with the findings
     assert all(json.dumps(FINDINGS, ensure_ascii=False) in prompt for prompt in world.prompts[1:])
