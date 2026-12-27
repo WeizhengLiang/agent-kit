@@ -6,6 +6,7 @@ import sys
 import tomllib
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,7 +21,8 @@ import test_review_lens
 from autopilot_review import parse_review
 from review_lens import parse_lens
 from test_review_lens import LENS, blocking
-from test_autopilot import COMMIT, HEAD, claude_world, ready_claude_home, ready_worker_home, runner_hubs, world
+from test_autopilot import (COMMIT, HEAD, TLS, claude_world, fail_reads, inline_job, labels, ready_claude_home,
+                            ready_worker_home, reasons, runner_hubs, world)
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
 from test_setup_codex_home import NESTED_ARRAYS, SANDBOX_MODE, TOML_1_1, codex_config_in, selected_profile, trust
@@ -1200,3 +1202,103 @@ def test_a_verdict_that_cannot_be_kept_still_applies(world, monkeypatch, tmp_pat
     else:
         assert review[4] == world.prs[0]["url"] and failure[4] == str(folder)
     assert not list(outside.iterdir())
+
+
+FINDINGS = ["Done check 1 is unmet.", "The café test is missing."]
+
+
+def lose_the_network_after_the_review(world, monkeypatch, command, error, seconds=300):
+    """Fail command for some time from the moment that the reviewer returned its verdict. Return the reviews' times."""
+    reviews = []
+    after = world.after_review
+    world.after_review = lambda: (reviews.append(world.clock), after())
+    fail_reads(world, monkeypatch, lambda cmd: (error(cmd) if callable(error) else error) if reviews and (
+        world.clock < reviews[0] + seconds and cmd[:len(command)] == command) else None)
+    return reviews
+
+
+@pytest.mark.parametrize(("command", "error"), [
+    (["gh", "issue", "view"], TLS), (["gh", "pr", "view"], lambda cmd: subprocess.TimeoutExpired(cmd, 60)),
+    (["git", "ls-remote"], lambda cmd: subprocess.TimeoutExpired(cmd, 60)),
+], ids=["handshake", "hung-read", "hung-origin"])
+def test_network_failure_after_a_review_that_requests_changes_starts_its_fix_and_no_second_review(
+        world, monkeypatch, command, error):
+    """2026-12-27: gh issue view failed 11 s after the verdict on PR #86 was stored, and the next poll paid for a second
+    review of the same head."""
+    fix_ends_the_run(world, monkeypatch)
+    world.verdict = {"verdict": "changes", "findings": FINDINGS}
+    reviews = lose_the_network_after_the_review(world, monkeypatch, command, error)
+    assert world.execute() == 0
+    assert len(reviews) == 1 and list(stored_reviews(world)) == [f"pr20-{HEAD[:12]}.json"]
+    assert len(reasons(world, "review")) == 1
+    assert reasons(world, "fix")[0] == f"kept review of {HEAD} requests changes"
+    assert len(world.prompts) == 2  # the review and its fix, which gets each finding
+    assert "Review requested changes:\n" + json.dumps(FINDINGS, ensure_ascii=False) in world.prompts[1]
+    assert not reasons(world, "failure") and not world.has("gh", "pr", "merge")
+
+
+def test_network_failure_after_an_approval_merges_without_a_second_review(world, monkeypatch):
+    reviews = lose_the_network_after_the_review(world, monkeypatch, ["gh", "issue", "view"], TLS)
+    assert world.execute() == 0
+    assert len(reviews) == 1 and world.prs[0]["state"] == "MERGED"
+    assert any(r.startswith(f"kept approval of {HEAD}") for r in reasons(world, "merge"))
+    assert reasons(world, "network") and not reasons(world, "failure")
+
+
+@pytest.mark.parametrize(("change", "actions"), [
+    ("push", ["review", "review"]), ("scope", ["review", "review"]), ("draft", ["review", "fix"]),
+    ("paused", ["review", "fix", "fix"])])
+def test_kept_review_covers_only_its_own_head_and_scope(world, change, actions):
+    """The network stops the item of a review that requests changes. A push or an edit of the issue then gets a review
+    of its own. A PR that is a draft for a while, or that its owner pauses while the fix starts, gets no second one."""
+    pull, started = world.prs[0], []
+
+    def start(job, scratch):
+        started.append(job.action)
+        if len(started) == 1:  # what the item reports
+            (scratch / "network").touch()
+            (scratch / "verdict").write_text(json.dumps({"head": HEAD, "findings": FINDINGS}))
+            (scratch / "rereview").write_text("0")
+            if change == "push":
+                world.advance_head(COMMIT)
+            elif change == "scope":
+                world.issues[0]["body"] += "\nAlso log each update."
+            pull["isDraft"] = change == "draft"
+            return SimpleNamespace(poll=lambda: 1)
+        assert job.verdict == ({"head": HEAD, "findings": FINDINGS} if started[-1] == "fix" else {})
+        if change == "paused" and len(started) == 2:
+            pull["labels"] = labels("needs-owner")
+            return inline_job(job, scratch)
+        world.issues[0]["state"] = "CLOSED"  # the run ends
+        return SimpleNamespace(poll=lambda: 0)
+
+    def owner_acts(tick):
+        def ticks(queue):
+            active = tick(queue)
+            waited = started and (pull["isDraft"] or pull["labels"])
+            pull.update(isDraft=False, labels=[])
+            return active or waited
+        return ticks
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ap.Queue, "tick", owner_acts(ap.Queue.tick))
+        assert ap.main(["--repo", str(world.repo), "--interval", "1"], start_job=start) == 0
+    assert started == actions and not world.prompts
+    assert not reasons(world, "failure")
+
+
+def test_a_failed_fix_of_a_kept_review_is_reviewed_again_as_before(world, monkeypatch):
+    """Only the network keeps a review for a later item, here twice: the first fix item meets the same outage. A fix that
+    failed for its own reasons still gets a new review."""
+    world.verdict = {"verdict": "changes", "findings": FINDINGS}
+    world.staged = b""  # the fix worker changes nothing
+    reviews = lose_the_network_after_the_review(world, monkeypatch, ["gh", "issue", "view"], TLS)
+    world.execute()
+    steps = [r[2] for r in world.rows() if r[1] == "pr#20" and r[2] in {"review", "fix", "failure"}]
+    assert steps[:5] == ["review", "fix", "fix", "failure", "review"] and len(reviews) == 2, steps
+
+
+def test_an_outage_that_stops_the_run_after_a_review_starts_no_second_one(world, monkeypatch):
+    world.verdict = {"verdict": "changes", "findings": FINDINGS}
+    reviews = lose_the_network_after_the_review(world, monkeypatch, ["gh"], TLS, seconds=9000)
+    assert world.execute("--interval", "180") == 1
+    assert len(reviews) == 1 and reasons(world, "stop")[0].startswith("network outage of more than 60 minutes")

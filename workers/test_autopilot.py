@@ -317,7 +317,7 @@ def make_world(hub, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
     for module in (ap, autopilot_github, autopilot_merge, merge_pr):
         monkeypatch.setattr(module, "monotonic", lambda: w.clock)
-    for module in (ap, autopilot_merge, merge_pr):
+    for module in (ap, autopilot_github, autopilot_merge, merge_pr):
         monkeypatch.setattr(module, "sleep", lambda s: setattr(w, "clock", w.clock + s))
     # test_merge_pr.py compares real histories. Here the world decides what a moved head adds.
     monkeypatch.setattr(merge_pr, "unreviewed_files", w.unreviewed_files)
@@ -408,6 +408,129 @@ def test_three_consecutive_failures_stop(world, monkeypatch):
     monkeypatch.setattr(subprocess, "run", offline)
     assert world.execute() == 1
     assert sum(c[:3] == ["gh", "pr", "list"] for c in world.calls) == 3
+
+
+TLS = 'Get "https://api.github.com/graphql": net/http: TLS handshake timeout'
+NO_ROUTE = "ssh: connect to host github.com port 22: Operation timed out\nfatal: Could not read from remote repository."
+
+
+def fail_reads(world, monkeypatch, fails):
+    """Fail each command for which fails(cmd) returns an error: what the command prints, or the exception itself."""
+    def run(cmd, **kw):
+        if error := fails(list(map(str, cmd))):
+            world.calls.append(list(map(str, cmd)))
+            raise error if isinstance(error, Exception) else subprocess.CalledProcessError(1, cmd, "", error)
+        return previous(cmd, **kw)
+    previous = subprocess.run
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def reasons(world, action):
+    return [r[3] for r in world.rows() if r[2] == action]
+
+
+def test_an_outage_of_a_few_minutes_does_not_stop_the_run(world, monkeypatch):
+    """The run of 2026-12-18 stopped with work in its queue after three network failures within about three minutes, two
+    of gh and one of git fetch."""
+    def fails(cmd):
+        if world.clock < 800 and cmd[:3] == ["gh", "issue", "list"]:
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute("--interval", "180") == 0
+    assert world.prs[0]["state"] == "MERGED" and world.clock > 800
+    assert len([r for r in reasons(world, "network") if not r.startswith("trying")]) >= 3  # whole polls that failed
+    assert all(TLS in r for r in reasons(world, "network"))
+    assert not reasons(world, "failure") and reasons(world, "stop") == ["two empty ticks"]
+
+
+def test_a_read_that_the_network_fails_once_does_not_cost_the_poll(world, monkeypatch):
+    failed = []
+    def fails(cmd):
+        if cmd[:3] in (["gh", "issue", "list"], ["gh", "issue", "view"], ["git", "fetch", "--quiet"]) and (
+                cmd[:3] not in failed):
+            failed.append(cmd[:3])
+            return TLS
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute() == 0 and len(failed) == 3
+    assert [r.split(":")[0] for r in reasons(world, "network")] == [
+        f"trying {name} again in 5 s" for name in ("gh issue list", "gh issue view", "git fetch")]
+    assert not reasons(world, "failure") and world.clock < 60
+    assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
+
+
+@pytest.mark.parametrize("lost", ["GitHub", "a hung GitHub", "origin"])
+def test_an_outage_past_its_limit_stops_the_run_and_names_the_network(world, monkeypatch, lost):
+    """While only origin is lost, as with a blocked SSH port, each poll still reads the queue from GitHub."""
+    def fails(cmd):
+        if lost == "origin":
+            return NO_ROUTE if cmd[:2] in (["git", "ls-remote"], ["git", "fetch"]) else None
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return TLS if lost == "GitHub" else subprocess.TimeoutExpired(cmd, 60)
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute("--interval", "180") == 1
+    [stop] = reasons(world, "stop")
+    assert stop.startswith("network outage of more than 60 minutes: ")
+    assert {"GitHub": "TLS handshake timeout", "a hung GitHub": "timed out after 60 seconds",
+            "origin": "port 22: Operation timed out"}[lost] in stop
+    assert ap.OUTAGE_LIMIT_S < world.clock < ap.OUTAGE_LIMIT_S + 900
+    assert not reasons(world, "failure") and not world.prompts
+    assert f"up to {ap.OUTAGE_LIMIT_S // 60} minutes" in ap.__doc__  # the usage text states the limit
+
+
+def test_short_outages_never_add_up_to_the_limit(world, monkeypatch):
+    """GitHub answers in between, while a slow check keeps the run waiting."""
+    world.checks = [check(status="in_progress", conclusion=None)]
+    fail_reads(world, monkeypatch, lambda cmd: TLS if world.clock % 1800 < 400 and cmd[:3] == ["gh", "pr", "list"]
+               else None)
+    assert world.execute("--interval", "180", "--hours", "3") == 0
+    assert len([r for r in reasons(world, "network") if not r.startswith("trying")]) >= 6
+    assert reasons(world, "stop") == ["time limit"] and not reasons(world, "failure")
+
+
+def test_a_network_failure_neither_counts_as_a_failure_nor_clears_the_count(world, monkeypatch):
+    polls = []
+    def fails(cmd):
+        if cmd[:3] == ["gh", "issue", "list"] and (not polls or polls[-1][0] != world.clock):
+            polls.append((world.clock, TLS if len(polls) in range(2, 2 + 5) else "HTTP 500: Internal Server Error"))
+            return polls[-1][1]
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute() == 1
+    assert reasons(world, "stop") == ["three consecutive failures"]
+    rows = [r[2] for r in world.rows() if r[2] in {"failure", "network"} and not r[3].startswith("trying")]
+    assert rows == ["failure", "failure", "network", "failure"]
+
+
+@pytest.mark.parametrize("error", ["HTTP 401: Bad credentials (https://api.github.com/graphql)",
+                                   "gh: Resource not accessible by personal access token (HTTP 403)",
+                                   "gh: Not Found (HTTP 404)"])
+def test_a_refusal_by_github_still_stops_after_three_polls(world, monkeypatch, error):
+    fail_reads(world, monkeypatch, lambda cmd: error if cmd[:3] == ["gh", "issue", "list"] else None)
+    assert world.execute() == 1
+    assert sum(c[:3] == ["gh", "issue", "list"] for c in world.calls) == 3 and world.clock == 2  # no waits in between
+    assert reasons(world, "stop") == ["three consecutive failures"]
+    assert len(reasons(world, "failure")) == 3 and not reasons(world, "network")
+
+
+def test_a_label_that_the_network_failed_to_create_is_not_created_blindly_again(world, monkeypatch):
+    """GitHub created the label, and only its answer got lost. The next poll lists the labels first."""
+    lost = []
+    def run(cmd, **kw):
+        result = world.run(cmd, **kw)
+        if cmd[:3] == ["gh", "label", "create"] and not lost:
+            lost.append(cmd[3])
+            raise subprocess.CalledProcessError(1, cmd, "", TLS)
+        return result
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert sum(c[:4] == ["gh", "label", "create", lost[0]] for c in world.calls) == 1
+    assert len(reasons(world, "network")) == 1 and not reasons(world, "failure")
+
+
+def test_a_preview_without_a_network_reports_it_and_fails(world, monkeypatch, capsys):
+    fail_reads(world, monkeypatch, lambda cmd: TLS if cmd[0] == "gh" else None)
+    assert world.dry() == 1
+    rows = [line.split("\t")[2] for line in capsys.readouterr().out.splitlines()]
+    assert rows == ["network"] * (1 + len(autopilot_github.RETRY_DELAYS_S))
 
 
 def test_deadline_while_waiting_for_ci(world):

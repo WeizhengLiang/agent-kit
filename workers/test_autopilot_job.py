@@ -17,8 +17,9 @@ import merge_pr
 import review_grade
 import run_workers as launcher
 import setup_claude_home
-from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
-                            inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, TLS, UPDATED_AGAIN, check,
+                            claude_world, fail_reads, inline_job, labels, ready_claude_home, ready_worker_home,
+                            reasons, runner_hubs, world)
 from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN, synthetic_store
 
 
@@ -791,3 +792,79 @@ def test_a_review_row_names_its_verdict_where_audit_would_change_the_path(world,
     else:
         [failure] = [r for r in rows if r[2] == "failure"]
         assert failure[4] == review[4] and (logs / failure[4]).read_bytes() == b""
+
+
+@pytest.mark.parametrize("during", ["update", "label"])
+def test_a_change_that_the_network_failed_waits_for_the_next_poll(world, monkeypatch, during):
+    """The item ends without a failure that counts. It repeats no change: the next poll reads the PR first."""
+    pull = world.prs[0]
+    if during == "update":
+        pull["mergeStateStatus"] = "BEHIND"
+        change = ["gh", "pr", "update-branch"]
+    else:
+        pull["labels"] = labels("autopilot-invalid-review-2")
+        change = ["gh", "pr", "edit"]
+    failed = []
+
+    def run(cmd, **kw):
+        if cmd[:3] == change and not failed:
+            failed.append(len(world.calls))
+            if kw["check"]:
+                raise subprocess.CalledProcessError(1, cmd, "", TLS)
+            return subprocess.CompletedProcess(cmd, 1, "", TLS)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    after = world.calls[failed[0]:]
+    assert ["gh", "pr", "view"] in [c[:3] for c in after[:[c[:3] for c in after].index(change)]]
+    assert len(reasons(world, "network")) == 1 and TLS in reasons(world, "network")[0]
+    assert not reasons(world, "failure")
+    assert pull["state"] == "MERGED" if during == "update" else "needs-owner" in ap.tags(pull)
+
+
+@pytest.mark.parametrize("answer", ["back", "still lost", "refused"])
+def test_a_read_that_fails_in_the_merge_wait_keeps_the_approval(world, monkeypatch, answer):
+    """merge_pr reads GitHub itself and leaves the error of a failed read in the item's output."""
+    refusal, errors = "gh: Resource not accessible by personal access token (HTTP 403)", []
+
+    def fails(cmd):
+        if cmd[-1] != "headRefOid,mergeStateStatus" or len(errors) >= {"back": 1, "still lost": 6, "refused": 2}[answer]:
+            return None
+        # Only run(), which asks again, reads the error.
+        errors.append(None if not errors else TLS if answer == "still lost" else refusal)
+        return subprocess.CalledProcessError(1, cmd, None, errors[-1])
+    fail_reads(world, monkeypatch, fails)
+    assert world.execute() == 0
+    assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
+    assert any(r == f"kept approval of {HEAD}; head checks passed" for r in reasons(world, "merge"))
+    if answer == "back":
+        assert any("GitHub answers it again" in r for r in reasons(world, "skip"))
+    assert len(reasons(world, "network")) == (5 if answer == "still lost" else 0)
+    assert [refusal in r for r in reasons(world, "failure")] == ([True] if answer == "refused" else [])
+
+
+def test_network_failure_in_the_comparison_with_the_approved_head_keeps_the_approval(world, monkeypatch):
+    """The approval of a head that main moved past waits for checks on its update. On a later poll the clone lacks the
+    approved head, and the network fails its fetch. The comparison's own fetch took that for an uncovered head."""
+    pull = world.prs[0]
+    world.ci_seconds = 400
+
+    def advance_main():
+        pull.update(baseRefOid=MAIN, mergeStateStatus="BEHIND")
+    world.after_review = advance_main
+    fetches = []
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["git", "cat-file", "-e"] and cmd[3].startswith(HEAD):
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if cmd[:2] == ["git", "fetch"] and cmd[-1] == HEAD:
+            fetches.append(cmd)
+            if len(fetches) <= 5:
+                raise subprocess.CalledProcessError(1, cmd, "", "fatal: unable to access 'https://github.com/': "
+                                                                "Could not resolve host: github.com")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute("--merge-wait", "60") == 0
+    assert len(fetches) == 6 and not reasons(world, "unreviewed") and not reasons(world, "failure")
+    assert len(reasons(world, "network")) == 5
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT

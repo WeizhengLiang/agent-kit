@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
-from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
+from autopilot_github import (ERRORS, ISSUE_FIELDS, PR_FIELDS, WAITING, Stale, audit, gh, network_failure, refs,
+                              repeatable, require_homes, run, tags)
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
@@ -54,6 +56,9 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     main: str = ""  # main's tip, read from origin before the job prepared its checkout. It must stay there.
     pinned: str = ""  # the only head that a merge publishes while GitHub shows an older base than main
     kept: str = ""  # the file that the review row named, which the review fills with a valid verdict
+    # The head and the findings of a review that requests changes. The queue sets it if the network stopped an earlier
+    # item after that review.
+    verdict: dict = field(default_factory=dict)
 
     @property
     def item(self):
@@ -163,6 +168,21 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             raise Stale(f"main moved from {main} to {tip} during checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
 
+    def approval_covers(self, wt, head):
+        """Fetch what the comparison needs before it starts. It takes any failure of its own fetch for a head that the
+        approval does not cover, so a network failure there would drop the approval and pay for another review."""
+        if head != self.approved:
+            missing = [sha for sha in (self.approved, head, self.origin_main())
+                       if run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=wt, check=False).returncode]
+            try:
+                if missing:
+                    run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", *missing], cwd=wt)
+            except subprocess.CalledProcessError as exc:
+                if network_failure(exc):
+                    raise
+                # The comparison finds the same, for example that a force push removed the approved commit.
+        return super().approval_covers(wt, head)
+
     def merge(self, wt):
         """Merge the PR head, which is the approved head or one that perform() found the approval covers."""
         shown, head, approved = self.pr["baseRefOid"], self.pr["headRefOid"], self.approved
@@ -181,6 +201,14 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 self.approved = head
         try:
             super().merge(wt)
+        except subprocess.CalledProcessError as exc:
+            # merge_pr reads GitHub itself. The error of such a read goes to the item's output, so exc does not say
+            # whether the network failed. Nothing merged: merge_pr reports no read that fails after its merge.
+            if exc.stderr is not None or not repeatable(exc.cmd):
+                raise
+            run(exc.cmd, cwd=self.repo)  # waits for the network, or raises with the error
+            raise Stale(f"{' '.join(exc.cmd[:3])} failed during the merge step, and GitHub answers it again; the next "
+                        "poll goes on with the kept approval") from exc
         finally:
             self.pinned = ""
             # The queue keeps the review's approval, unless the merge step dropped it. Coverage is not transitive:
@@ -225,8 +253,12 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         _, current = self.live()
         if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
                 "conflict" not in updated.stderr.lower()):
-            raise RuntimeError(updated.stderr)
+            raise RuntimeError(updated.stderr) from subprocess.CalledProcessError(
+                updated.returncode, updated.args, updated.stdout, updated.stderr)
         return False
+
+    def requested_changes(self):
+        return "Review requested changes:\n" + json.dumps(self.verdict["findings"], ensure_ascii=False)
 
     def perform(self, scratch):
         if self.action == "needs-owner":
@@ -252,6 +284,8 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                        "with git add or git rm and leave the merge uncommitted.")
         if self.action == "fix":
             details += self.failure_logs()
+            if self.verdict:
+                details += self.requested_changes()
         wt = scratch / "worktree"
         self.checkout(wt)
         (scratch / "gh").mkdir()
@@ -273,16 +307,21 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 self.approved = self.pr["headRefOid"]
                 self.merge(wt)
                 return
+            self.verdict = {"head": self.pr["headRefOid"], "findings": verdict["findings"]}
             self.live()
             if self.pr["isCrossRepository"]:
                 self.pause_fork()
                 return
-            details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
+            details = self.requested_changes()
             self.record("fix", details)
         self.fix(wt, scratch, details, conflict=self.action == "update")
 
 
 def worker(job, scratch):
+    # The verdict for the PR's next item: the one from an earlier item, or this item's own if the network stops it. The
+    # queue drops it once the head or the issue changes. A failure drops it at once, so the head is reviewed again.
+    verdict, lost = job.verdict, False
+    waiting = WAITING.set(partial(job.record, "network"))
     try:
         job.perform(scratch)
     except launcher.HomeNotReady as exc:
@@ -291,13 +330,22 @@ def worker(job, scratch):
         job.record("stop", str(exc))
         return 1
     except Stale as exc:
+        lost = isinstance(exc.__cause__, subprocess.TimeoutExpired)  # origin did not answer in time
+        verdict = job.verdict if lost else verdict
         job.record("skip", str(exc))
     except ERRORS as exc:
-        job.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+        lost = network_failure(exc)
+        verdict = job.verdict if lost else {}
+        job.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
         return 1
     finally:
+        WAITING.reset(waiting)
+        if lost:  # the queue counts no failure, and asks GitHub and origin whether they answer again
+            (scratch / "network").touch()
         if job.approved:  # the queue keeps it for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
+        if verdict:
+            (scratch / "verdict").write_text(json.dumps(verdict), encoding="utf-8")
         # Last, as the queue reads the PR's state only from an item that wrote it. "1" if the PR's next review waits
         # for its required check.
         if job.pr:
