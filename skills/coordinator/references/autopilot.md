@@ -13,18 +13,14 @@
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
    When the issue also has the `pstack` label, its worker and each fix round start in pstack's poteto-mode. The [issues reference](issues.md) says when to suggest that label.
    Preview the queue and read the reasons for skipped issues before dispatch.
-   An open autopilot PR keeps its issue's Allowed paths from new launches, also while it waits or is paused.
+   Autopilot launches an issue only when its Allowed paths overlap none of these: an issue with a running step, an issue that an open PR closes, and an issue with a launch worktree.
+   The open PR counts also while it waits or is paused, and an issue without readable Allowed paths reserves every path. The `skip` row names the other issue.
+   An issue with a launch worktree and no open PR is not launched again. Unless its worker still runs, its `skip` row names the folder. `workers/cleanup_worktrees.py` removes the worktree if its PR closed. Otherwise, remove the worktree and its branch by hand.
+   Autopilot's own running jobs and the workers that `workers/issue_check.py` finds count against `--max-workers`. A worktree without a running worker does not.
    Autopilot skips a PR from a fork and starts no step for it. The owner reviews and merges that PR by hand.
-   Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
-   A step that runs goes first, then the PR with the lowest number among those that can take a step this tick.
-   The other PR logs `wait` with `PR #<n> goes first: ...` while PR #n has a step to take.
-   A PR that cannot take a step keeps no other PR waiting: one that waits for its checks or for the owner's rerun of a skipped required check, one paused with `needs-owner`, or one skipped for its branch, its scope or its Allowed paths.
-   Autopilot neither reviews nor merges a draft, so a draft whose checks passed keeps no PR waiting.
-   A draft that is behind main or has failed checks still takes its update or fix step, and an overlapping PR waits for it. Marking a PR as a draft does not unblock another PR.
-   A step that hands a PR to the owner gets a worker slot only after the PRs' own steps. While it runs, it keeps its slot and its issue's paths from launches, and no PR waits for it.
-   A launch's worktree takes a worker slot and keeps its issue's paths until the launch pushes the branch with `git push -u`, whatever branches the remote's fetch refspec maps.
-   Then the PR from that branch keeps the paths from launches until GitHub shows it closed, also before GitHub lists it or links it to the issue. Until GitHub links it, the issue logs `wait` with `PR #<n> is open; GitHub does not list it as closing this issue yet`.
-   A pushed branch from which GitHub shows no PR keeps the paths too. Its issue, and the issue of a branch whose PR closed, logs `skip` with `finished launch left a worktree` until `workers/cleanup_worktrees.py` or the owner removes the worktree.
+   The steps of open PRs do not wait for each other's Allowed paths. Two overlapping PRs can cost one more branch update or conflict fix.
+   Autopilot neither reviews nor merges a draft, but a draft that is behind main or has failed checks still takes its update or fix step.
+   A step that hands a PR to the owner gets a worker slot only after the PRs' own steps.
 3. Start the approved run in the background. Record its PID and console log so the next session can locate it.
 4. Read the run's `<repo>-wt/logs/autopilot-*.tsv` through its final row. Follow its evidence paths for failures and skips.
    Each review keeps its parsed verdict in the `reviews/` folder beside the audit log, as `pr<N>-<first 12 characters of the head>.json`.
