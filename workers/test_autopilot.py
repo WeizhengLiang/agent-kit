@@ -123,6 +123,8 @@ class World:
         return pull
 
     def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
+        # The job's own clone has main's whole history. The owner's checkout can be shallow.
+        assert checkout != self.repo and (checkout / ".git").is_dir()
         self.compared.append((reviewed, head, tip))
         self.main_tip()
         if self.mains.index(tip) < self.mains.index(self.merged.get(head, BASE)):

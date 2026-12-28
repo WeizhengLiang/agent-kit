@@ -89,10 +89,9 @@ class MergeStep:
             try:
                 merge_pr.merge_pr(self.remote, self.pr["number"], check, deadline - monotonic(),
                                   rules=table if has_rules else None, rules_if_present=None if has_rules else table,
-                                  checkout=Path(self.repo), run_gh=checked_run, expect_head=reviewed)
+                                  checkout=Path(self.repo), history=wt, run_gh=checked_run, expect_head=reviewed,
+                                  expect_base="main")
                 break
-            except merge_pr.Moved as exc:
-                moved = exc
             except merge_pr.Unreviewed as exc:
                 # A later poll reviews the new head once its required check passes.
                 self.approved, self.rereview = "", True
@@ -113,15 +112,19 @@ class MergeStep:
                 self.label("pr", "needs-owner", homes_ready=True)
                 self.record("needs-owner", str(exc))
                 return
-            except (TimeoutError, subprocess.SubprocessError) as exc:  # the wait ended, or GitHub refused the merge
-                # The wait covers all passes. A refusal counts for its own pass, so the next pass fails if it stays.
-                before = verified if monotonic() >= deadline else start
-                _, current = self.live(check_revisions=False)
-                if (current["headRefOid"], self.origin_main()) == before:
-                    raise
+            except (merge_pr.Moved, TimeoutError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.cmd[:3] != ["gh", "pr", "merge"]:
+                    raise  # a failed read, which is neither the end of the wait nor a refused merge
                 moved = exc
+            _, current = self.live(check_revisions=False)
+            changed = (current["headRefOid"], self.origin_main()) != start
+            over = monotonic() + SETTLE_S >= deadline
+            # Nothing moved since this pass began, so the step fails. GitHub can show BEHIND or DIRTY late, so such a
+            # state gets another pass while the wait lasts.
+            if not changed and (over or not isinstance(moved, merge_pr.Moved)):
+                raise moved
             self.record("moved", detail(moved))
-            if monotonic() + SETTLE_S >= deadline:
+            if over:
                 raise Stale(f"the PR head or main moved; no up-to-date head merged within {wait:.0f} s") from moved
             sleep(SETTLE_S)
             _, current = self.live(check_revisions=False)  # the owner can opt out or retarget the PR during the wait

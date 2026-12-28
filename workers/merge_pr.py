@@ -20,7 +20,7 @@ class CheckFailed(RuntimeError):
 
 
 class Moved(RuntimeError):
-    """The PR head changed, or main moved past it or into a conflict with it, while the merge waited."""
+    """The PR head or its base branch changed, or main moved past the head or into a conflict with it."""
 
 
 class Unreviewed(RuntimeError):
@@ -147,8 +147,10 @@ def shown(path: bytes) -> str:
 
 
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
-             *, checkout: Path, run_gh=None, expect_head: str | None = None,
-             rules_if_present: Path | None = None) -> None:
+             *, checkout: Path, history: Path | None = None, run_gh=None, expect_head: str | None = None,
+             expect_base: str | None = None, rules_if_present: Path | None = None) -> None:
+    """Merge pr. history is a full clone to compare heads in, as a shallow checkout can hide that a head has main.
+    expect_base is the only base branch to compare with and merge into."""
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -169,6 +171,8 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
     head = pull["headRefOid"]
     if not head:
         raise RuntimeError("GitHub returned an empty PR head")
+    if expect_base is not None and pull["baseRefName"] != expect_base:
+        raise Moved(f"PR base branch changed from {expect_base} to {pull['baseRefName']}")
     if expect_head is not None and head != expect_head:
         # GitHub can show an older base, so read the base branch's tip from origin, after the head that can contain it.
         ref = f"refs/heads/{pull['baseRefName']}"
@@ -177,7 +181,7 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         # Git also lists longer names that end in ref.
         tip = {name: sha for sha, name in map(str.split, listed.splitlines())}[ref]
         try:
-            extra = unreviewed_files(checkout, expect_head, head, tip, remaining)
+            extra = unreviewed_files(history or checkout, expect_head, head, tip, remaining)
         except RuntimeError as exc:
             if isinstance(exc.__cause__, TimeoutError):
                 raise TimeoutError(str(exc)) from exc

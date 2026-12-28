@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,8 +36,9 @@ def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
-               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False):
-        """Run the CLI, or with refusal=True call merge_pr directly and return the error it raises."""
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False, **autopilot):
+        """Run the CLI, or with refusal=True call merge_pr directly, with autopilot's extra arguments, and return the
+        error it raises."""
         elapsed = 0
         poll = 0
         merges = []
@@ -92,7 +94,7 @@ def exercise(monkeypatch, runner_hubs):
         if refusal:
             with pytest.raises(RuntimeError) as caught:
                 merge_pr.merge_pr(REPO, 9, CHECK, timeout, checkout=merge_pr.owned_repo(REPO)[1],
-                                  expect_head=expect_head)
+                                  expect_head=expect_head, **autopilot)
             return caught.value, merges, elapsed
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
@@ -232,6 +234,9 @@ def make_history(repo):
     # Main reverts its lib.py edit, so its tree is base's again. A review on the revert.
     commit("main-reverts", base, "main")
     commit("on-revert", reviewed, "main-reverts")
+    # The review merged with a commit on top of main, but without main's lib.py edit.
+    commit("side", base | {"lib.py": "2\n"}, "main")
+    commit("side-drops-main", reviewed, "reviewed", "side")
     return commits
 
 
@@ -312,6 +317,31 @@ def test_expect_head_reads_the_tip_of_the_prs_base_branch(exercise, runner_hubs,
     result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
                                  main=commits["main"], base="release/#42")
     assert result == 0 and merges == [0], capsys.readouterr().err
+
+
+def test_expect_head_compares_in_the_given_clone_when_the_checkout_is_shallow(exercise, runner_hubs, tmp_path):
+    """Review of PR #181: a shallow checkout can hide that a head contains main. Then the head's base looks older than
+    main's lib.py edit, and the head's revert of that edit looks like a file that the head left alone."""
+    project = runner_hubs[1] / "project"
+    commits = make_history(project)
+    clone = tmp_path / "clone"
+    shutil.copytree(project, clone)
+    (project / ".git" / "shallow").write_text(commits["side"] + "\n")
+    reviewed, head, main = commits["reviewed"], commits["side-drops-main"], commits["main"]
+    assert merge_pr.unreviewed_files(project, reviewed, head, main, lambda: 30) == []
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed, main=main,
+                                 refusal=True, history=clone)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    assert str(caught).endswith(": lib.py")
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["reviewed-head", "moved-head"])
+def test_expect_base_refuses_a_pr_into_another_branch(exercise, moved):
+    # No git: the refusal comes before any comparison with the other branch's tip.
+    caught, merges, elapsed = exercise(Poll([run_info()]), expect_head=OTHER if moved else HEAD, base="release",
+                                       refusal=True, expect_base="main")
+    assert type(caught) is merge_pr.Moved and merges == [] and elapsed == 0
+    assert "from main to release" in str(caught)
 
 
 def test_rules_if_present_checks_a_table_the_update_brought(exercise, runner_hubs, capsys):
