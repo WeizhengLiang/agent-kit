@@ -1,4 +1,4 @@
-"""Exercise one queue item: revalidation, escalation labels, fork pauses, branch updates and a lost home."""
+"""Exercise one queue item: revalidation, escalation labels, the fork guard, branch updates and a lost home."""
 import dataclasses
 import json
 import math
@@ -12,12 +12,14 @@ import pytest
 
 import autopilot as ap
 import autopilot_job
+from autopilot_github import Stale
 import merge_pr
 import review_grade
 import run_workers as launcher
 import setup_claude_home
-from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
-                            inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
+from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REPO, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, URL, check,
+                            claude_world, inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs,
+                            world)
 from test_review_eval import product
 from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN
 
@@ -154,12 +156,16 @@ def test_a_missing_claude_home_stops_the_eval_at_its_first_clone_without_a_repor
     assert not product.reviews and not list(product.logs.glob("review-eval-*"))
 
 
-def test_fork_fix_stays_in_the_fork_owners_hub(world):
-    world.prs[0]["isCrossRepository"] = True
-    world.checks = [check(conclusion="failure")]
-    assert world.execute() == 0
-    assert not world.has("git", "push") and not world.has("gh", "pr", "update-branch")
-    assert any("fork" in row[3] for row in world.rows())
+@pytest.mark.parametrize("action", ["update", "fix", "review", "merge", "needs-owner"])
+def test_job_for_a_pr_from_a_fork_stops_before_its_step(world, tmp_path, action):
+    """The queue starts no step for a PR from a fork (#173). Job.live() is the second guard."""
+    pull = world.prs[0]
+    pull["isCrossRepository"] = True
+    job = autopilot_job.Job(str(world.repo), REPO, URL, "codex", "", world.issues[0], action, pull,
+                            engine="codex")
+    with pytest.raises(Stale, match="fork"):
+        job.perform(tmp_path)
+    assert all(c[0] == "gh" and c[2] == "view" or c[:2] == ["git", "ls-remote"] for c in world.calls)
 
 
 def test_kept_approval_waits_for_a_skipped_required_check(world, monkeypatch):

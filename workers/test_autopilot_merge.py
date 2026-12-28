@@ -181,20 +181,6 @@ def test_push_beyond_the_review_during_the_merge_is_reviewed_once_its_required_c
     assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
 
 
-def test_approved_fork_can_merge_into_owned_repo(world):
-    world.prs[0]["isCrossRepository"] = True
-    assert world.execute() == 0
-    assert world.has("gh", "pr", "merge") and not world.has("git", "push")
-
-
-def test_fork_that_falls_behind_after_approval_waits_for_its_owner(world):
-    world.prs[0]["isCrossRepository"] = True
-    behind_after_review(world)
-    assert world.execute() == 0
-    assert not world.has("gh", "pr", "update-branch") and not world.has("gh", "pr", "merge")
-    assert "needs-owner" in ap.tags(world.prs[0]) and len(world.prompts) == 1
-
-
 def test_main_moving_during_the_wait_updates_the_branch_again(world, monkeypatch):
     pull = world.prs[0]
     world.ci_seconds = 300
@@ -421,46 +407,18 @@ def test_merge_refused_as_main_moves_is_not_a_failure(world, monkeypatch, shown)
     assert pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
-def test_fork_refused_after_main_moved_during_review_is_not_a_failure(world, monkeypatch):
-    """Another PR merged while the review ran. GitHub showed main's new tip as the fork's base, but kept it CLEAN
-    until well after strict branch protection refused the approved head. Only the fork's owner updates its branch."""
-    pull = world.prs[0]
-    pull["isCrossRepository"] = True
-    def advance_main():
-        if MAIN not in world.mains:
-            world.mains.append(MAIN)
-            pull["baseRefOid"] = MAIN
-    world.after_review = advance_main
-    refused = []
-    def run(cmd, **kw):
-        if refused and world.clock >= refused[0] + 5:
-            pull["mergeStateStatus"] = "BEHIND"
-        if cmd[:3] == ["gh", "pr", "merge"] and world.merged.get(cmd[-1], BASE) != world.main_tip():
-            refused.append(world.clock)
-            raise subprocess.CalledProcessError(1, cmd, stderr="Head branch is out of date.")
-        return world.run(cmd, **kw)
-    monkeypatch.setattr(subprocess, "run", run)
-    assert world.execute() == 0
-    rows = world.rows()
-    assert len(refused) >= 3 and not any(r[2] == "failure" for r in rows)
-    assert sum(r[2] == "skip" and "only the fork's owner updates" in r[3] for r in rows) == len(refused)
-    assert "needs-owner" in ap.tags(pull) and not world.has("gh", "pr", "update-branch")
-    assert len(world.prompts) == 1 and pull["state"] == "OPEN"
-
-
 @pytest.mark.parametrize("shown", ["BLOCKED", "UNKNOWN"])
-def test_fork_merge_wait_on_a_new_base_that_it_lacks_is_not_a_failure(world, monkeypatch, shown):
-    """Another PR merged while the review ran. GitHub showed main's new tip as the fork's base, but kept the approved
-    head BLOCKED or UNKNOWN, not BEHIND, past several merge waits. Only the fork's owner updates its branch."""
+def test_merge_wait_on_a_new_base_that_the_head_lacks_is_not_a_failure(world, monkeypatch, shown):
+    """Another PR merged while the review ran. GitHub showed main's new tip as the PR's base, but kept the approved
+    head BLOCKED or UNKNOWN, not BEHIND, past several merge waits, and gh pr update-branch found it up to date."""
     pull = world.prs[0]
-    pull["isCrossRepository"] = True
     def advance_main():
         if MAIN not in world.mains:
             world.mains.append(MAIN)
             pull.update(baseRefOid=MAIN, mergeStateStatus=shown)
     world.after_review = advance_main
     def run(cmd, **kw):
-        if world.clock >= 300:  # GitHub shows BEHIND at last
+        if world.clock >= 300 and pull["headRefOid"] == HEAD:  # GitHub shows BEHIND at last
             pull["mergeStateStatus"] = "BEHIND"
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
@@ -468,8 +426,7 @@ def test_fork_merge_wait_on_a_new_base_that_it_lacks_is_not_a_failure(world, mon
     rows = world.rows()
     assert not any(r[2] == "failure" for r in rows)
     assert sum(r[2] == "skip" and "main moved" in r[3] for r in rows) >= 4
-    assert "needs-owner" in ap.tags(pull) and not world.has("gh", "pr", "update-branch")
-    assert len(world.prompts) == 1 and pull["state"] == "OPEN"
+    assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
 @pytest.mark.parametrize("checkout", ["complete", "shallow"])

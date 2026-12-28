@@ -95,8 +95,9 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if self.pr:
             current = gh(self.repo, "pr", "view", str(self.pr["number"]), "--repo", self.remote,
                          "--json", PR_FIELDS)
-            fields = ("state", "headRefName", "baseRefName", "isCrossRepository",
-                      "isDraft", "closingIssuesReferences")
+            if current["isCrossRepository"]:
+                raise Stale("PR comes from a fork")
+            fields = ("state", "headRefName", "baseRefName", "isDraft", "closingIssuesReferences")
             if check_revisions:
                 # Once the job read main's tip, origin tells whether main moved. GitHub can show an old base for
                 # hours, and then show main's tip although main stayed put. The job's first check still compares the
@@ -210,10 +211,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.label("pr", label, homes_ready=True)
         return label
 
-    def pause_fork(self):
-        self.label("pr", "needs-owner")
-        self.record("needs-owner", "fork branch changes belong to its owner")
-
     def update_branch(self):
         """Have GitHub merge main into the PR branch. Return False if they conflict."""
         updated = run(["gh", "pr", "update-branch", str(self.pr["number"]), "--repo", self.remote],
@@ -240,9 +237,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.live(first=True)
         if self.action == "launch":
             self.launch()
-            return
-        if self.pr["isCrossRepository"] and self.action in {"fork-owner", "update", "fix"}:
-            self.pause_fork()
             return
         details = ""
         if self.action == "update":
@@ -274,9 +268,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 self.merge(wt)
                 return
             self.live()
-            if self.pr["isCrossRepository"]:
-                self.pause_fork()
-                return
             details = "Review requested changes:\n" + json.dumps(verdict["findings"], ensure_ascii=False)
             self.record("fix", details)
         self.fix(wt, scratch, details, conflict=self.action == "update")

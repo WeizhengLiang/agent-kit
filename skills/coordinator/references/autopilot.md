@@ -14,6 +14,7 @@
    When the issue also has the `pstack` label, its worker and each fix round start in pstack's poteto-mode. The [issues reference](issues.md) says when to suggest that label.
    Preview the queue and read the reasons for skipped issues before dispatch.
    An open autopilot PR keeps its issue's Allowed paths from new launches, also while it waits or is paused.
+   Autopilot skips a PR from a fork and starts no step for it. The owner reviews and merges that PR by hand.
    Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
    A step that runs goes first, then the PR with the lowest number among those that can take a step this tick.
    The other PR logs `wait` with `PR #<n> goes first: ...` while PR #n has a step to take.

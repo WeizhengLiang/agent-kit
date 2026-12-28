@@ -575,6 +575,30 @@ def test_unapproved_items_stay_idle_with_spare_capacity(world):
     assert not world.has("gh", "pr", "edit") and not world.has("gh", "issue", "edit")
 
 
+@pytest.mark.parametrize(("state", "conclusion", "approval"), [
+    ({}, "success", ("autopilot",)), ({}, "failure", ("autopilot",)),
+    ({"mergeStateStatus": "BEHIND"}, "success", ("autopilot",)),
+    ({"labels": labels("autopilot-fix-2")}, "failure", ("autopilot",)),
+    ({"labels": labels("needs-owner")}, "success", ("autopilot",)), ({}, "success", ()),
+], ids=["passed", "failed", "behind", "fixes-used", "paused", "issue-not-approved"])
+def test_pr_from_a_fork_gets_only_a_skip_row_each_poll(world, state, conclusion, approval):
+    """#173: a stranger's PR that closed an approved issue got a review and a merge once its checks passed. The owner
+    reviews and merges it. It stays an open PR of its issue, which gets no worker and keeps its paths from #2."""
+    world.issues = [issue(1, tags=approval)]
+    if approval:
+        world.issues.append(issue(2, "src/file.py"))
+    world.prs = [pr(isCrossRepository=True, **state)]
+    world.checks = [check(name=REQUIRED, conclusion=conclusion)]
+    assert ap.main(["--repo", str(world.repo), "--interval", "1"],
+                   start_job=lambda job, scratch: pytest.fail(f"started {job.item} {job.action}")) == 0
+    poll = [["pr#20", "skip", "PR comes from a fork; the owner reviews and merges it"]]
+    if approval:
+        poll += [["issue#1", "skip", "open closing PR"],
+                 ["issue#2", "skip", "allowed path src/file.py overlaps #1's src/**"]]
+    assert [r[1:4] for r in world.rows() if r[1] != "queue"] == poll * 2  # the run stops after two empty ticks
+    assert all(c[0] == "git" or c[2] in {"list", "view"} or c[1:3] == ["label", "create"] for c in world.calls)
+
+
 def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
     world.prs = []
     world.issues = [issue(1, "src/changed.py"), issue(2, "docs/**"), issue(3, "other"),
@@ -1020,7 +1044,7 @@ def test_next_pr_moves_when_the_first_merges_closes_or_waits_for_the_owner(world
     elif first == "escalated":
         first_pr["labels"] = labels("autopilot-invalid-review-2")
     elif first == "fork":
-        first_pr.update(isCrossRepository=True, mergeStateStatus="BEHIND")
+        first_pr["isCrossRepository"] = True
     else:
         first_pr["closingIssuesReferences"].append({"number": 90, "url": f"{URL}/issues/90"})
     rows = dry_rows(world, capsys)

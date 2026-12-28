@@ -121,9 +121,9 @@ class MergeStep:
             try:
                 result = subprocess.run(cmd, **kw)
             except subprocess.CalledProcessError as exc:
-                # Strict branch protection refuses a head that main moved past at any time since the update, which
-                # on a fork can be before the review ended. GitHub can show that move late, even after it shows
-                # main's new tip as the base, so ask Git whether the head has main's tip.
+                # Strict branch protection refuses a head that main moved past at any time since the update. GitHub
+                # can show that move late, even after it shows main's new tip as the base, so ask Git whether the
+                # head has main's tip.
                 _, after = self.live(check_revisions=False)
                 if after["headRefOid"] != head or after["mergeStateStatus"] in MOVED or (
                         not self.contains(wt, head, self.main_tip())):
@@ -143,7 +143,7 @@ class MergeStep:
         deadline = monotonic() + wait
         while True:
             # GitHub can report a clean state for a while after main moves. gh compares the branches itself.
-            if not self.pr["isCrossRepository"] and not self.update_branch():
+            if not self.update_branch():
                 raise Stale("branch conflicts with main")
             self.record("wait", f"up to {deadline - monotonic():.0f} s for {check} to pass on the PR head "
                                 "and a clean merge state")
@@ -154,8 +154,6 @@ class MergeStep:
                 break
             except merge_pr.Moved as exc:
                 self.record("moved", str(exc))
-                if self.pr["isCrossRepository"]:
-                    raise Stale(f"{exc}; only the fork's owner updates its branch") from exc
                 moved = exc
             except merge_pr.Unreviewed as exc:
                 # merge_pr compares with the base that GitHub shows. Check main's tip before a second review.

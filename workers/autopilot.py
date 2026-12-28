@@ -30,7 +30,7 @@ from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub,
 import run_workers as launcher
 
 DEFAULT_REVIEWER = "codex"  # kit_map.py shows it too
-HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
+HANDOFFS = ("needs-owner",)  # steps that hand a PR to its owner: they label it and change no paths
 
 
 class LaunchBusy(Exception):
@@ -385,6 +385,10 @@ class Queue:
         stepping = {job.pr["number"] for job, _, _ in self.running.values() if job.pr}
         handoffs = []  # they take a worker slot only after the PRs' own steps
         for pr in sorted(prs, key=lambda p: p["number"]):
+            if pr["isCrossRepository"]:
+                audit(self.log, f"pr#{pr['number']}", "skip", "PR comes from a fork; the owner reviews and merges it",
+                      pr["url"])
+                continue
             numbers = refs(pr, url)
             fixes_exhausted = FIX_LABELS[-1] in tags(pr)
             reviews_exhausted = INVALID_REVIEW_LABELS[-1] in tags(pr)
@@ -419,8 +423,7 @@ class Queue:
                 job.action, reason = "needs-owner", "two invalid reviews"
             elif any(paused):
                 job.action, reason = "needs-owner", "two fix rounds used"
-            elif pr["mergeStateStatus"] == "DIRTY" or pr["mergeable"] == "CONFLICTING" or (
-                    behind and (not resume or pr["isCrossRepository"])):
+            elif pr["mergeStateStatus"] == "DIRTY" or pr["mergeable"] == "CONFLICTING" or (behind and not resume):
                 job.action, reason = "update", "behind or conflicting with main"
             else:
                 job.checks = job.head_checks(pr)
@@ -454,8 +457,6 @@ class Queue:
                     job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")
                     active = True
                     continue
-            if pr["isCrossRepository"] and job.action in {"update", "fix"}:
-                job.action, reason = "fork-owner", "fork branch belongs to another repository"
             if job.action in HANDOFFS:
                 handoffs.append((job, reason))
             else:
