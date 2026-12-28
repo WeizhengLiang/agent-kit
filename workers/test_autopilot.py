@@ -5,7 +5,6 @@ The other test_autopilot_*.py files run their items through the World and fixtur
 import fcntl
 import json
 import shutil
-import signal
 import subprocess
 import threading
 from contextlib import ExitStack
@@ -47,14 +46,14 @@ def issue(n=1, paths="src/**", blocked="none", tags=("autopilot",)):
 
 def pr(n=20, closes=1, **fields):
     return dict(dict(number=n, state="OPEN", baseRefName="main", headRefName=f"topic-{n}",
-                     headRefOid=HEAD, baseRefOid=BASE, labels=[], statusCheckRollup=[], isCrossRepository=False,
+                     headRefOid=HEAD, labels=[], statusCheckRollup=[], isCrossRepository=False,
                      mergeStateStatus="CLEAN", mergeable="MERGEABLE", isDraft=False,
                      url=f"{URL}/pull/{n}", closingIssuesReferences=[
                          {"number": closes, "url": f"{URL}/issues/{closes}"}]), **fields)
 
 
 def check(status="completed", conclusion="success", head=HEAD, seconds=None, name="unit"):
-    """A check run. Pass name=REQUIRED for the check that the merge waits for."""
+    """A check run. Pass name=REQUIRED for the check that a review and a merge wait for."""
     run = dict(head_sha=head, name=name, id=456, status=status, conclusion=conclusion,
                details_url=f"{URL}/actions/runs/123/job/456")
     if seconds is not None:
@@ -66,6 +65,15 @@ def check(status="completed", conclusion="success", head=HEAD, seconds=None, nam
 def inline_job(job, scratch):
     code = ap.worker(job, scratch)
     return SimpleNamespace(poll=lambda: code)
+
+
+def skip_after_review(world):
+    """Rerun the first head's required check during its review. The rerun ends as skipped, so the merge step stops and
+    the queue keeps the approval."""
+    def skip():
+        if world.prs[0]["headRefOid"] == HEAD:
+            world.checks[-1]["conclusion"] = "skipped"
+    world.after_review = skip
 
 
 class World:
@@ -102,19 +110,18 @@ class World:
         self.compared = []
         self.mains = [BASE]  # main's tips on GitHub, oldest first
         self.merged = {}  # the tip of main in each head that a branch update made
-        self.base_lag = 0.  # seconds before the PR data shows the base that a branch update merged
-        self.base_due = None
+        self.clones = {}  # main's tip in each clone
+        self.merge_head = ""  # the commit that a conflict fix merges
         monkeypatch.setattr(subprocess, "run", self.run)
 
     def advance_head(self, head):
         self.prs[0]["headRefOid"] = head
         self.checks = [check(head=head, name=REQUIRED)]
 
-    def main_tip(self):
-        """Main's tip on GitHub. The PR data can show an older base. A newer one means main moved."""
-        if self.prs and self.prs[0]["baseRefOid"] not in self.mains:
-            self.mains.append(self.prs[0]["baseRefOid"])
-        return self.mains[-1]
+    def move_main(self, tip=MAIN, state="BEHIND"):
+        """Merge another PR into main, after which GitHub shows this merge state for the first PR."""
+        self.mains.append(tip)
+        self.prs[0].update(mergeStateStatus=state, mergeable="CONFLICTING" if state == "DIRTY" else "MERGEABLE")
 
     def shown(self, pull):
         # Required checks still running keep a PR from a clean merge state.
@@ -125,7 +132,6 @@ class World:
     def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
         assert checkout != self.repo and (checkout / ".git").is_dir()  # the job's own clone
         self.compared.append((reviewed, head, tip))
-        self.main_tip()
         if self.mains.index(tip) < self.mains.index(self.merged.get(head, BASE)):
             return [b"from-main"]  # against an older tip, main's changes in the head look unreviewed
         return self.unreviewed
@@ -133,8 +139,6 @@ class World:
     def run(self, cmd, **kw):
         cmd = list(map(str, cmd))
         self.calls.append(cmd)
-        if self.base_due and self.clock >= self.base_due[0]:
-            self.prs[0]["baseRefOid"], self.base_due = self.base_due[1], None
         out = ""
         rc = 0
         if cmd[0] == "gh":
@@ -169,8 +173,7 @@ class World:
                     self.prs[0]["mergeStateStatus"] = "CLEAN"
                     head = self.update_heads.pop(0)
                     self.advance_head(head)
-                    self.merged[head] = self.main_tip()
-                    self.base_due = (self.clock + self.base_lag, self.merged[head])
+                    self.merged[head] = self.mains[-1]
                     self.ci_done = self.clock + self.ci_seconds
                 elif not rc:
                     out = "✓ PR branch already up-to-date"  # like gh, which compares the branches itself
@@ -191,7 +194,6 @@ class World:
             elif cmd[1] == "api" and "/compare/" in cmd[2]:  # GitHub's comparison of main with a head
                 base, head = cmd[2].removeprefix(f"repos/{REPO}/compare/").split("...")
                 assert base == "main" and cmd[3:] == ["--jq", ".behind_by"]
-                self.main_tip()
                 out = str(len(self.mains) - 1 - self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1:3] == ["pr", "create"]:
                 self.prs.append(pr())
@@ -211,9 +213,10 @@ class World:
                 out = URL + ".git"
             elif cmd[1] == "ls-remote":
                 assert cmd[-2:] == ["origin", "refs/heads/main"]
-                out = f"{self.main_tip()}\trefs/heads/main\n"
+                out = f"{self.mains[-1]}\trefs/heads/main\n"
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
+                self.clones[cmd[-1]] = self.mains[-1]
             elif cmd[1:] == ["ls-tree", "main", "--", ".github/review-lens.md"]:
                 out = ""  # main has no review lens
             elif cmd[1] == "ls-tree":
@@ -224,8 +227,10 @@ class World:
             elif cmd[1] == "rev-parse":
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):
-                    if ref.startswith(("main", "origin/main", "MERGE_HEAD")):
-                        return self.main_tip()
+                    if ref == "MERGE_HEAD":
+                        return self.merge_head
+                    if ref == "main":
+                        return self.clones[str(kw["cwd"])]
                     head = self.prs[0]["headRefOid"] if self.prs else HEAD
                     return self.local_commits.get(kw["cwd"], head)
                 out = "\n".join(map(resolve, refs)) + "\n"
@@ -243,6 +248,7 @@ class World:
             elif cmd[1] == "push" and self.prs:
                 self.advance_head(cmd[-1].split(":")[0])
             elif cmd[1] == "merge":
+                self.merge_head = cmd[-1]
                 self.resolved = False
                 rc = 1
             elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch", "cat-file"}:
@@ -692,7 +698,7 @@ def test_open_pr_keeps_its_issue_paths_from_launches(world, capsys, paused):
     assert ["issue#81", "launch", "open, approved and unblocked"] in rows  # the PR takes no worker slot
 
 
-CHECKS_PENDING = "waiting for completed head checks and a successful check run"
+CHECKS_PENDING = f"waiting for all head checks to end and {REQUIRED} to succeed"
 SECOND = ["pr#108", "wait",
           "PR #107 goes first: allowed path workers/run_workers.py overlaps #76's workers/run_workers.py"]
 SAME_ISSUE = ["pr#111", "wait",
@@ -751,7 +757,7 @@ def test_pr_that_cannot_take_a_step_keeps_no_pr_waiting(world, capsys, state):
     overlapping_prs(world)
     if state == "checks":  # its own head's checks still run
         world.prs[1]["headRefOid"] = SECOND_COMMIT
-        world.checks = [check(), check(head=SECOND_COMMIT, status="in_progress", conclusion=None)]
+        world.checks = [check(name=REQUIRED), check(head=SECOND_COMMIT, status="in_progress", conclusion=None)]
         waits = f"{CHECKS_PENDING}, merge state CLEAN"
     else:
         world.prs[1]["isDraft"] = True
@@ -773,49 +779,59 @@ def still_running():
 
 
 def test_kept_approval_that_waits_for_a_skipped_check_keeps_no_pr_waiting(world):
-    """Review of PR #114. Two ticks. PR #107's review approves it in the first one. GitHub skipped its required check,
-    so it waits for the owner's rerun from the second tick on, and PR #108 takes its step."""
+    """Review of PR #114. Two ticks. PR #107's review approves it in the first one. A rerun of its required check ends
+    as skipped, so it waits for the owner's next rerun from the second tick on, and PR #108 takes its step."""
     overlapping_prs(world)
-    world.checks = [check(), check(name=REQUIRED, conclusion="skipped")]
+    world.prs[1]["headRefOid"] = SECOND_COMMIT
+    world.checks = [check(name=REQUIRED), check(head=SECOND_COMMIT, name=REQUIRED)]
     started = []
 
     def start(job, scratch):
         started.append(job.item)
         if job.item == "pr#107":  # what the review step reports to the queue
-            (scratch / "approval").write_text(HEAD)
-            (scratch / "rereview").write_text("0")
+            (scratch / "approval").write_text(SECOND_COMMIT)
+            world.checks[1]["conclusion"] = "skipped"
         return SimpleNamespace(poll=lambda: 0)
     two_ticks(world, start)
     assert started == ["pr#107", "pr#108"]
     rows = [r[1:4] for r in world.rows() if r[1].startswith("pr#") and r[2] != "started"]
     assert rows == [["pr#107", "review", "head checks passed"], SECOND,
-                    ["pr#107", "wait", f"kept approval of {HEAD}; {REQUIRED} finished with skipped, merge state CLEAN"],
+                    ["pr#107", "wait", f"{CHECKS_PENDING}; it finished with skipped, merge state CLEAN"],
                     REVIEW]
 
 
-def test_rereview_marker_cut_short_during_a_branch_update_keeps_the_required_check_guard(world):
-    """Codex review of PR #103, round 3. Three ticks. In the first one, the merge step finds that PR #20's approval
-    does not cover the head, and drops it: the next review waits for the required check. Main moves. In the second
-    tick the branch update's item ends while it writes its rereview marker, which it leaves empty. GitHub skipped the
-    required check on the update."""
-    pull = world.prs[0]
+def test_approvals_that_github_shows_behind_though_they_have_mains_tip_keep_no_pr_waiting(world):
+    """Review of PR #182. Four ticks. The reviews of PR #106 and PR #107 approve them, then their required checks end as
+    skipped, and GitHub shows both heads BEHIND although they have main's tip. They took turns at updates that changed
+    nothing, and PR #108 never got its step. Once PR #108 merged, both are behind, so the lower number gets its
+    update."""
+    overlapping_prs(world)
+    world.issues.append(issue(77, "workers/run_workers.py"))
+    world.prs.append(pr(106, 77))
+    heads = {106: COMMIT, 107: SECOND_COMMIT, 108: HEAD}
+    for pull in world.prs:
+        pull["headRefOid"] = heads[pull["number"]]
+    world.checks = [check(head=head, name=REQUIRED) for head in heads.values()]
     started = []
 
     def start(job, scratch):
-        started.append(job.action)
-        if job.action == "review":  # what the merge step reports when it drops the approval
-            (scratch / "rereview").write_text("1")
-            pull["mergeStateStatus"] = "BEHIND"
-            return SimpleNamespace(poll=lambda: 0)
-        world.advance_head(COMMIT)  # GitHub's update of the branch
-        pull["mergeStateStatus"] = "CLEAN"
-        world.checks = [check(head=COMMIT), check(head=COMMIT, name=REQUIRED, conclusion="skipped")]
-        (scratch / "rereview").write_text("")  # the write stops before its "1"
-        return SimpleNamespace(poll=lambda: -signal.SIGKILL)
-    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.0007"], start_job=start) == 0
-    assert started == ["review", "update"]
-    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"][-1] == [
-        "wait", f"approval does not cover the head; {REQUIRED} finished with skipped, merge state CLEAN"]
+        started.append((job.item, job.action))
+        if job.item == "pr#108":
+            world.prs[0]["state"], world.issues[1]["state"] = "MERGED", "CLOSED"
+            world.mains.append(MAIN)
+        elif job.action == "review":  # what the review step reports to the queue
+            (scratch / "approval").write_text(job.pr["headRefOid"])
+            next(c for c in world.checks if c["head_sha"] == job.pr["headRefOid"])["conclusion"] = "skipped"
+            next(p for p in world.prs if p["number"] == job.pr["number"])["mergeStateStatus"] = "BEHIND"
+        return SimpleNamespace(poll=lambda: 0)
+    two_ticks(world, start, "--hours", "0.0009")  # four ticks
+    assert started == [("pr#106", "review"), ("pr#107", "review"), ("pr#108", "review"), ("pr#106", "update")]
+    waits = f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND"
+    assert [r[1:4] for r in world.rows() if r[1].startswith("pr#")][-5:] == [
+        ["pr#106", "wait", waits], ["pr#107", "wait", waits], REVIEW,
+        ["pr#106", "update", "behind or conflicting with main"],
+        ["pr#107", "wait", "PR #106 goes first: allowed path workers/run_workers.py overlaps #77's "
+                           "workers/run_workers.py"]]
 
 
 def test_later_pr_names_the_pr_whose_step_still_runs(world):

@@ -21,13 +21,17 @@ def failed(checks):
             c["conclusion"] not in {"success", "neutral", "skipped"}]
 
 
-def ci_state(checks):
+def ci_state(checks, required):
+    """The step that a head's checks allow. A review or a merge starts only once every check ended without a failure
+    and each run of the required check succeeded, as merge_pr requires."""
     if failed(checks):
         return "fix", "failed checks on head"
-    if (any(c["conclusion"] == "success" for c in checks)
-            and all(c["status"] == "completed" for c in checks)):
+    ended = {c["conclusion"] for c in checks if c["name"] == required and c["status"] == "completed"}
+    if ended == {"success"} and all(c["status"] == "completed" for c in checks):
         return "review", "head checks passed"
-    return "wait", "waiting for completed head checks and a successful check run"
+    others = ", ".join(sorted(ended - {"success"}))  # such as skipped, which only the owner's rerun changes
+    return "wait", f"waiting for all head checks to end and {required} to succeed" + (
+        f"; it finished with {others}" if others else "")
 
 
 class CiSteps:
@@ -44,7 +48,7 @@ class CiSteps:
                                "status": "completed" if done else "in_progress",
                                "conclusion": "failure" if done else None})
         if self.action:
-            # A running job rereads checks only to guard its merge, which any failed check refuses.
+            # A running job rereads checks only to guard its review and its merge, which any failed check refuses.
             # The queue's next read then reports a job GitHub never started, once.
             return checks
         unread = []

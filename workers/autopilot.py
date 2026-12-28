@@ -23,7 +23,7 @@ from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approve
                               remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
-from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
+from autopilot_merge import MERGE_WAIT_S
 import issue_check
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
@@ -90,8 +90,7 @@ class Queue:
         self.repo = str(args.repo.resolve())
         self.args, self.log, self.start = args, log, start
         self.running = {}
-        self.approvals = {}  # PR number: approved head, issue number and issue body at the review
-        self.rereviews = set()  # PR numbers whose next review waits for the required check
+        self.approvals = {}  # PR number: approved head or "", issue number and issue body at the review
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
@@ -115,22 +114,10 @@ class Queue:
                 opened = Path(scratch.name) / "opened"
                 if opened.is_file():
                     self.opened[n] = int(opened.read_text(encoding="utf-8"))
-                approval, rereview = Path(scratch.name) / "approval", Path(scratch.name) / "rereview"
-                # An item that ended before it reported leaves the PR's approval and re-review guard as they were. So
-                # does one that ended while it wrote the rereview marker, which it writes last: only a whole "0" or
-                # "1" reports. Until a merge step finds that the approval does not cover the head, the approval alone
-                # keeps a review waiting for the required check.
-                marker = rereview.read_text(encoding="utf-8") if rereview.is_file() else ""
-                if job.pr and marker in {"0", "1"}:
-                    if approval.is_file():
-                        self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"),
-                                                            job.issue["number"], job.issue["body"])
-                    else:
-                        self.approvals.pop(job.pr["number"], None)
-                    if marker == "1":
-                        self.rereviews.add(job.pr["number"])
-                    else:
-                        self.rereviews.discard(job.pr["number"])
+                approval = Path(scratch.name) / "approval"
+                if approval.is_file():  # an item that ended before it reported leaves the PR's approval as it was
+                    self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"), job.issue["number"],
+                                                        job.issue["body"])
                 scratch.cleanup()
                 del self.running[n]
                 self.failures = self.failures + 1 if result else 0
@@ -396,8 +383,7 @@ class Queue:
             if not candidates:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, candidates[0], "", pr,
-                      engine=self.args.engine, merge_wait=self.args.merge_wait, required_check=self.args.check,
-                      rereview=pr["number"] in self.rereviews)
+                      engine=self.args.engine, merge_wait=self.args.merge_wait, required_check=self.args.check)
             paused = ["needs-owner" in tags(item) for item in (job.issue, pr)]
             if any(paused) and (not fixes_exhausted or reviews_exhausted or all(paused)):
                 job.record("skip", "issue or PR has needs-owner")
@@ -427,13 +413,11 @@ class Queue:
                 job.action, reason = "update", "behind or conflicting with main"
             else:
                 job.checks = job.head_checks(pr)
-                job.action, reason = ci_state(job.checks)
-                passed = succeeded(job.checks, job.required_check)
-                # merge_pr refuses a required check that ended without success, such as a skipped one, until the
-                # owner reruns it. An update of a branch that is behind runs it again. GitHub can show BEHIND for a
+                job.action, reason = ci_state(job.checks, job.required_check)
+                # An update of an approved head that is behind runs its checks again. GitHub can show BEHIND for a
                 # while after the head got main's tip, so ask GitHub's comparison of the branches, as gh pr
                 # update-branch does. The owner's checkout can lack the head, or have a shallow history.
-                if resume and behind and not passed:
+                if behind and job.action != "review":
                     try:
                         behind = gh(self.repo, "api", f"repos/{remote}/compare/main...{pr['headRefOid']}",
                                     "--jq", ".behind_by") != 0
@@ -441,17 +425,12 @@ class Queue:
                         job.record("wait", f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
                         active = True
                         continue
-                # A head that an approval does not cover is reviewed only once that check passed, even after the
-                # merge step dropped the approval.
-                if (resume or job.rereview) and not behind and job.action == "review" and not passed:
-                    ended = unsuccessful(job.checks, job.required_check)
-                    approval = f"kept approval of {job.approved}" if resume else "approval does not cover the head"
-                    job.action, reason = "wait", f"{approval}; {job.required_check} " + (
-                        f"finished with {', '.join(ended)}" if ended else "has not reported")
-                elif resume and (behind or job.action == "review"):
+                if resume and job.action == "review":
                     job.action, reason = "merge", f"kept approval of {job.approved}; " + (
                         "behind main" if behind else reason)
-                if job.action == "fix" and fixes_exhausted:
+                elif behind:
+                    job.action, reason = "update", "behind or conflicting with main"
+                elif job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"
                 if job.action == "wait" or (job.action == "review" and pr["isDraft"]):
                     job.record("wait", f"{reason}, merge state {pr['mergeStateStatus']}")

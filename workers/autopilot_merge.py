@@ -25,26 +25,18 @@ def run_seconds(check):
         return 0
 
 
-def unsuccessful(checks, name):
-    """List the conclusions other than success of check name's runs that ended. merge_pr refuses each of them."""
-    return sorted({c["conclusion"] for c in checks if c["name"] == name and c["status"] == "completed"} - {"success"})
-
-
-def succeeded(checks, name):
-    """Report whether check name ran and each of its runs succeeded, as merge_pr requires."""
-    runs = [c for c in checks if c["name"] == name]
-    return bool(runs) and all(c["status"] == "completed" and c["conclusion"] == "success" for c in runs)
-
-
 class MergeStep:
-    def branch_tip(self, branch):
-        """Read branch's tip from origin, which a push updates before GitHub shows it."""
-        tip = run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"], cwd=self.repo).stdout
-        return tip.split()[0]
+    def origin_main(self):
+        """Read main's tip from origin. If that runs out of time, the next poll reads it again."""
+        try:
+            tip = run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], cwd=self.repo).stdout
+            return tip.split()[0]
+        except subprocess.TimeoutExpired as exc:
+            raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
 
     def merge(self, wt):
         reviewed, check = self.approved, self.required_check
-        verified = self.pr["headRefOid"], self.main  # by the checkout
+        verified = self.pr["headRefOid"], self.main  # in the clone
         # The branch updates below cover a move of main. A push since the queue read the PR needs a new review.
         _, current = self.live(check_revisions=False)
         if current["headRefOid"] != verified[0]:
@@ -64,7 +56,7 @@ class MergeStep:
             if before["mergeStateStatus"] in MOVED:
                 raise merge_pr.Moved(f"main moved after {head} was clean: {before['mergeStateStatus']}")
             self.pr["headRefOid"] = head  # head_checks reads the job's head
-            if ci_state(self.head_checks(before))[0] != "review":
+            if ci_state(self.head_checks(before), check)[0] != "review":
                 raise Stale("head checks changed after review")
             result = subprocess.run(cmd, **kw)
             merged.append(head)
@@ -93,8 +85,7 @@ class MergeStep:
                                   expect_base="main")
                 break
             except merge_pr.Unreviewed as exc:
-                # A later poll reviews the new head once its required check passes.
-                self.approved, self.rereview = "", True
+                self.approved = ""  # a later poll reviews the new head
                 raise Stale(str(exc)) from exc
             except merge_pr.CheckFailed as exc:
                 raise Stale(str(exc)) from exc  # the next poll fixes a failed check, or waits on a skipped one
@@ -124,8 +115,10 @@ class MergeStep:
             if not changed and (over or not isinstance(moved, merge_pr.Moved)):
                 raise moved
             self.record("moved", detail(moved))
+            if not over:
+                sleep(SETTLE_S)
+                _, current = self.live(check_revisions=False)  # the owner can opt out or retarget the PR meanwhile
+                over = monotonic() >= deadline  # the sleep and the read can use up the wait
             if over:
                 raise Stale(f"the PR head or main moved; no up-to-date head merged within {wait:.0f} s") from moved
-            sleep(SETTLE_S)
-            _, current = self.live(check_revisions=False)  # the owner can opt out or retarget the PR during the wait
         self.record("merge", f"approved {reviewed}, merged {merged[-1]}")
