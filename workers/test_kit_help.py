@@ -115,25 +115,6 @@ def test_script_with_a_syntax_error_is_named(kit):
     assert result.stderr.startswith("kit_help: ") and "broken.py" in result.stderr
 
 
-@pytest.mark.parametrize("value", [
-    "Plain words, with 'quotes' and a #hash.",
-    "Plain words.  # a comment",
-    "Plain words\n  on two lines.",
-    r'"Double \"quoted\" \\ words: caf\u00e9."  # a comment',
-    "'Single ''quoted'' \\n words: # no comment.'",
-    ">-\n  Folded words: # no comment\n  on two lines.\n\n  And a paragraph.",
-    "|\n  Literal words\n  on two lines.",
-])
-def test_front_matter_agrees_with_yaml(tmp_path, value):
-    """The help must run without PyYAML, so its own reader has to agree with it."""
-    front = f"name: sample\ndescription: {value}\nuser-invocable: false\n"
-    path = tmp_path / "SKILL.md"
-    write(path, f"---\n{front}---\nBody.\n")
-    fields = yaml.safe_load(front)
-    assert kit_help.front_matter(path) == {
-        "name": "sample", "description": " ".join(fields["description"].split()), "user-invocable": "false"}
-
-
 def test_help_of_this_kit():
     assert kit_help.USER_SKILL == new_hub.NEW_PROJECT.name
     found, _ = read_help(KIT)

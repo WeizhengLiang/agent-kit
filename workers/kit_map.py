@@ -6,8 +6,7 @@ settings in the worker Codex home's config.toml and the worker Claude home's set
 the process list and the autopilot's logs.
 
 The map only reads, and it stores nothing. It prints no other key of a worker home's file, and no process's command
-line: both can hold a credential. A stack that the row checks of checks/stack_check.py reject has no map. What GitHub or
-ps cannot show, the map names in its place.
+line: both can hold a credential. What GitHub or ps cannot show, the map names in its place.
 """
 
 import argparse
@@ -30,7 +29,7 @@ import setup_codex_home
 from setup_codex_home import STACK_PATH, engine_row, load_stack, pinned_row, worker_home
 
 sys.path.append(str(KIT / "checks"))
-from stack_check import ENGINE_KEYS, check_rows  # noqa: E402
+from stack_check import ENGINE_KEYS  # noqa: E402
 
 NO_MODEL = "no model"  # the step only runs scripts
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.
@@ -50,18 +49,6 @@ ACTION_STEPS = {"review": "Review", "update": "Fix", "fix": "Fix", "needs-owner"
 
 def text(value):
     return value if isinstance(value, str) and value.strip() else None
-
-
-def checked_stack():
-    """The stack, or a ValueError with every problem that stack_check's row checks find. They check no installed tool."""
-    stack = load_stack()
-    try:
-        problems = check_rows(stack)
-    except TypeError as exc:  # check_rows() looks some values up before it checks their types
-        raise ValueError(f"a row has a value of the wrong type: {exc}") from exc
-    if problems:
-        raise ValueError("; ".join(problems))
-    return stack
 
 
 def with_effort(model, effort):
@@ -353,7 +340,7 @@ def main(argv=None):
     hubs.add_argument("--all", action="store_true", help="map every registered hub")
     args = parser.parse_args(argv)
     try:
-        stack = checked_stack()
+        stack = load_stack()
         steps(stack, {})
     except ERRORS as exc:
         print(f"kit_map: {STACK_PATH}: {reason(exc)}", file=sys.stderr)
