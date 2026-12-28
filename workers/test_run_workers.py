@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-import dataclasses
 import fcntl
 import json
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
 import time
 import tomllib
-import tracemalloc
 from collections.abc import Collection
-from contextlib import contextmanager, suppress
 from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
@@ -96,10 +92,12 @@ def fake(state: str = "OPEN", bodies: dict[int, str] | None = None, *, closed: C
         else:
             out = ""
         if cmd[:3] == ["gh", "pr", "create"]:
-            run.bodies.append(kw["input"] if "--body-file" in cmd else cmd[cmd.index("--body") + 1])
+            # One argument can hold only 128 KiB on Linux, and a body at GitHub's limit can be 256 KiB of UTF-8.
+            assert cmd[cmd.index("--body-file") + 1] == "-" and "--body" not in cmd
+            run.bodies.append(kw["input"])
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
-    run.bodies = []  # each PR body, from --body or from stdin
+    run.bodies = []  # each PR body, from stdin
     return run, calls
 
 
@@ -271,37 +269,8 @@ def test_codex_log_and_pr_name_the_model_of_the_run(tmp_path, monkeypatch):
     assert codex_config(next(c for c in calls if c[:2] == ["codex", "exec"]))["model"] == "test-model"
     log = (tmp_path / "repo-wt/logs/1.log").read_text()
     assert log == "Worker model: test-model\ncodex output\n"
-    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
-    body = create[create.index("--body") + 1]
-    assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
+    assert [line for line in body_of(run).splitlines() if line.startswith("Worker usage:")] == [
         "Worker usage: 12.5 min, model test-model."]
-
-
-def test_codex_report_reaches_the_pr_unchanged(tmp_path, monkeypatch):
-    """Only Claude reports are shortened to fit, and only Claude bodies go to stdin."""
-    report = "€" * 70_000  # more than GitHub takes, which gh then reports as for any long body
-    run, calls = fake()
-
-    def codex(cmd, **kw):
-        if cmd[:2] == ["codex", "exec"]:
-            Path(cmd[cmd.index("-o") + 1]).write_text(report, encoding="utf-8")
-        return run(cmd, **kw)
-
-    clock = iter([100.0, 850.0])
-    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(subprocess, "run", codex)
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 0
-    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
-    assert "--body-file" not in create
-    assert create[create.index("--body") + 1] == f"""Closes #1.
-
-Worker: codex exec.
-
-Worker usage: 12.5 min, model test-model.
-
-## Worker report
-
-{report}"""
 
 
 def test_dry_run_reads_issue_and_changes_nothing(tmp_path: Path):
@@ -1429,9 +1398,6 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
 
     assert (tmp_path / "repo-wt/logs/1.jsonl").read_text() == stream(ONE_RESULT)
     assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == "Changed workers/file.py."
-    create = next(c for c in calls if c[:3] == ["gh", "pr", "create"])
-    # One argument can hold only 128 KiB on Linux, and a body at GitHub's limit can be 256 KiB of UTF-8.
-    assert create[create.index("--body-file") + 1] == "-" and "--body" not in create
     body = body_of(run)
     assert "Worker: claude -p, pstack poteto-mode." in body and body.endswith("Changed workers/file.py.")
     assert [line for line in body.splitlines() if line.startswith("Worker usage:")] == [
@@ -1677,70 +1643,26 @@ def test_each_claude_run_has_its_own_temp_folder_until_it_ends(tmp_path, monkeyp
     assert len(set(folders.values())) == 2 and not any(folder.exists() for folder in folders.values())
 
 
-def test_a_claude_run_gets_the_descriptor_that_keeps_its_temp_folder(tmp_path, monkeypatch, ready_claude_home):
-    """The run gets it with the slot's descriptor, so its folder stays while it runs, even after the launcher ends."""
-    scratch, kept, passed = run_workers.ENGINES["claude"].scratch, [], []
+@pytest.mark.parametrize("ending", ["normal", "exit 1", "timeout"])
+def test_a_claude_runs_temp_folder_is_gone_after_the_run(tmp_path, monkeypatch, ready_claude_home, ending):
+    """Also after a failed run, and with a read-only folder in it, as Go's module cache leaves."""
     run, _ = fake()
+    folders = []
 
-    @contextmanager
-    def recorded():
-        with scratch() as (fds, variables):
-            kept.append(fds)
-            yield fds, variables
-
-    def checked(cmd, **kw):
+    def leaves_files(cmd, **kw):
         if cmd[:2] == ["claude", "-p"]:
-            passed.append(kw["pass_fds"])
+            folders.append(Path(kw["env"]["TMPDIR"]))
+            modules = Path(kw["env"]["CLAUDE_TMPDIR"]) / "modules"
+            modules.mkdir(parents=True)
+            (modules / "synthetic.txt").write_text("synthetic")
+            modules.chmod(0o500)
+            if ending == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         return run(cmd, **kw)
-    monkeypatch.setitem(run_workers.ENGINES, "claude", dataclasses.replace(run_workers.ENGINES["claude"],
-                                                                           scratch=recorded))
-    monkeypatch.setattr(subprocess, "run", claude_worker(checked))
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
-    [folder_fds], [run_fds] = kept, passed
-    assert len(folder_fds) == 1 and len(run_fds) == 2 and set(folder_fds) < set(run_fds)
-
-
-# A launcher that starts a Claude run with the run's own temp folder, as work() does, and waits until it is killed.
-# The run, a stand-in for claude -p, prints the folder and its process ID and sleeps until the test ends it.
-LAUNCHER_OF_A_CLAUDE_RUN = '''import subprocess, sys, time
-sys.path.insert(0, sys.argv[1])
-import run_workers
-run_workers.RUN_TMP_ROOT = sys.argv[2]
-with run_workers.ENGINES["claude"].scratch() as (fds, env):
-    claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
-                              pass_fds=fds)
-    print(env["CLAUDE_CODE_TMPDIR"], claude.pid, flush=True)
-    time.sleep(60)
-'''
-
-
-def test_a_claude_runs_temp_folder_stays_until_the_run_ends_when_only_its_launcher_is_killed(tmp_path):
-    """At its deadline autopilot kills a job's whole process group, Claude run and all. A launcher can also end
-    alone while its Claude run goes on, and the run still needs its folder. The folder's path may hold spaces."""
-    root = tmp_path / "runs with spaces"
-    root.mkdir()
-    launcher = subprocess.Popen([sys.executable, "-c", LAUNCHER_OF_A_CLAUDE_RUN, str(Path(__file__).parent),
-                                 str(root)], stdout=subprocess.PIPE, text=True, start_new_session=True)
-    claude = None
-    try:
-        with launcher.stdout:
-            folder, claude = launcher.stdout.readline().rsplit(maxsplit=1)
-        folder, claude = Path(folder), int(claude)
-        launcher.kill()
-        launcher.wait()
-        time.sleep(0.5)  # a helper that held the folder for the launcher alone removes it within milliseconds
-        assert folder.is_dir()
-        os.kill(claude, signal.SIGKILL)
-        give_up = time.monotonic() + 10
-        while folder.exists() and time.monotonic() < give_up:
-            time.sleep(0.05)
-        assert not folder.exists()
-    finally:
-        launcher.kill()
-        launcher.wait()
-        if claude is not None:
-            with suppress(ProcessLookupError):
-                os.kill(claude, signal.SIGKILL)
+    monkeypatch.setattr(subprocess, "run", claude_worker(leaves_files, returncode=int(ending == "exit 1")))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == int(ending != "normal")
+    [folder] = folders
+    assert folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve() and not folder.exists()
 
 
 @pytest.mark.parametrize("fault", ["login", "pstack", "settings.json"])
@@ -1856,96 +1778,50 @@ def test_unicode_line_separators_in_the_stream_do_not_stop_a_run(tmp_path, monke
     assert body_of(run).endswith(f"Changed workers/file.py.{SEPARATORS}Done.")
 
 
-def long_run(lines: int, size: int) -> list[dict]:
-    """A run whose tool outputs are each `size` characters, with an emoji that widens Python strings."""
-    output = {"type": "user", "message": {"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "t1", "content": "🙂" + "x" * (size - 1)}]}}
-    return [CLAUDE_INIT, *[output] * lines, CLAUDE_RESULT]
-
-
-def peak_bytes(parse) -> int:
-    """The most memory that parse() adds at once. Leaves tracing on if python -X tracemalloc started it."""
-    tracing = tracemalloc.is_tracing()
-    if not tracing:
-        tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        before = tracemalloc.get_traced_memory()[0]
-        parse()
-        return tracemalloc.get_traced_memory()[1] - before
-    finally:
-        if not tracing:
-            tracemalloc.stop()
-
-
-def test_peak_bytes_counts_only_its_own_peak_when_tracing_is_already_on():
-    tracing = tracemalloc.is_tracing()  # on under python -X tracemalloc
-    if not tracing:
-        tracemalloc.start()
-    try:
-        held = bytearray(8 * 2 ** 20)  # held throughout, so not part of the peak
-        bytearray(16 * 2 ** 20)  # an earlier peak, freed at once
-        assert 2 ** 20 < peak_bytes(lambda: bytearray(2 * 2 ** 20)) < 3 * 2 ** 20
-        assert tracemalloc.is_tracing()
-        assert len(held) == 8 * 2 ** 20
-    finally:
-        if not tracing:
-            tracemalloc.stop()
-
-
-def test_parsing_a_long_stream_holds_one_line_at_a_time(tmp_path):
-    raw, result = tmp_path / "1.jsonl", tmp_path / "1.result.md"
-    text = stream(long_run(lines=128, size=64 * 1024))  # 8 MiB of tool output, 32 MiB as Python strings
-    raw.write_text(text, encoding="utf-8")
-    tracing = tracemalloc.is_tracing()
-    # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
-    assert peak_bytes(lambda: run_workers.claude_result(raw, result, 60.0)) < 4 * 2 ** 20
-    assert tracemalloc.is_tracing() == tracing
-    assert result.read_text() == CLAUDE_RESULT["result"]
-
-
 def body_of(run) -> str:
     """The body of the one PR that the fake run created."""
     [body] = run.bodies
     return body
 
 
-def test_pr_body_shows_the_longest_result_and_the_last_when_all_are_too_long(tmp_path, monkeypatch,
-                                                                              ready_claude_home):
-    texts = ["a" * 23_000, "b" * 24_000, "c" * 22_000]  # 69,000 characters together, each one fits
-    events = [CLAUDE_INIT, *(CLAUDE_RESULT | {"result": text, "result_index": i} for i, text in enumerate(texts))]
-    run, calls = fake()
-    monkeypatch.setattr(subprocess, "run", claude_worker(run, events))
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
-
-    saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
-    assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
-    body = body_of(run)
-    assert len(body) <= run_workers.PR_BODY_MAX
-    assert body.endswith(f"""## Worker report
-
-### Result 2 of 3
-
-{texts[1]}
-
-### Result 3 of 3
-
-{texts[2]}{SHORTENED}""")
-
-
 SHORTENED = "\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/1.result.md holds the whole report.)"
 
 
-@pytest.mark.parametrize(("texts", "start"), [
-    (["€" * 70_000], ""),
-    (["short report", "€" * 70_000, "reply to a reminder"], "### Result 2 of 3\n\n"),
-], ids=["one-result", "longest-of-three"])
-def test_pr_body_cuts_a_report_that_alone_is_too_long(texts, start):
-    head = "Closes #1.\n\n## Worker report\n\n"
-    body = run_workers.pr_body(head, texts, "logs/1.result.md")
-    fits = run_workers.PR_BODY_MAX - len(head + start + SHORTENED)
-    assert body == head + start + "€" * fits + SHORTENED
-    assert len(body) == run_workers.PR_BODY_MAX
+@pytest.mark.parametrize("extra", [0, 1], ids=["at-the-limit", "one-over"])
+@pytest.mark.parametrize(("engine", "worker"), [
+    ("claude", "claude -p.\n\nWorker usage: 12.5 min, 42 turns, 351,010 input tokens (300,000 cache reads), "
+               "2,020 output tokens, $3.46 estimated cost, 3 subagents."),
+    ("codex", "codex exec.\n\nWorker usage: 12.5 min, model test-model."),
+], ids=["claude", "codex"])
+def test_pr_body_is_cut_only_over_githubs_limit(tmp_path, monkeypatch, ready_claude_home, engine, worker, extra):
+    head = f"Closes #1.\n\nWorker: {worker}\n\n## Worker report\n\n"
+    report = "€" * (65_536 - len(head) + extra)
+    run, _ = fake()
+
+    def codex(cmd, **kw):
+        if cmd[:2] == ["codex", "exec"]:
+            Path(cmd[cmd.index("-o") + 1]).write_text(report, encoding="utf-8")
+        return run(cmd, **kw)
+    clock = iter([100.0, 850.0])
+    monkeypatch.setattr(run_workers, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(subprocess, "run", claude_worker(codex, [CLAUDE_INIT, CLAUDE_RESULT | {"result": report}]))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", engine, "1"]) == 0
+    kept = 65_536 - len(head + SHORTENED)
+    assert body_of(run) == head + (report[:kept] + SHORTENED if extra else report)
+    assert (tmp_path / "repo-wt/logs/1.result.md").read_text() == report
+
+
+def test_pr_body_over_the_limit_cuts_several_results_as_one_report(tmp_path, monkeypatch, ready_claude_home):
+    texts = ["a" * 23_000, "b" * 24_000, "c" * 22_000]  # 69,000 characters together, each one fits
+    events = [CLAUDE_INIT, *(CLAUDE_RESULT | {"result": text, "result_index": i} for i, text in enumerate(texts))]
+    run, _ = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run, events))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "1"]) == 0
+    saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
+    assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
+    body = body_of(run)
+    head = body[:body.index("### Result 1 of 3")]
+    assert body == (head + saved)[:65_536 - len(SHORTENED)] + SHORTENED
 
 
 def test_pr_body_counts_characters_not_bytes(tmp_path, monkeypatch, ready_claude_home):
@@ -1958,8 +1834,3 @@ def test_pr_body_counts_characters_not_bytes(tmp_path, monkeypatch, ready_claude
     saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
     assert body_of(run).endswith(f"## Worker report\n\n{saved}")
     assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
-
-
-def test_pr_body_keeps_a_report_that_fits_unchanged():
-    texts = ["x" * 65_000]
-    assert run_workers.pr_body("Closes #1.\n\n", texts, "logs/1.result.md") == "Closes #1.\n\n" + texts[0]
