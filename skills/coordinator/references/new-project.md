@@ -6,6 +6,8 @@ To adopt or refresh an existing hub, pass its folder and `--adopt`. Preserve its
 
 On refresh, the script updates the repository list in a kit-generated guide. Preserve the owner's text and current handoff when updating obsolete startup instructions.
 
+The script also adds what a Codex session loads in the hub: `AGENTS.md`, `.agents/skills/` and `.codex/rules/agent-kit.rules`. An existing hub gets them only with `--adopt`, because the rules let commands run outside the Codex sandbox. The script keeps a file that is already there and names it. `--check` prints one `WARN` line when an item is missing or differs. To replace a kept item, for example the rules after a kit update, ask the owner, remove it and pass `--adopt` again. Write no `.codex/config.toml` in a hub, because it can stop worker runs.
+
 Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.toml`. Installation refreshes the registered hubs' Claude deny rules and preserves their custom settings. If a project check reports a missing `from:<hub name>` label, run `python3 "$kit/workers/new_hub.py" --hub "$hub" --check --create-labels`.
 
 `--create-repo` requires an unused name. It creates a private repo, or a public one with `--public`. It seeds the task form, the CI workflow, `.github/review-lens.md`, `CONTRIBUTING.md`, `AGENTS.md` and `CLAUDE.md` on `main`, configures squash merges and branch deletion, protects `main`, then adds labels. A public repo runs GitHub-hosted CI for free and gets branch protection on GitHub Free.

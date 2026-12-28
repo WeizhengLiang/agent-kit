@@ -4,6 +4,17 @@ Start Claude Code in the hub and say what you need. For example, “plan the nex
 
 Workers make the changes to the product repos, and the coordinator manages the work. To have the coordinator make one change itself, say “do it here.”
 
+## Use Codex in a hub
+
+You can also coordinate from Codex. Run `codex` in the hub folder and trust the folder once. Codex loads the command rules only in a trusted folder. Then ask for work in plain words, as in Claude Code.
+
+- **Sandbox:** keep the default sandbox. The session can write in the hub, and the sandbox stops writes to other projects.
+- **Commands:** `gh` and the workers cannot run inside the sandbox. The hub's rules let the commands that only read run outside it without a question. Codex asks you before a command that starts workers, merges, cleans up, or creates or edits an issue or a PR. In the kit-owner hub it asks before every kit script, because a session there can edit the scripts.
+- **Other questions:** a rule matches the words of a command as written. No rule applies to a command with a variable such as `$kit` or a redirection such as `>"$log"`. Such a command stays in the sandbox, and Codex asks you when it must run outside. Approve it if you expect the command.
+- **Skills:** write `$kit-map` for `/kit-map` and `$kit-help` for `/kit-help`.
+
+A hub from before this support needs its files once. [Adopt it again](references/new-project.md). The hub check warns when one is missing or differs from the kit's version.
+
 ## Runner boundaries
 
 Keep one project runner open in its hub while the owner works. It changes only repositories listed in that hub.
@@ -35,6 +46,9 @@ A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keep
 | `<repo>-wt/` | Worker worktrees and run logs under `logs/` |
 | `.claude/settings.json` | Hub-specific Claude edit restrictions |
 | `.claude/skills/` | Links to the shared kit skills |
+| `AGENTS.md` | Link to `CLAUDE.md`, which Codex reads under this name |
+| `.agents/skills/` | Links to the shared kit skills for Codex |
+| `.codex/rules/agent-kit.rules` | Commands that Codex runs outside its sandbox, and which of them it asks about |
 | `notes/coordinator-resume.md` | Current state, next actions and owner decisions |
 
 ## Optional commands
