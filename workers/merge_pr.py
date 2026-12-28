@@ -20,11 +20,12 @@ class CheckFailed(RuntimeError):
 
 
 class Moved(RuntimeError):
-    """The PR head changed, or main moved past it or into a conflict with it, while the merge waited."""
+    """The PR head or its base branch changed, or main moved past the head or into a conflict with it."""
 
 
 class Unreviewed(RuntimeError):
-    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base."""
+    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base,
+    or origin lost the reviewed head."""
 
 
 class RulesRefused(RuntimeError):
@@ -146,8 +147,10 @@ def shown(path: bytes) -> str:
 
 
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
-             *, checkout: Path, run_gh=None, expect_head: str | None = None,
-             rules_if_present: Path | None = None) -> None:
+             *, checkout: Path, history: Path | None = None, run_gh=None, expect_head: str | None = None,
+             expect_base: str | None = None, rules_if_present: Path | None = None) -> None:
+    """Merge pr. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
+    compare with and merge into."""
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -164,13 +167,34 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         return json.loads(result.stdout)
 
     view = ["pr", "view", str(pr), "--repo", repo, "--json"]
-    # A reviewed head needs the base too, read in the same response as the head.
-    pull = read(*view, "headRefOid" if expect_head is None else "headRefOid,baseRefName,baseRefOid")
+    pull = read(*view, "headRefOid,baseRefName")
     head = pull["headRefOid"]
     if not head:
         raise RuntimeError("GitHub returned an empty PR head")
+    if expect_base is not None and pull["baseRefName"] != expect_base:
+        raise Moved(f"PR base branch changed from {expect_base} to {pull['baseRefName']}")
     if expect_head is not None and head != expect_head:
-        extra = unreviewed_files(checkout, expect_head, head, pull["baseRefOid"], remaining)
+        # GitHub can show an older base, so read the base branch's tip from origin, after the head that can contain it.
+        ref = f"refs/heads/{pull['baseRefName']}"
+        listed = subprocess.run(["git", "ls-remote", "--exit-code", "origin", ref], cwd=checkout, check=True,
+                                stdout=subprocess.PIPE, text=True, timeout=remaining()).stdout
+        # Git also lists longer names that end in ref.
+        tip = {name: sha for sha, name in map(str.split, listed.splitlines())}[ref]
+        # A shallow history can hide that the head has main, and so that the head reverts a change of main's.
+        history = history or checkout
+        if subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=history, check=True, text=True,
+                          stdout=subprocess.PIPE, timeout=remaining()).stdout.strip() != "false":
+            raise RuntimeError(f"cannot compare reviewed head {expect_head} with {head}: {history} is shallow; "
+                               "run git fetch --unshallow there")
+        try:
+            extra = unreviewed_files(history, expect_head, head, tip, remaining)
+        except RuntimeError as exc:
+            if isinstance(exc.__cause__, TimeoutError):
+                raise TimeoutError(str(exc)) from exc
+            # Origin lost the reviewed commit, say after a force push. Any other failure says nothing about the head.
+            if f"not our ref {expect_head}" in str(getattr(exc.__cause__, "stderr", "")):
+                raise Unreviewed(str(exc)) from exc
+            raise
         if extra:
             raise Unreviewed(f"head moved from reviewed {expect_head} to {head} with changes beyond "
                              f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")

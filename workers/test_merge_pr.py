@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,8 +36,9 @@ def exercise(monkeypatch, runner_hubs):
     real_run = subprocess.run
 
     def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
-               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False):
-        """Run the CLI, or with refusal=True call merge_pr directly and return the error it raises."""
+               expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False, **autopilot):
+        """Run the CLI, or with refusal=True call merge_pr directly, with autopilot's extra arguments, and return the
+        error it raises."""
         elapsed = 0
         poll = 0
         merges = []
@@ -50,7 +52,11 @@ def exercise(monkeypatch, runner_hubs):
 
         def gh(cmd, **kwargs):
             if cmd[0] != "gh":
-                if origin is not None and "fetch" in cmd:
+                if "ls-remote" in cmd and (main or origin is None):
+                    assert cmd[-2:] == ["origin", f"refs/heads/{base}"]
+                    assert Path(kwargs["cwd"]) == merge_pr.owned_repo(REPO)[1]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{main}\trefs/heads/{base}\n")
+                if origin is not None and {"fetch", "ls-remote"} & set(cmd):
                     cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
                 if merge_renames and "merge-tree" in cmd:
                     # Like Git 2.43, whose merge-tree detects renames whatever the caller configures.
@@ -61,7 +67,7 @@ def exercise(monkeypatch, runner_hubs):
             if cmd[1:3] == ["pr", "view"]:
                 assert cmd[3] == "9" and cmd[cmd.index("--repo") + 1] == REPO
                 pull = {"headRefOid": current.head, "mergeStateStatus": current.state, "headRefName": "topic",
-                        "baseRefName": base, "baseRefOid": main, "isCrossRepository": False}
+                        "baseRefName": base, "isCrossRepository": False}
                 # Like gh, answer only the requested fields.
                 response = {field: pull[field] for field in cmd[cmd.index("--json") + 1].split(",")}
             elif cmd[1] == "api":
@@ -88,7 +94,7 @@ def exercise(monkeypatch, runner_hubs):
         if refusal:
             with pytest.raises(RuntimeError) as caught:
                 merge_pr.merge_pr(REPO, 9, CHECK, timeout, checkout=merge_pr.owned_repo(REPO)[1],
-                                  expect_head=expect_head)
+                                  expect_head=expect_head, **autopilot)
             return caught.value, merges, elapsed
         args = ["--repo", REPO, "--pr", "9", "--check", CHECK, "--timeout", str(timeout)]
         if rules is not None:
@@ -228,11 +234,14 @@ def make_history(repo):
     # Main reverts its lib.py edit, so its tree is base's again. A review on the revert.
     commit("main-reverts", base, "main")
     commit("on-revert", reviewed, "main-reverts")
+    # The review merged with a commit on top of main, but without main's lib.py edit.
+    commit("side", base | {"lib.py": "2\n"}, "main")
+    commit("side-drops-main", reviewed, "reviewed", "side")
     return commits
 
 
 def test_expect_head_same_head_merges(exercise):
-    # No git: no commit "a" * 40 exists, and the fake has no base SHA.
+    # No git: no commit "a" * 40 exists, and the fake has no tip of main.
     result, merges, _ = exercise(Poll([run_info()]), expect_head=HEAD)
     assert result == 0 and merges == [0]
 
@@ -302,13 +311,41 @@ def test_expect_head_refuses_a_head_rebased_back_onto_an_older_base_with_the_sam
         assert sha in str(caught)
 
 
-def test_expect_head_reads_the_base_sha_from_the_pr(exercise, runner_hubs, capsys):
-    # A ref lookup URL would end the branch name at '#'.
+def test_expect_head_reads_the_tip_of_the_prs_base_branch(exercise, runner_hubs, capsys):
     commits = make_history(runner_hubs[1] / "project")
     head = commits["update"]
     result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
                                  main=commits["main"], base="release/#42")
     assert result == 0 and merges == [0], capsys.readouterr().err
+
+
+def test_expect_head_never_compares_in_a_shallow_checkout(exercise, runner_hubs, tmp_path, capsys):
+    """Review of PR #181: a shallow checkout can hide that a head contains main. Then the head's base looks older than
+    main's lib.py edit, and the head's revert of that edit looks like a file that the head left alone. So the CLI
+    refuses to compare there, and autopilot gives a full clone."""
+    project = runner_hubs[1] / "project"
+    commits = make_history(project)
+    clone = tmp_path / "clone"
+    shutil.copytree(project, clone)
+    (project / ".git" / "shallow").write_text(commits["side"] + "\n")
+    reviewed, head, main = commits["reviewed"], commits["side-drops-main"], commits["main"]
+    assert merge_pr.unreviewed_files(project, reviewed, head, main, lambda: 30) == []
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed, main=main)
+    assert result == 1 and merges == []
+    assert f"{project} is shallow" in capsys.readouterr().err
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed, main=main,
+                                 refusal=True, history=clone)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    assert str(caught).endswith(": lib.py")
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["reviewed-head", "moved-head"])
+def test_expect_base_refuses_a_pr_into_another_branch(exercise, moved):
+    # No git: the refusal comes before any comparison with the other branch's tip.
+    caught, merges, elapsed = exercise(Poll([run_info()]), expect_head=OTHER if moved else HEAD, base="release",
+                                       refusal=True, expect_base="main")
+    assert type(caught) is merge_pr.Moved and merges == [] and elapsed == 0
+    assert "from main to release" in str(caught)
 
 
 def test_rules_if_present_checks_a_table_the_update_brought(exercise, runner_hubs, capsys):
@@ -330,14 +367,60 @@ def test_merge_reference_leaves_head_selection_to_the_tool():
     assert '--expect-head "$head"' in command and '--rules-if-present "$checkout/rules.toml"' in command
 
 
-def test_expect_head_fetches_commits_missing_from_the_checkout(tmp_path, exercise):
-    origin = tmp_path / "origin"
-    subprocess.run(["git", "init", "-q", str(origin)], check=True)
-    commits = make_history(origin)
-    head = commits["update"]
+@pytest.fixture
+def origin(tmp_path):
+    """An origin with the history of make_history, and its commits. Its base branch is at main."""
+    path = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    commits = make_history(path)
+    # ls-remote lists the second branch too, and before the first one.
+    for branch, name in (("topic-base", "main"), ("refs/heads/topic-base", "base")):
+        subprocess.run(["git", "update-ref", f"refs/heads/{branch}", commits[name]], cwd=path, check=True)
+    return path, commits
+
+
+@pytest.mark.parametrize(("moved", "extra"), [("update", ""), ("drops-main", "lib.py")])
+def test_expect_head_reads_the_tip_and_missing_commits_from_origin(origin, exercise, capsys, moved, extra):
+    path, commits = origin
+    head = commits[moved]
     result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
-                                 main=commits["main"], origin=origin)
-    assert result == 0 and merges == [0]
+                                 base="topic-base", origin=path)
+    error = capsys.readouterr().err
+    assert (result, merges) == ((1, []) if extra else (0, [0])), error
+    assert error.rstrip().endswith(extra)
+
+
+def test_reviewed_commit_that_origin_lost_leaves_the_head_unreviewed(origin, exercise):
+    # A force push can remove the reviewed commit. Then nothing shows that the review covers the head.
+    path, commits = origin
+    head = commits["update"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=OTHER, base="topic-base",
+                                 origin=path, refusal=True)
+    assert type(caught) is merge_pr.Unreviewed and merges == []
+    assert OTHER in str(caught) and head in str(caught)
+
+
+def test_failed_fetch_for_the_comparison_is_not_a_verdict_on_the_head(origin, exercise, tmp_path):
+    """Review of PR #181: Git could not reach origin for the commits to compare. A later try can, so the error must not
+    be Unreviewed, which drops an approval."""
+    _, commits = origin
+    head = commits["update"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], origin=tmp_path / "unreachable", refusal=True)
+    assert type(caught) is RuntimeError and merges == []
+    assert "cannot compare" in str(caught) and "unreachable" in str(caught)
+
+
+def test_comparison_that_outlasts_the_wait_is_a_timeout(origin, exercise, monkeypatch):
+    # unreviewed_files reports the end of its time limit as a RuntimeError. It says nothing about the head.
+    path, commits = origin
+    head = commits["update"]
+    def slow(*args):
+        raise RuntimeError("cannot compare: time limit reached") from TimeoutError("time limit reached")
+    monkeypatch.setattr(merge_pr, "unreviewed_files", slow)
+    with pytest.raises(TimeoutError, match="cannot compare"):
+        exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"], base="topic-base",
+                 origin=path, refusal=True)
 
 
 @pytest.mark.parametrize("sha", ["abc1234", "main", "A" * 40])

@@ -123,6 +123,7 @@ class World:
         return pull
 
     def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
+        assert checkout != self.repo and (checkout / ".git").is_dir()  # the job's own clone
         self.compared.append((reviewed, head, tip))
         self.main_tip()
         if self.mains.index(tip) < self.mains.index(self.merged.get(head, BASE)):
@@ -211,10 +212,6 @@ class World:
             elif cmd[1] == "ls-remote":
                 assert cmd[-2:] == ["origin", "refs/heads/main"]
                 out = f"{self.main_tip()}\trefs/heads/main\n"
-            elif cmd[1:3] == ["merge-base", "--is-ancestor"]:
-                tip, head = cmd[3:5]
-                self.main_tip()
-                rc = int(self.mains.index(tip) > self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
             elif cmd[1:] == ["ls-tree", "main", "--", ".github/review-lens.md"]:
@@ -222,6 +219,8 @@ class World:
             elif cmd[1] == "ls-tree":
                 assert cmd[-1] == "rules.toml"
                 out = "rules.toml\n" if self.rules_revisions.intersection(cmd) else ""
+            elif cmd[1:] == ["rev-parse", "--is-shallow-repository"]:
+                out = str(Path(kw["cwd"]) == self.repo).lower()  # the owner's checkout can be shallow
             elif cmd[1] == "rev-parse":
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):
