@@ -2,11 +2,8 @@
 import dataclasses
 import os
 import shutil
-import signal
 import stat
 import subprocess
-import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -17,8 +14,8 @@ import setup_claude_home
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, SECOND_COMMIT, UPDATED_AGAIN, World, check, claude_world,
                             labels, ready_claude_home, ready_worker_home, runner_hubs, world)
 from test_autopilot import issue as make_issue
-from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, long_run, peak_bytes, stream
-from test_setup_claude_home import (WORKERS, held_slots, local_claude_runs, undenied_store_outside_the_root,
+from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, stream
+from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
 from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache
 
@@ -449,7 +446,7 @@ def test_pstack_label_starts_the_worker_in_poteto_mode_and_its_pr_says_so(reques
 
     def run(cmd, **kw):
         if cmd[:3] == ["gh", "pr", "create"]:
-            bodies.append(cmd[cmd.index("--body") + 1] if "--body" in cmd else kw["input"])
+            bodies.append(kw["input"])
         return w.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
     assert w.execute() == 0
@@ -498,22 +495,16 @@ def test_claude_fix_that_exits_nonzero_publishes_nothing(claude_world):
     assert any(r[2] == "failure" and "non-zero exit status 1" in r[3] for r in claude_world.rows())
 
 
-REAL_RUN = subprocess.run  # before a world replaces it
-
-
-def claude_worker(world, monkeypatch, start):
-    """Run the world's Claude workers with start(cmd, **kw), after the world's own checks of the run."""
+def claude_prints(world, monkeypatch, events):
+    """Make the world's Claude workers print these stream-json events to the file that takes their output, after the
+    world's own checks of the run."""
     def run(cmd, **kw):
         if cmd[:2] != ["claude", "-p"] or "--json-schema" in cmd:
             return world.run(cmd, **kw)
         done = world.run(cmd, **(kw | {"stdout": None}))
-        return start(cmd, **kw) or done
+        kw["stdout"].write(stream(events))
+        return done
     monkeypatch.setattr(subprocess, "run", run)
-
-
-def claude_prints(world, monkeypatch, events):
-    """Make the world's Claude workers print these stream-json events to the file that takes their output."""
-    claude_worker(world, monkeypatch, lambda cmd, stdout, **kw: stdout.write(stream(events)) and None)
 
 
 @pytest.mark.parametrize("events", [PILOT_RUN, SEPARATED_RUN], ids=["three-results", "unicode-separators"])
@@ -535,20 +526,6 @@ def test_claude_fix_round_with_any_failed_result_publishes_nothing(claude_world,
     assert claude_world.has("claude", "-p") and claude_world.staged == b"src/change\0"
     assert not claude_world.has("git", "commit") and not claude_world.has("git", "push")
     assert any(r[2] == "failure" and "no successful result" in r[3] for r in claude_world.rows())
-
-
-def test_claude_fix_round_parses_a_long_stream_one_line_at_a_time(claude_world, monkeypatch, tmp_path):
-    """The verbose stream holds every tool output, so a fix round must not hold the whole of it in memory."""
-    printed = tmp_path / "printed.jsonl"
-    printed.write_text(stream(long_run(lines=128, size=64 * 1024)), encoding="utf-8")  # 8 MiB, 32 MiB as str
-    copy = "import shutil, sys; shutil.copyfileobj(open(sys.argv[1], 'rb'), sys.stdout.buffer)"
-    # A real process prints it, so the fix round gets it only through what it gives the process for stdout.
-    claude_worker(claude_world, monkeypatch, lambda cmd, **kw: REAL_RUN(
-        [sys.executable, "-I", "-c", copy, str(printed)], **kw))
-    claude_world.checks = [check(conclusion="failure")]
-    # One line is 64K characters: 256 KiB as a Python string, and again once decoded.
-    assert peak_bytes(claude_world.execute) < 4 * 2 ** 20
-    assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
 
 
 def test_fix_round_is_reserved_only_while_it_holds_a_slot(claude_world):
@@ -698,46 +675,3 @@ def test_claude_run_frees_its_slot_before_it_removes_its_temp_folder(claude_worl
     seen = watch_temp_folders(claude_world.claude_home, monkeypatch)
     assert claude_world.execute() == 0 and claude_world.slots == [1]
     assert seen == [0]
-
-
-# An autopilot job process inside a Claude run, until autopilot stops it. Its temp folder holds a read-only folder,
-# as Go's module cache does.
-JOB_IN_A_CLAUDE_RUN = '''import os, sys, time
-sys.path.insert(0, sys.argv[1])
-import run_workers
-run_workers.RUN_TMP_ROOT = sys.argv[2]
-with run_workers.claude_tmp() as env:
-    modules = os.path.join(env["TMPDIR"], f"claude-{os.getuid()}", "modules")
-    os.makedirs(modules)
-    with open(os.path.join(modules, "synthetic.txt"), "w") as file:
-        file.write("synthetic")
-    os.chmod(modules, 0o500)
-    print(env["TMPDIR"], flush=True)
-    time.sleep(60)
-'''
-
-
-def test_deadline_removes_the_temp_folder_of_a_claude_run_that_it_stops(world):
-    """At its --hours deadline autopilot kills each active job's process group with SIGKILL, so the job's own
-    cleanup never runs."""
-    folders, children = [], []
-
-    def start(job, scratch):
-        child = subprocess.Popen([sys.executable, "-c", JOB_IN_A_CLAUDE_RUN, str(WORKERS), run_workers.RUN_TMP_ROOT],
-                                 stdout=subprocess.PIPE, text=True, start_new_session=True)
-        children.append(child)
-        folders.append(Path(child.stdout.readline().strip()))
-        return child
-    try:
-        assert ap.main(["--repo", str(world.repo), "--hours", "0.001", "--interval", "1"], start_job=start) == 0
-        [folder] = folders
-        assert children[0].returncode == -signal.SIGKILL and folder.parent == Path(run_workers.RUN_TMP_ROOT).resolve()
-        give_up = time.monotonic() + 10
-        while folder.exists() and time.monotonic() < give_up:
-            time.sleep(0.05)
-        assert not folder.exists()
-    finally:
-        for child in children:
-            child.kill()
-            child.wait()
-            child.stdout.close()

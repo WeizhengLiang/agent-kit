@@ -60,7 +60,7 @@ cd "$kit" && uv run python workers/setup_codex_home.py
 
 Each setup prints a one-time login command. Give it to the owner, for example `CLAUDE_CONFIG_DIR=~/.claude-workers claude auth login`.
 The two worker homes must be separate from each other and from the owner's `~/.claude` and `~/.codex`.
-`new_hub.py --check` and `stack_check.py --installed` check both homes.
+`new_hub.py --check` checks both homes, and each launch checks its engine's home.
 
 The Claude home holds only the pinned pstack, the pstack model rule and the worker settings.
 The settings set `syncClaudeAiSkills` to `false`, so workers load only pstack and Claude Code's own skills.
