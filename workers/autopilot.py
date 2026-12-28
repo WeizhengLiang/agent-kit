@@ -19,10 +19,10 @@ from pathlib import Path
 from time import monotonic, sleep, time
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, ITEM_DEADLINE, PR_FIELDS, approved, audit, blockers,
-                              gh, network_failure, refs, remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, RETRY_UNTIL, approved, audit, blockers, gh,
+                              network_failure, refs, remaining, require_homes, run, tags)
 import autopilot_job
-from autopilot_job import Job
+from autopilot_job import NETWORK_EXIT, Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
 import issue_check
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
@@ -64,12 +64,12 @@ def reserved(n, body):
 def start_job(job, scratch):
     detail = scratch.parent / f"{Path(job.log).stem}-{job.item}-{scratch.name}.log"
     with detail.open("x+", encoding="utf-8") as out:  # the item reads its commands' errors from it
-        proc = subprocess.Popen([sys.executable, __file__, "--work-item", str(scratch), str(DEADLINE.get())],
+        proc = subprocess.Popen([sys.executable, __file__, "--work-item", str(scratch)],
                                 stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
                                 text=True, start_new_session=True)
     try:
         with proc.stdin:
-            json.dump(asdict(job), proc.stdin)
+            json.dump({**asdict(job), "deadline": DEADLINE.get()}, proc.stdin)
     except BaseException:
         stop_job(proc)
         raise
@@ -96,7 +96,7 @@ class Queue:
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
-        self.lost, self.worked = [], 0  # when the network ended polls and steps, and when the last one succeeded
+        self.ends = []  # when each poll and step ended, with 0 for success, NETWORK_EXIT or another failure
         self.identity = None
         self.labels_ready = False
 
@@ -107,8 +107,14 @@ class Queue:
         """Why the run must stop, or None if it can go on."""
         if self.failures >= 3:
             return "three consecutive failures"
-        if sum(end > self.worked for end in self.lost) >= NETWORK_LIMIT:
-            return f"{NETWORK_LIMIT} network failures without a successful poll or step between them"
+        if [result for _, result in self.ends].count(NETWORK_EXIT) >= NETWORK_LIMIT:
+            # Count in the order of the ends, with the steps that ended since collect(). A later success undoes no stop.
+            lost, ended = 0, [(os.stat(s.name).st_mtime, p.poll()) for _, p, s in self.running.values()
+                              if p.poll() is not None]
+            for _, result in sorted(self.ends + ended):
+                lost = lost + 1 if result == NETWORK_EXIT else lost if result else 0
+                if lost >= NETWORK_LIMIT:
+                    return f"{NETWORK_LIMIT} network failures without a successful poll or step between them"
 
     def collect(self):
         finished = False
@@ -140,14 +146,11 @@ class Queue:
                         self.rereviews.add(job.pr["number"])
                     else:
                         self.rereviews.discard(job.pr["number"])
-                end = os.stat(scratch.name).st_mtime  # steps can end in another order than they started in
+                self.ends.append((os.stat(scratch.name).st_mtime, result))
                 scratch.cleanup()
                 del self.running[n]
-                if result == autopilot_job.NETWORK_EXIT:
-                    self.lost.append(end)
+                if result == NETWORK_EXIT:
                     continue
-                if not result:
-                    self.worked = max(self.worked, end)
                 self.failures = self.failures + 1 if result else 0
                 if self.failures >= 3:
                     break
@@ -557,6 +560,7 @@ def main(argv=None, *, start_job=start_job):
     deadline = monotonic() + 3600 * args.hours
     with ExitStack() as stack:
         stack.callback(DEADLINE.reset, DEADLINE.set(deadline))
+        stack.callback(RETRY_UNTIL.reset, RETRY_UNTIL.set(deadline))
         log = ""
         if not args.dry_run:
             directory.mkdir(exist_ok=True, parents=True)
@@ -584,25 +588,22 @@ def main(argv=None, *, start_job=start_job):
                 return 1
             if not queue.exhausted():
                 try:
-                    active = queue.tick()
+                    active, result = queue.tick(), 0
                 except ERRORS as exc:
-                    lost = network_failure(exc)
-                    queue.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
-                    if lost:
-                        queue.lost.append(time())
-                    else:
-                        queue.failures += 1
+                    result = NETWORK_EXIT if network_failure(exc) else 1
+                    queue.record("failure" if result == 1 else "network", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+                    queue.failures += result == 1
                     active = True
                 else:
-                    queue.worked = time()
                     if not finished and not queue.running:
                         queue.failures = 0
+                queue.ends.append((time(), result))
                 empty = 0 if active else empty + 1
             if reason := queue.exhausted():
                 queue.record("stop", reason)
                 return 1
             if args.dry_run:
-                return int(bool(queue.failures or queue.lost))
+                return int(bool(result))
             if empty == 2:
                 queue.record("stop", "two empty ticks")
                 return 0
@@ -612,9 +613,10 @@ def main(argv=None, *, start_job=start_job):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--work-item":
-        ITEM_DEADLINE.set(float(sys.argv[3]))  # on the clock that all processes share
-        job = Job(**json.load(sys.stdin))
+    if len(sys.argv) == 3 and sys.argv[1] == "--work-item":
+        item = json.load(sys.stdin)
+        RETRY_UNTIL.set(item.pop("deadline"))  # on the clock that all processes share
+        job = Job(**item)
         try:
             remote, _ = owned_repo(Path(job.repo))
             if remote.casefold() != job.remote.casefold():

@@ -12,6 +12,8 @@ import pytest
 
 import autopilot as ap
 import autopilot_github as github
+import issue_check
+import kit_map
 import setup_claude_home
 import setup_codex_home
 from test_setup_claude_home import ready_claude_home
@@ -57,8 +59,8 @@ READS = ["gh issue view 1", "gh issue list", "gh pr view 20", "gh pr list", "gh 
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
-    """Put a fake gh and git first on PATH. Each call fails with the next of tools.errors, or works once none is left.
-    A wait only moves the clock."""
+    """Put a fake gh, git and ps first on PATH. Each call of gh and git fails with the next of tools.errors, or works
+    once none is left. tools.run opts in to repeats, as autopilot does. A wait only moves the clock."""
     state = SimpleNamespace(errors=[], waits=[], clock=0., calls=lambda: calls.read_text().splitlines())
     calls, replies, folder = tmp_path / "calls", tmp_path / "replies", tmp_path / "bin"
     calls.touch()
@@ -72,17 +74,25 @@ if [ -f "$reply" ]; then cat "$reply" >&2; exit 1; fi
 echo '[]'
 """)
         (folder / tool).chmod(0o755)
+    (folder / "ps").symlink_to("/usr/bin/true")  # no worker runs
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
 
     def wait(seconds):
         state.waits.append(seconds)
         state.clock += seconds
 
-    def run(command):
+    def call(read, *args):
         for i, error in enumerate(state.errors, 1):
             (replies / str(i)).write_text(error)
-        return github.run(command.split())
-    state.run = run
+        return read(*args)
+
+    def run(command, until=math.inf):
+        token = github.RETRY_UNTIL.set(until)
+        try:
+            return call(github.run, command.split())
+        finally:
+            github.RETRY_UNTIL.reset(token)
+    state.call, state.run = call, run
     monkeypatch.setattr(github, "monotonic", lambda: state.clock)
     monkeypatch.setattr(github, "sleep", wait)
     return state
@@ -105,26 +115,28 @@ def test_read_that_the_network_keeps_failing_ends_with_its_error(tools, command,
     assert len(tools.calls()) == 4 and tools.waits == [5, 15, 30]
 
 
-@pytest.mark.parametrize("limit", [github.DEADLINE, github.ITEM_DEADLINE])
 @pytest.mark.parametrize(("deadline", "waits"), [(5., []), (20., [5]), (21., [5, 15])])
-def test_waits_stay_inside_the_runs_deadline(tools, limit, deadline, waits):
+def test_waits_stay_inside_the_runs_deadline(tools, deadline, waits):
     tools.errors = [TLS_TIMEOUT] * 9
-    token = limit.set(deadline)
-    try:
-        with pytest.raises(subprocess.CalledProcessError):  # the network's error, not the deadline's
-            tools.run("gh issue list")
-    finally:
-        limit.reset(token)
+    with pytest.raises(subprocess.CalledProcessError):  # the network's error, not the deadline's
+        tools.run("gh issue list", until=deadline)
     assert tools.waits == waits and tools.clock < deadline
 
 
 def test_the_runs_deadline_ends_no_command_of_an_item(tools):
     """The coordinator ends the item then. An item that ended its own review or home check would log a failure."""
-    token = github.ITEM_DEADLINE.set(-1.)
-    try:
-        assert tools.run("gh issue list").stdout == "[]\n" and github.remaining() == math.inf
-    finally:
-        github.ITEM_DEADLINE.reset(token)
+    assert tools.run("gh issue list", until=-1.).stdout == "[]\n"
+
+
+@pytest.mark.parametrize("read", [issue_check.active_work, kit_map.merged_work])
+def test_other_scripts_that_share_run_report_the_first_network_failure(tools, read):
+    """Codex review of PR #159: only autopilot opts in to repeats."""
+    tools.errors = [TLS_TIMEOUT] * 9
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        tools.call(read, "octo/project")
+    assert failed.value.stderr == TLS_TIMEOUT
+    [command] = tools.calls()
+    assert command.startswith("gh pr list ") and not tools.waits
 
 
 @pytest.mark.parametrize("command", [

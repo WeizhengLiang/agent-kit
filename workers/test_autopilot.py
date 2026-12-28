@@ -23,6 +23,7 @@ from test_new_hub import runner_hubs, write_inventory
 import autopilot as ap
 import autopilot_github
 import autopilot_merge
+import kit_map
 import merge_pr
 from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
@@ -431,6 +432,7 @@ def failing_polls(world, monkeypatch, *errors):
 
 
 NETWORK, FORBIDDEN = "net/http: TLS handshake timeout", "HTTP 403: Resource not accessible (https://api.github.com/)"
+STOPPED = ["stop", "10 network failures without a successful poll or step between them"]
 
 
 def outcomes(world):
@@ -440,10 +442,19 @@ def outcomes(world):
 def test_ten_network_failures_without_a_successful_poll_stop(world, monkeypatch):
     failing_polls(world, monkeypatch, *[NETWORK] * 99)
     assert world.execute() == 1
-    assert outcomes(world) == ["network"] * 10 + [
-        ["stop", "10 network failures without a successful poll or step between them"]]
+    assert outcomes(world) == ["network"] * 10 + [STOPPED]
     assert sum(c[:3] == ["gh", "issue", "list"] for c in world.calls) == 40  # each poll repeats its read three times
     assert all(NETWORK in r[3] for r in world.rows() if r[2] == "network")
+
+
+def test_polls_waits_stay_inside_the_runs_deadline(world, monkeypatch):
+    """Only the run opts in to repeats, so nothing after it does."""
+    failing_polls(world, monkeypatch, *[NETWORK] * 99)
+    assert world.execute("--hours", str(9.5 / 3600)) == 0
+    # At 0 s and, after a wait, 5 s. Then each poll, from 6 s to 9 s, has no time for a wait.
+    assert sum(c[:3] == ["gh", "issue", "list"] for c in world.calls) == 6
+    assert set(map(str, outcomes(world))) == {"network", "['stop', 'time limit']"}
+    assert autopilot_github.RETRY_UNTIL.get() == -float("inf")
 
 
 def test_successful_poll_between_network_failures_keeps_the_run_going(world, monkeypatch):
@@ -490,6 +501,17 @@ def end_steps(queue, folder, *errors, launched=None):
     queue.running = {n: ended[n] for n in launched or range(len(ended))}
 
 
+def end_steps_before(monkeypatch, method, number, folder, *errors, launched=None):
+    """Let steps end just before the queue's call of method with this number."""
+    real, calls = getattr(ap.Queue, method), []
+    def call(queue):
+        calls.append(method)
+        if len(calls) == number:
+            end_steps(queue, folder, *errors, launched=launched)
+        return real(queue)
+    monkeypatch.setattr(ap.Queue, method, call)
+
+
 def test_steps_that_the_network_fails_count_apart_from_failures(tmp_path):
     """Several steps can end between two polls, so they alone can reach either limit."""
     def collected(*errors):
@@ -509,17 +531,28 @@ def test_steps_that_the_network_fails_count_apart_from_failures(tmp_path):
 def test_network_failures_count_from_the_success_that_ended_last(
         world, monkeypatch, tmp_path, errors, more, launched):
     """Two steps end before a poll collects them, whichever started first. Every poll then fails."""
-    collect, polls = ap.Queue.collect, []
-    def collect_ended(queue):
-        polls.append(None)
-        if len(polls) == 1:
-            end_steps(queue, tmp_path, *errors, launched=launched)
-        return collect(queue)
-    monkeypatch.setattr(ap.Queue, "collect", collect_ended)
+    end_steps_before(monkeypatch, "collect", 1, tmp_path, *errors, launched=launched)
     failing_polls(world, monkeypatch, *[NETWORK] * 99)
     assert world.execute() == 1
-    assert outcomes(world) == ["network"] * more + [
-        ["stop", "10 network failures without a successful poll or step between them"]]
+    assert outcomes(world) == ["network"] * more + [STOPPED]
+
+
+def test_step_that_succeeds_during_the_tenth_failed_poll_keeps_the_run_going(world, monkeypatch, tmp_path):
+    """Codex review of PR #159. The tenth poll fails after the step's success, so nine more failures end the run."""
+    failing_polls(world, monkeypatch, *[NETWORK] * 99)
+    end_steps_before(monkeypatch, "tick", 10, tmp_path, None)
+    assert world.execute() == 1
+    assert outcomes(world) == ["network"] * 19 + [STOPPED]
+
+
+@pytest.mark.parametrize("launched", [(0, 1), (1, 0)])
+def test_success_after_the_tenth_network_failure_does_not_undo_the_stop(world, monkeypatch, tmp_path, launched):
+    """Codex review of PR #159. Nine polls fail. Before the queue collects its steps again, one brings the tenth
+    failure, and then another succeeds."""
+    failing_polls(world, monkeypatch, *[NETWORK] * 99)
+    end_steps_before(monkeypatch, "collect", 10, tmp_path, NETWORK, None, launched=launched)
+    assert world.execute() == 1
+    assert outcomes(world) == ["network"] * 9 + [STOPPED]  # the fake step logs no row
 
 
 def test_step_that_the_network_ends_during_a_successful_poll_counts_before_it(world, monkeypatch, tmp_path):
@@ -716,6 +749,22 @@ def test_item_process_keeps_its_waits_inside_the_runs_deadline(real_kit, tmp_pat
     assert proc.wait(timeout=60) == ap.autopilot_job.NETWORK_EXIT
     assert [line.split("\t")[2] for line in log.read_text().splitlines()] == ["started", "network"]
     assert sum(c[:2] == ["git", "ls-remote"] for c in real_kit.calls()) == 1
+
+
+def test_kit_map_reads_the_step_of_a_running_item_from_its_command(real_kit, monkeypatch):
+    """Codex review of PR #159: kit_map.py takes all that follows --work-item as the item's folder."""
+    monkeypatch.setattr(ap, "__file__", str(real_kit.workers / "autopilot.py"))
+    scratch = real_kit.logs / "item-ab12_cd3"
+    scratch.mkdir(parents=True)
+    job = ap.Job(str(real_kit.repo), REPO, URL, "codex", str(real_kit.logs / "autopilot-2026-12-28.tsv"), issue(),
+                 "update", pr(), engine="codex")
+    job.record("update", "behind or conflicting with main")
+    proc = ap.start_job(job, scratch)
+    ap.stop_job(proc)
+    listed = f"  200   100 {' '.join(proc.args)}\n"
+    monkeypatch.setattr(kit_map, "run", lambda cmd, **kw: SimpleNamespace(stdout=listed))
+    now, _ = kit_map.running({REPO: real_kit.repo.parent})
+    assert now == {"Fix": [f"{REPO} PR #20"]}
 
 
 def test_deadline_reaps_an_active_item_process(world):
