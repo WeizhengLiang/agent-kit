@@ -14,6 +14,7 @@ whose Allowed paths overlap those of an active issue, open or closed, or of anot
 that cannot be read or names no readable Allowed paths reserves every path. --allow-overlap skips only the Allowed paths
 checks. Launches that start in the same moment do not see each other.
 A blocker whose state cannot be read refuses its issue, and the launch still names every other refusal.
+The launcher also refuses an issue of the kit's own repo without a valid Used by section, as issue_check.py does.
 
 The runner fetches origin/<base> (default main) once before starting workers. Each worker gets a fresh
 worktree on branch <n>-<slug> at that commit and one engine run. The stack's build row names the default
@@ -626,9 +627,15 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
         print("\n".join(_failure(n, exc) for n in args.issues))
         return 1
     previous = [] if len(args.issues) > 1 else None
-    refusals = [f"#{n}: failed: {reason}" for n, issue in issues.items() if issue["state"] == "OPEN"
-                for reason in _refusals(n, issue["body"], open_issues, active, state, previous,
-                                        allow_overlap=args.allow_overlap)]
+    refusals = []
+    for n, issue in issues.items():
+        if issue["state"] == "OPEN":
+            try:
+                _checks()[0].check_used_by(remote, issue["body"], run_command)
+            except FAILURES as exc:
+                refusals.append(_failure(n, exc))
+            refusals += [f"#{n}: failed: {reason}" for reason in _refusals(
+                n, issue["body"], open_issues, active, state, previous, allow_overlap=args.allow_overlap)]
     if refusals:
         print("\n".join(refusals))
         return 1

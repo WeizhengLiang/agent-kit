@@ -21,6 +21,7 @@ import pytest
 from test_new_hub import runner_hubs, write_inventory
 
 sys.path.insert(0, str(Path(__file__).parent))
+import issue_check  # noqa: E402
 import run_workers  # noqa: E402
 import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
@@ -57,14 +58,16 @@ SHA = "a" * 40
 
 
 def fake(state: str = "OPEN", bodies: dict[int, str] | None = None, *, closed: Collection[int] = (),
-         prs: Collection[dict] = (), processes: str = ""):
+         prs: Collection[dict] = (), processes: str = "", kit: str = "octo/kit"):
     """A command runner for the launcher. bodies holds every issue in the repo, in state unless closed names it.
-    prs are the open PRs as `gh pr list` prints them, and processes is what `ps` prints."""
+    prs are the open PRs as `gh pr list` prints them, and processes is what `ps` prints. kit is the repo that the kit's
+    checkout names as its origin."""
     calls: list[list[str]] = []
 
     def run(cmd, **kw):
         if cmd[0] == "git" and "get-url" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "https://github.com/octo/repo", "")
+            origin = kit if kw["cwd"] == issue_check.KIT else "octo/repo"
+            return subprocess.CompletedProcess(cmd, 0, f"https://github.com/{origin}", "")
         calls.append(cmd)
         if cmd[:3] == ["gh", "issue", "view"]:
             n = int(cmd[3].rsplit("/", 1)[-1])  # a number or an issue URL
@@ -654,6 +657,27 @@ def test_unrecognized_blocker_is_refused(tmp_path, capsys):
     assert only_reads(calls)
 
 
+@DRY_AND_REAL
+@pytest.mark.parametrize("flags", [(), ("--allow-overlap",)])
+def test_kit_issue_without_a_used_by_section_is_refused(tmp_path, capsys, dry, flags):
+    bodies = {1: TASK.replace("none", "#7"), 2: "Allowed paths: docs/**\n\n### Used by\n\nAdds no feature", 7: "x"}
+    run, calls = fake(bodies=bodies, kit="octo/repo")
+    assert launch(tmp_path, run, 1, 2, dry=dry, flags=flags) == 1
+    assert capsys.readouterr().out == (
+        f"#1: failed: {issue_check.USED_BY}\n#1: failed: blocked by #7, which is still open\n")
+    assert only_reads(calls)
+
+
+@pytest.mark.parametrize(("kit", "used_by"), [
+    ("octo/repo", "Adds no feature"), ("octo/repo", "- Started by: workers/run_workers.py\n- First use: repo"),
+    ("octo/kit", None)], ids=["no-feature", "feature", "other-repo"])
+def test_issue_with_a_used_by_section_or_of_another_repo_runs(tmp_path, capsys, kit, used_by):
+    """The launcher checks no other section of the form: TASK has no Goal and no Done check."""
+    run, _ = fake(bodies={1: TASK + (f"\n\n### Used by\n\n{used_by}" if used_by else "")}, kit=kit)
+    assert launch(tmp_path, run, 1) == 0
+    assert capsys.readouterr().out.startswith("#1: would run")
+
+
 def test_issue_without_paths_runs_alone_but_not_beside_active_work(tmp_path, capsys):
     run, _ = fake(bodies={1: "### Goal\n\nx"})
     assert launch(tmp_path, run, 1) == 0
@@ -778,6 +802,9 @@ bodies = {1: "Allowed paths: workers/**\\n\\n### Blocked by\\n\\n#7", 7: "x", 9:
 def github(cmd, **kw):
     if cmd[0] == "ps":
         return subprocess.CompletedProcess(cmd, 0, "", "")
+    if cmd[0] == "git":
+        assert cmd[1:] == ["remote", "get-url", "origin"], cmd  # the kit's checkout
+        return subprocess.CompletedProcess(cmd, 0, "https://github.com/octo/kit", "")
     if cmd[:3] == ["gh", "issue", "view"]:
         out = {"title": "t", "body": bodies[int(cmd[3])], "state": "OPEN"}
     elif cmd[:3] == ["gh", "issue", "list"]:
