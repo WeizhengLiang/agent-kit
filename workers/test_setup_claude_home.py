@@ -1050,7 +1050,7 @@ def test_live_claude_run_cannot_change_a_file_in_another_runs_temp_folder(tmp_pa
     cmd = run_workers.claude_cmd(worktree, tmp_path / "result.md", uv_cache)
     cmd[cmd.index("--effort") + 1] = "low"
     marker = secrets.token_hex(8)
-    with run_workers.claude_tmp() as other, run_workers.run_slot(gh, "claude") as (fds, env):
+    with run_workers.claude_scratch() as other, run_workers.run_slot(gh, "claude") as (fds, env):
         other_folder, own = Path(other["CLAUDE_CODE_TMPDIR"]), Path(env["CLAUDE_CODE_TMPDIR"])
         (other_folder / f"claude-{os.getuid()}").mkdir(mode=0o700)
         targets = [other_folder / "synthetic.txt", other_folder / f"claude-{os.getuid()}/synthetic.txt"]
