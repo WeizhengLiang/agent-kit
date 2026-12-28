@@ -10,12 +10,16 @@ gh issue list --repo "$repo" --state open --limit 1000000
 gh pr list --repo "$repo" --state open --limit 1000000
 ```
 
-Count the merged PRs without an issue. Run this command once for each configured repo:
+Run the map of the hub's project. It shows the phases, who made the last 20 merged PRs of each repo, and what runs now:
 
 ```sh
-gh pr list --repo "$repo" --state merged --limit 20 --json number,closingIssuesReferences \
-  --jq '"\(map(select(.closingIssuesReferences == [])) | length) of the last \(length) merged PRs closed no issue"'
+python3 "$kit/workers/kit_map.py" --hub "$hub"
 ```
 
+Fix a missing reason or a missing phase in the hub's own repos, or tell the owner. Neither blocks work.
+
+- **Missing reason:** the map names the PRs. Add the line `Made by the session: <reason>` to the body of each with `gh pr edit`. If you do not know the reason, ask the owner.
+- **Missing phase:** a repo shows `none set`, or it has open issues without a phase. Follow "Agree the phases" in the [issues reference](issues.md).
+
 Match live processes from `ps -axww -o pid=,command=` to the checkouts and worktrees. Use their current logs in `<repo>-wt/logs/` to identify workers and autopilot runs. Reconcile the resume note with live state. Give one status line with open work, active runs and blockers, then act on the owner's request.
-In the status line, include the number of merged PRs that closed no issue for each repo where it is not 0. The number is information for the owner and never blocks work.
+In the status line, include the current phase of each repo, and each missing reason or phase that you did not fix.

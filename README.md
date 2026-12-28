@@ -14,7 +14,9 @@ Setup keeps the kit in `~/.agent-kit/agent-kit` and pulls updates into it on eac
 
 ## How the kit works
 
-Each task goes through 7 phases. The autopilot runs Build to Merge for the issues that the owner approved.
+A project has phases, which the owner agrees with the coordinator. Each phase is a GitHub milestone with its issues.
+
+Each issue goes through a loop of 7 steps. The autopilot runs Build to Merge for the issues that the owner approved.
 
 ```mermaid
 flowchart LR
@@ -30,17 +32,18 @@ flowchart LR
 
 A PR gets at most two fix rounds. After that, it waits for the owner.
 
-To see the agent and model of each phase now, and the projects that use the kit, run this from the kit checkout:
+The kit map shows a project's phases, who made its last merged PRs, and the loop. For each step of the loop, it names the agent, the model, and the issue or PR that the step works on now. From the kit checkout, map one hub with `--hub`, or every registered hub:
 
 ```sh
-python3 workers/kit_map.py
+python3 workers/kit_map.py --hub DIR
+python3 workers/kit_map.py --all
 ```
 
-The daily report starts with the same map.
+The daily report starts with the map of every hub.
 
 In a hub, use these commands in Claude Code:
 
-- `/kit-map` shows this map.
+- `/kit-map` shows the map of the hub's project. `/kit-map all` shows every project.
 - `/kit-help` lists every kit command with one line each.
 
 ## Kit owner
