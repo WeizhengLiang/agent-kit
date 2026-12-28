@@ -10,10 +10,10 @@ from pathlib import Path
 
 PATH = ".github/review-lens.md"
 SECTIONS = ("Mode", "Judge", "Checks", "Ignore", "Sources")
-# The optional section directly after ## Mode. With "contract", only the Done check and, in block mode, the [required]
-# checks make findings. A lens without it works as "all", as before the section.
+# The optional section directly after ## Mode, and its only bar: only the Done check and, in block mode, the [required]
+# checks make findings. A lens without the section works the same.
 BLOCKING = "Blocking"
-BARS = ("all", "contract")
+BAR = "contract"
 MODES = ("shadow", "block")
 LEVELS = ("required", "advice")
 PRIVATE = "private copy in the hub"
@@ -99,11 +99,9 @@ def parse_lens(text):
         errors.append("## Mode needs one line: shadow or block")
     elif mode[0] not in MODES:
         errors.append(f"unknown mode {mode[0]!r}; use shadow or block")
-    bar = body.get(BLOCKING, BARS[0]).split()
-    if len(bar) != 1:
-        errors.append("## Blocking needs one line: all or contract")
-    elif bar[0] not in BARS:
-        errors.append(f"unknown blocking bar {bar[0]!r}; use all or contract")
+    bar = " ".join(body.get(BLOCKING, BAR).split())
+    if bar != BAR:
+        errors.append(f"## Blocking takes only {BAR}, got {bar!r}")
     judge = " ".join(body["Judge"].split())
 
     source_errors, sources = [], []
@@ -151,7 +149,7 @@ def parse_lens(text):
     errors += source_errors
     if errors:
         raise LensError(errors)
-    return Lens(mode[0], bar[0], judge, tuple(checks), tuple(ignore), tuple(sources))
+    return Lens(mode[0], bar, judge, tuple(checks), tuple(ignore), tuple(sources))
 
 
 def main(argv=None):

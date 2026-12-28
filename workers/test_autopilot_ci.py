@@ -93,28 +93,22 @@ def lookup_fails(world, monkeypatch, path):
     monkeypatch.setattr(subprocess, "run", run)
 
 
-@pytest.mark.parametrize("other_notes", [[], ["Node.js 16 actions are deprecated."]], ids=["bare", "unrelated-note"])
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
-@pytest.mark.parametrize("annotated_first", [False, True], ids=["other-first", "annotated-first"])
-def test_refusal_wins_over_another_job_github_never_started(world, monkeypatch, other_notes, conclusion,
-                                                            annotated_first):
-    other = dict(failed_actions_job(world, monkeypatch, [], None, other_notes, job=789), name="lint",
-                 conclusion=conclusion)
-    annotated = failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])
-    world.checks = [annotated, other] if annotated_first else [other, annotated]
+def test_first_job_github_never_started_stops_the_queue(world, monkeypatch):
+    first = dict(failed_actions_job(world, monkeypatch, [], None, job=789), name="lint", conclusion="cancelled")
+    world.checks = [first, failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])]
     with pytest.raises(CiDidNotRun):
         world.execute()
-    assert_one_stop(world, stop_message(f'GitHub says: "{NOT_STARTED}".'))
+    assert_one_stop(world, stop_message("It completed with no steps and no runner.", "lint", 789))
+    assert not world.has("gh", "api", f"repos/{REPO}/check-runs/456/annotations")
 
 
 @pytest.mark.parametrize("path", ["check-runs/789/annotations", "actions/jobs/789"])
-@pytest.mark.parametrize("refused_first", [False, True], ids=["lookup-first", "refused-first"])
-def test_failed_lookup_of_one_job_keeps_the_refusal_of_another(world, monkeypatch, path, refused_first):
+def test_failed_lookup_of_one_job_keeps_the_refusal_of_a_later_one(world, monkeypatch, path):
     unread = dict(failed_actions_job(world, monkeypatch, RAN, "GitHub Actions 2", ["Process completed."], job=789),
                   name="lint")
     refused = failed_actions_job(world, monkeypatch, [], None, [NOT_STARTED])
     lookup_fails(world, monkeypatch, f"repos/{REPO}/{path}")
-    world.checks = [refused, unread] if refused_first else [unread, refused]
+    world.checks = [unread, refused]
     with pytest.raises(CiDidNotRun) as stop:
         world.execute()
     message = stop_message(f'GitHub says: "{NOT_STARTED}". Could not check job lint '

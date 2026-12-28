@@ -1,6 +1,4 @@
 """Exercise the review lens parser and its command line."""
-import dataclasses
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -68,7 +66,7 @@ def errors(text):
 def test_parse_returns_each_part():
     parsed = parse_lens(LENS)
     assert parsed.mode == "block"
-    assert parsed.blocking == "all"  # a lens without ## Blocking works as today
+    assert parsed.blocking == "contract"  # a lens without ## Blocking works as contract
     assert parsed.judge == "A hiring manager who reads the resume for 30 seconds."
     assert parsed.checks == (
         Check("L1", "required", "The first screen names the role and the years of experience.", ("R1",)),
@@ -95,20 +93,7 @@ def test_template_is_a_shadow_contract_lens_without_checks():
     assert parsed.checks == parsed.ignore == parsed.sources == ()
     headings = [line for line in text.splitlines() if line.startswith("## ")]
     assert headings == ["## Mode", "## Blocking", "## Judge", "## Checks", "## Ignore", "## Sources"]
-    header = text[:text.index("## Mode")]
-    assert "`contract`" in header and "`all`" in header
-
-
-@pytest.mark.parametrize("doc", [TEMPLATE, KIT / "skills/coordinator/references/review-lens.md"],
-                         ids=["template", "coordinator-guide"])
-def test_docs_keep_the_mode_rules_under_the_bar_all(doc):
-    """Under all, a failed check in shadow mode and a failed [advice] check stay notes, as all_rules() asks. The docs
-    said that every problem blocks under all, so a coordinator could block a PR that autopilot approves. Review of
-    PR #140."""
-    text = doc.read_text(encoding="utf-8")
-    assert "any problem that the reviewer finds" not in text
-    rule = re.split(r"\n\n|\n- ", text[text.index("With `all`"):], maxsplit=1)[0]
-    assert "outside the checks" in rule and "mode rules" in rule
+    assert "`contract`" in text[:text.index("## Mode")]
 
 
 def test_template_names_no_machine_path():
@@ -264,26 +249,19 @@ def test_fields_keep_no_outer_whitespace():
     assert parsed.sources == (Source("R1", "Guide", "https://example.org/guide", "MIT", "L1"),)
 
 
-@pytest.mark.parametrize("bar", ["all", "contract"])
-def test_blocking_section_sets_the_bar_and_nothing_else(bar):
-    parsed = parse_lens(blocking(bar))
-    assert parsed.blocking == bar
-    assert dataclasses.replace(parsed, blocking="all") == parse_lens(LENS)
-    assert parse_lens(blocking(bar).replace("\n", "\r\n")) == parsed
-    assert parse_lens(blocking(f"<!-- The bar. -->\n{bar}")) == parsed
+def test_a_lens_with_the_contract_bar_is_the_lens_without_the_section():
+    parsed = parse_lens(LENS)
+    assert parse_lens(blocking("contract")) == parsed
+    assert parse_lens(blocking("contract").replace("\n", "\r\n")) == parsed
+    assert parse_lens(blocking("<!-- The bar. -->\ncontract")) == parsed
 
 
-@pytest.mark.parametrize(("bar", "error"), [
-    ("warn", "unknown blocking bar 'warn'; use all or contract"),
-    ("Contract", "unknown blocking bar 'Contract'; use all or contract"),
-    ("all\ncontract", "## Blocking needs one line: all or contract"),
-    ("contract\ncontract", "## Blocking needs one line: all or contract"),
-    ("all contract", "## Blocking needs one line: all or contract"),
-    ("", "## Blocking needs one line: all or contract"),
-    ("<!-- all -->", "## Blocking needs one line: all or contract"),
-], ids=["unknown", "letter-case", "two-lines", "repeated-line", "two-words", "empty", "only-a-comment"])
-def test_invalid_blocking_bar(bar, error):
-    assert errors(blocking(bar)) == [error]
+@pytest.mark.parametrize(("bar", "got"), [
+    ("all", "all"), ("warn", "warn"), ("Contract", "Contract"), ("all\ncontract", "all contract"),
+    ("contract\ncontract", "contract contract"), ("", ""), ("<!-- contract -->", ""),
+], ids=["all", "unknown", "letter-case", "two-lines", "repeated-line", "empty", "only-a-comment"])
+def test_invalid_blocking_bar(bar, got):
+    assert errors(blocking(bar)) == [f"## Blocking takes only contract, got {got!r}"]
 
 
 IN_ORDER = "expected the sections ## Mode, ## Blocking, ## Judge, ## Checks, ## Ignore, ## Sources in this order, got "
@@ -295,7 +273,7 @@ IN_ORDER = "expected the sections ## Mode, ## Blocking, ## Judge, ## Checks, ## 
     (LENS.replace("\n## Mode\n", "\n## Blocking\n\ncontract\n\n## Mode\n"),
      "Blocking, Mode, Judge, Checks, Ignore, Sources"),
     (LENS + "\n## Blocking\n\ncontract\n", "Mode, Judge, Checks, Ignore, Sources, Blocking"),
-    (blocking("all", blocking("contract")), "Mode, Blocking, Blocking, Judge, Checks, Ignore, Sources"),
+    (blocking("contract", blocking("contract")), "Mode, Blocking, Blocking, Judge, Checks, Ignore, Sources"),
     (blocking("contract", LENS.replace("## Ignore\n", "## Ignored\n")),
      "Mode, Blocking, Judge, Checks, Ignored, Sources"),
 ], ids=["after-judge", "before-mode", "last", "twice", "with-an-unknown-section"])
@@ -335,7 +313,7 @@ def test_cli_prints_each_blocking_error(tmp_path):
     result = cli(path)
     assert result.returncode == 1
     assert result.stdout.splitlines() == ["unknown mode 'warn'; use shadow or block",
-                                          "unknown blocking bar 'strict'; use all or contract"]
+                                          "## Blocking takes only contract, got 'strict'"]
 
 
 def test_cli_takes_a_source_link_scheme_in_any_letter_case(tmp_path):
