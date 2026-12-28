@@ -30,20 +30,6 @@ def cli_row(**over: object) -> dict:
     return row | over
 
 
-def skill_row(**over: object) -> dict:
-    row = {
-        "job": "test-first",
-        "tool": "tdd",
-        "kind": "skill",
-        "version": SHA,
-        "source": "https://github.com/mattpocock/skills",
-        "why": "Red, green, refactor.",
-        "conflicts": [],
-        "trigger": ["tdd"],
-    }
-    return row | over
-
-
 def dump(rows: list[dict], schema: int = 1) -> str:
     lines = [f"schema = {schema}"]
     for row in rows:
@@ -52,11 +38,8 @@ def dump(rows: list[dict], schema: int = 1) -> str:
     return "\n".join(lines) + "\n"
 
 
-def kit(tmp_path: Path, rows: list[dict], skills: tuple[str, ...] = ()) -> Path:
+def kit(tmp_path: Path, rows: list[dict]) -> Path:
     (tmp_path / "stack.toml").write_text(dump(rows))
-    for name in skills:
-        (tmp_path / "skills" / name).mkdir(parents=True)
-        (tmp_path / "skills" / name / "SKILL.md").write_text("# skill\n")
     return tmp_path / "stack.toml"
 
 
@@ -85,7 +68,7 @@ def test_repo_stack_toml_passes():
 
 
 def test_valid_rows_pass():
-    assert problems([cli_row(), skill_row()]) == []
+    assert problems([cli_row(), pstack_row()]) == []
 
 
 def test_wrong_schema_fails():
@@ -116,11 +99,12 @@ def test_unknown_field_fails():
 
 
 def test_field_of_other_kind_fails():
-    assert any("unknown field 'trigger'" in p for p in problems([cli_row(trigger=["x"])]))
+    assert any("unknown field 'marketplace_ref'" in p for p in problems([cli_row(marketplace_ref=SHA)]))
 
 
-def test_bad_kind_fails():
-    assert any("kind must be" in p for p in problems([cli_row(kind="extension")]))
+@pytest.mark.parametrize("kind", ["extension", "skill", "hook", "action"])
+def test_bad_kind_fails(kind: str):
+    assert any("kind must be one of ['cli', 'plugin']" in p for p in problems([cli_row(kind=kind)]))
 
 
 @pytest.mark.parametrize("version", ["", "latest", "^1.2.3", "~1.2", ">=1.0", "1.x", "1"])
@@ -131,14 +115,6 @@ def test_loose_cli_pin_fails(version: str):
 @pytest.mark.parametrize("version", ["1.2.3", "v4.2.1", "0.13.13", "1.0.0-rc.1", SHA])
 def test_exact_cli_pin_passes(version: str):
     assert problems([cli_row(version=version)]) == []
-
-
-@pytest.mark.parametrize("kind", ["skill", "hook"])
-def test_skill_and_hook_need_a_commit_sha(kind: str):
-    row = skill_row(kind=kind, version="1.2.3")
-    if kind == "hook":
-        del row["trigger"]
-    assert any("40-char commit sha" in p for p in problems([row]))
 
 
 def test_http_source_fails():
@@ -158,7 +134,7 @@ def test_long_why_fails():
 
 
 def test_conflict_with_tool_in_stack_fails():
-    rows = [cli_row(conflicts=["pstack"]), skill_row(tool="pstack", trigger=["fix"])]
+    rows = [cli_row(conflicts=["pstack"]), pstack_row()]
     assert any("conflicts with 'pstack'" in p for p in problems(rows))
 
 
@@ -166,24 +142,7 @@ def test_conflict_with_tool_not_in_stack_passes():
     assert problems([cli_row(conflicts=["pstack"])]) == []
 
 
-def test_two_skills_on_one_trigger_fail():
-    rows = [skill_row(), skill_row(job="other", tool="other", trigger=["TDD "])]
-    assert any("trigger 'TDD ' already used by skill 'tdd'" in p for p in problems(rows))
-
-
 # --- tree ----------------------------------------------------------------------
-
-
-def test_skill_must_be_vendored(tmp_path: Path):
-    path = kit(tmp_path, [skill_row()])
-    assert stack_check.check_tree(path.parent, [skill_row()]) == [
-        "skill 'tdd': missing skills/tdd/SKILL.md"
-    ]
-
-
-def test_vendored_skill_passes(tmp_path: Path):
-    path = kit(tmp_path, [skill_row()], skills=("tdd",))
-    assert stack_check.check_tree(path.parent, [skill_row()]) == []
 
 
 @pytest.mark.parametrize("guide", ["AGENTS.md", "workers/CLAUDE.md", ".cursor/rules/worker.mdc", ".claude/rules/api/worker.md",
@@ -192,7 +151,7 @@ def test_agent_guides_belong_in_skills(tmp_path, guide):
     path = tmp_path / guide
     path.parent.mkdir(exist_ok=True, parents=True)
     path.write_text("Read the task before starting.\n")
-    assert stack_check.check_tree(tmp_path, []) == [f"{guide}: move agent guidance to skills/<tool>/SKILL.md"]
+    assert stack_check.check_tree(tmp_path) == [f"{guide}: move agent guidance to skills/<tool>/SKILL.md"]
 
 
 @pytest.mark.parametrize(
@@ -200,11 +159,11 @@ def test_agent_guides_belong_in_skills(tmp_path, guide):
     [("hook.sh", "echo hi\n", 0o644), ("run", "#!/bin/sh\necho hi\n", 0o644), ("tool", "x\n", 0o755)],
 )
 def test_code_in_skills_fails(tmp_path: Path, name: str, content: str, mode: int):
-    path = kit(tmp_path, [skill_row()], skills=("tdd",))
     code = tmp_path / "skills" / "tdd" / name
+    code.parent.mkdir(parents=True)
     code.write_text(content)
     code.chmod(mode)
-    assert stack_check.check_tree(path.parent, [skill_row()]) == [
+    assert stack_check.check_tree(tmp_path) == [
         f"skills/tdd/{name}: executable code is not allowed in skills/"
     ]
 
@@ -214,16 +173,16 @@ def test_new_project_runner_is_allowed_only_at_its_source_path(tmp_path):
     skill.mkdir(parents=True)
     runner = skill / "run.py"
     runner.touch()
-    assert stack_check.check_tree(tmp_path, []) == []
+    assert stack_check.check_tree(tmp_path) == []
     runner.rename(skill / "other.py")
-    assert stack_check.check_tree(tmp_path, [])
+    assert stack_check.check_tree(tmp_path)
 
 
 @pytest.mark.parametrize("folder", ["checks", "hooks", "workers"])
 def test_code_without_test_fails(tmp_path: Path, folder: str):
     (tmp_path / folder).mkdir()
     (tmp_path / folder / "guard.py").write_text("x = 1\n")
-    assert stack_check.check_tree(tmp_path, []) == [
+    assert stack_check.check_tree(tmp_path) == [
         f"{folder}/guard.py: no test file test_guard.py beside it"
     ]
 
@@ -232,7 +191,7 @@ def test_code_with_test_passes(tmp_path: Path):
     (tmp_path / "hooks").mkdir()
     (tmp_path / "hooks" / "guard.sh").write_text("#!/bin/sh\n")
     (tmp_path / "hooks" / "test_guard.py").write_text("def test_x(): pass\n")
-    assert stack_check.check_tree(tmp_path, []) == []
+    assert stack_check.check_tree(tmp_path) == []
 
 
 # --- installed -----------------------------------------------------------------
@@ -287,6 +246,19 @@ def test_main_installed_uses_runner(tmp_path: Path, capsys: pytest.CaptureFixtur
     path = kit(tmp_path, [cli_row()])
     assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == 0
     assert "ok (1 rows, installed)" in capsys.readouterr().out
+
+
+def test_main_installed_runs_only_the_version_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = kit(tmp_path, [cli_row(job="build", model="latest", model_reasoning_effort="high"), pstack_row()])
+    path.write_text(f'worker_codex_home = "{tmp_path / "missing"}"\n' + path.read_text())
+    ran = []
+
+    def run(cmd, **kw):
+        ran.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="codex-cli 1.2.3", stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert stack_check.main([str(path), "--installed"]) == 0
+    assert ran == [["codex", "--version"]]
 
 
 def test_main_bad_toml_exits_1(tmp_path: Path):
@@ -384,101 +356,6 @@ def test_worker_claude_settings(tmp_path, monkeypatch, key, value, valid):
     assert all(key in p for p in found)
 
 
-@pytest.mark.parametrize(("model", "effort"), [
-    ("test-model", "high"), ("other-model", "high"), ("test-model", "low"), (None, None),
-])
-def test_installed_compares_both_build_settings(tmp_path, capsys, model, effort):
-    row = cli_row(job="build", model="test-model", model_reasoning_effort="high")
-    path = kit(tmp_path, [row])
-    home = tmp_path / "workers"
-    home.mkdir()
-    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
-    config = f'model = "{model}"\nmodel_reasoning_effort = "{effort}"\n' if model else ""
-    (home / "config.toml").write_text(config)
-    problems = [(key, actual) for key, actual in [("model", model), ("model_reasoning_effort", effort)]
-                if actual != row[key]]
-    assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == int(bool(problems))
-    message = capsys.readouterr().out
-    for key, actual in problems:
-        assert key in message and row[key] in message and (actual or "missing") in message
-
-
-@pytest.mark.parametrize(("configured", "cache_version", "problem"), [
-    ("gpt-new", "1.2.3", None),
-    ("gpt-old", "1.2.3", None),  # an older listed model stays accepted until setup moves the home
-    ("gpt-reserve", "1.2.3", "model: newest listed gpt-new, configured in"),
-    ("gpt-new", "1.2.2", "client_version '1.2.2', but stack.toml pins Codex 1.2.3"),
-    ("gpt-new", None, "models_cache.json is missing"),
-])
-def test_installed_compares_the_newest_listed_model(tmp_path, capsys, configured, cache_version, problem):
-    path = kit(tmp_path, [cli_row(job="build", model="latest", model_reasoning_effort="high")])
-    home = tmp_path / "workers"
-    home.mkdir()
-    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
-    (home / "config.toml").write_text(f'model = "{configured}"\nmodel_reasoning_effort = "high"\n')
-    if cache_version:
-        models = [{"slug": "gpt-old", "visibility": "list", "priority": 2},
-                  {"slug": "gpt-reserve", "visibility": "hide", "priority": 0},
-                  {"slug": "gpt-new", "visibility": "list", "priority": 1}]
-        (home / "models_cache.json").write_text(json.dumps({"client_version": cache_version, "models": models}))
-    assert stack_check.main([str(path), "--installed"], fake("codex-cli 1.2.3")) == int(bool(problem))
-    message = capsys.readouterr().out
-    assert problem is None or problem in message
-    # Only a cache from another CLI version, or none, needs a refresh.
-    assert ("codex debug models" in message) == (cache_version != "1.2.3")
-
-
-@pytest.mark.parametrize(("installed", "result"), [
-    ([], 1), ([("0.15.51", False)], 1), ([("0.15.510", True)], 1), ([("0.15.51", True)], 0),
-])
-def test_installed_checks_enabled_pstack_in_configured_home(tmp_path, monkeypatch, capsys, installed, result):
-    home = tmp_path / "workers"
-    home.mkdir()
-    path = kit(tmp_path, [cli_row(), pstack_row()])
-    path.write_text(f'worker_codex_home = "{home}"\n' + path.read_text())
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "owner"))
-    def codex(cmd, **kw):
-        assert Path(kw["env"]["CODEX_HOME"]) == home
-        if cmd == ["codex", "--version"]:
-            out = "codex-cli 1.2.3"
-        else:
-            assert cmd[:3] == ["codex", "plugin", "list"] and "--json" in cmd
-            out = json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "version": v, "enabled": on}
-                                            for v, on in installed]})
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-    monkeypatch.setattr(subprocess, "run", codex)
-    assert stack_check.main([str(path), "--installed"]) == result
-    if result:
-        assert "pstack" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(("claude_plugins", "result"), [
-    ([], 1), ([("0.15.51", False)], 1), ([("0.15.51", True), ("other@market", True)], 1), ([("0.15.51", True)], 0),
-])
-def test_installed_checks_pstack_in_the_claude_worker_home(tmp_path, monkeypatch, capsys, claude_plugins, result):
-    codex_home, claude_home = tmp_path / "codex workers", tmp_path / "claude workers"
-    codex_home.mkdir()
-    claude_home.mkdir()
-    path = kit(tmp_path, [cli_row(), pstack_row()])
-    path.write_text(f'worker_codex_home = "{codex_home}"\nworker_claude_home = "{claude_home}"\n' + path.read_text())
-
-    def run(cmd, **kw):
-        if cmd == ["codex", "--version"]:
-            out = "codex-cli 1.2.3"
-        elif cmd[:3] == ["codex", "plugin", "list"]:
-            out = json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "version": "0.15.51",
-                                             "enabled": True}]})
-        else:
-            assert cmd[:3] == ["claude", "plugin", "list"] and kw["env"]["CLAUDE_CONFIG_DIR"] == str(claude_home)
-            out = json.dumps([{"id": "pstack@cursor-plugins" if version[0].isdigit() else version,
-                               "version": version, "enabled": on} for version, on in claude_plugins])
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-    monkeypatch.setattr(subprocess, "run", run)
-    assert stack_check.main([str(path), "--installed"]) == result
-    if result:
-        assert str(claude_home) in capsys.readouterr().out
-
-
 def test_installer_templates_are_allowed_only_at_their_source_paths(tmp_path):
     def add(guide):
         path = tmp_path / guide
@@ -487,10 +364,10 @@ def test_installer_templates_are_allowed_only_at_their_source_paths(tmp_path):
 
     for guide in ("templates/hub/CLAUDE.md", "templates/github/AGENTS.md", "templates/github/CLAUDE.md"):
         add(guide)
-    assert stack_check.check_tree(tmp_path, []) == []
+    assert stack_check.check_tree(tmp_path) == []
     others = ["templates/claude-workers/AGENTS.md", "templates/claude-workers/CLAUDE.md",
               "templates/github/AGENTS.override.md", "templates/github/workflows/AGENTS.md", "templates/hub/AGENTS.md"]
     for guide in others:
         add(guide)
-    assert stack_check.check_tree(tmp_path, []) == [
+    assert stack_check.check_tree(tmp_path) == [
         f"{guide}: move agent guidance to skills/<tool>/SKILL.md" for guide in others]
