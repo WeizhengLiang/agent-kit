@@ -166,7 +166,8 @@ def rooted(path: str | Path) -> str:
 
 
 def require_denied_stores(*folders: Path, deadline: float = math.inf) -> None:
-    """Refuse a worker run when git in one of folders has a setting that check_git_settings() refuses.
+    """Refuse a worker run when git in one of folders has a setting that check_git_settings() refuses, or when the
+    worker home has no list of deny rules, as when the home is missing: the rules deny the accepted helpers' stores.
 
     The folders are the run's own and the checkout in which the coordinator fetches. Setup and readiness check git's
     settings outside any repository. In a folder git also reads the repository's own settings and the files that its
@@ -175,8 +176,10 @@ def require_denied_stores(*folders: Path, deadline: float = math.inf) -> None:
     """
     for folder in folders:
         try:
+            # Only that the list is there. The readiness check compares its rules.
+            set(json.loads((worker_home() / "settings.json").read_text(encoding="utf-8"))["permissions"]["deny"])
             check_git_settings(folder, deadline)
-        except ValueError as exc:
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             raise HomeNotReady(f"cannot check git's credential stores in {folder}: {exc}\n{setup_command()}") from exc
 
 

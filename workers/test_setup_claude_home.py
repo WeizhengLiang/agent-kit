@@ -449,7 +449,8 @@ def product_repo(folder):
 
 
 @pytest.mark.parametrize("source", ["repository", "gitdir", "onbranch", "worktree gitdir", "checkout onbranch"])
-def test_a_run_folder_whose_git_settings_name_another_helper_is_refused(tmp_path, monkeypatch, source):
+def test_a_run_folder_whose_git_settings_name_another_helper_is_refused(ready_claude_home, tmp_path, monkeypatch,
+                                                                        source):
     """Setup and readiness check git's settings outside any repository. In a worker's folder git also reads the
     repository's settings and the files that its conditional includes add. A linked worktree has its own branch and
     git folder, so they can differ from the checkout's. A run checks both: the coordinator fetches in the checkout,
@@ -484,6 +485,25 @@ def test_a_run_folder_whose_git_settings_name_another_helper_is_refused(tmp_path
     first = worktree if worktree in refused else repo
     with pytest.raises(setup.HomeNotReady, match=re.escape(f"cannot check git's credential stores in {first}: ")):
         setup.require_denied_stores(worktree, repo)  # a run's folder and its checkout
+
+
+@pytest.mark.parametrize("fault", ["missing home", "home in a repository", "missing settings", "broken settings",
+                                   "no deny rules"])
+def test_a_run_folder_is_refused_without_a_home_that_holds_deny_rules(ready_claude_home, tmp_path, fault):
+    """The check of a run's folder comes before the run slot, which a missing home would stop with another error."""
+    assert setup.require_denied_stores(tmp_path) is None
+    settings = ready_claude_home / "settings.json"
+    if fault == "missing home":
+        ready_claude_home.rename(tmp_path / "moved")
+    elif fault == "home in a repository":
+        (ready_claude_home / ".git").mkdir()
+    elif fault == "missing settings":
+        settings.unlink()
+    else:
+        settings.write_text("{" if fault == "broken settings" else "{}")
+    with pytest.raises(setup.HomeNotReady, match=re.escape(f"credential stores in {tmp_path}: ")) as error:
+        setup.require_denied_stores(tmp_path)
+    assert "workers/setup_claude_home.py" in str(error.value)
 
 
 @pytest.mark.parametrize("key", ["http.extraheader", "http.https://x-access-token:{secret}@github.com/.extraheader"])

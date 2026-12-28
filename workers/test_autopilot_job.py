@@ -18,6 +18,7 @@ import run_workers as launcher
 import setup_claude_home
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
                             inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
+from test_review_eval import product
 from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN
 
 
@@ -142,6 +143,15 @@ def test_clone_main_clones_the_origin_url_that_it_gets_or_reads(monkeypatch, tmp
              "main", "--", origin or "https://github.com/octo/project.git", str(wt)]
     assert calls == [*([(["git", "remote", "get-url", "origin"], repo)] if origin is None else []), (clone, repo)]
     assert ready == [wt]
+
+
+def test_a_missing_claude_home_stops_the_eval_at_its_first_clone_without_a_report(product, capsys, tmp_path):
+    """Each later case would fail alike, so the eval must not store a report in which every case is an error."""
+    product.claude_home.rename(tmp_path / "moved")
+    code, out, err = product.evaluate(capsys, "--reviewer", "claude")
+    assert code == 1 and not out and "workers/setup_claude_home.py" in err
+    assert sum(cmd[0] == "git" and "clone" in cmd for cmd in product.calls) == 1
+    assert not product.reviews and not list(product.logs.glob("review-eval-*"))
 
 
 def test_fork_fix_stays_in_the_fork_owners_hub(world):
