@@ -105,24 +105,20 @@ They also deny reads of credential stores to Bash and to Claude's file tools:
 `~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, the login keychain
 (`~/Library/Keychains`), the owner's `~/.claude`, `~/.claude.json` and `~/.codex`, and the worker Codex home.
 When the launcher sets `XDG_CONFIG_HOME` or `GH_CONFIG_DIR`, the rules also cover the git and gh stores there.
-They also cover each file that a git `store` credential helper names with `--file`, for any host.
-The kit knows three credential helpers: git's `store`, `osxkeychain` and `!gh auth git-credential`.
-The keychain helper and gh keep logins in stores that the rules above deny.
-Setup and the readiness check refuse any other helper, such as `netrc -f <file>`, `cache` or `manager`, because it can keep logins in a file of its own.
+For any host, the kit accepts only these values of git's `credential.helper`: an empty value, `store`, `osxkeychain` and `!gh auth git-credential`.
+There `gh` can have an absolute path of letters, digits and the characters `_ . / -`, such as `!/opt/homebrew/bin/gh auth git-credential`.
+These helpers keep logins in stores that the rules above deny.
+Setup and the readiness check refuse any other value, such as `store --file <path>`, `netrc` or `cache`, because it can keep logins in a file of its own.
 A refusal names the setting and the file or `command line` (git's name for the environment) that sets it.
 It never shows the helper's value, which can hold a token.
 Setup and the readiness check read git's settings outside any repository: the system and global files, the files they include and the environment.
 They read them with the launcher's environment and with a worker run's, which lacks variables such as `GIT_CONFIG_GLOBAL`.
 They leave out the legacy `GIT_CONFIG`, which changes what `git config` reads but not what `git fetch` uses.
-The readiness check refuses a home set up before git named another store, and lists the missing deny rules.
-git runs a helper through the shell, so the check removes quotes and backslashes and expands a `~` that starts a word.
-It refuses a helper when the shell would do more, for example expand `$HOME` or run a function, and a helper that runs a git alias.
-It also refuses a store whose file is a relative path or `--file=~/…`. Write a store as `store --file <absolute path>`.
 Before each Claude run, the launcher and autopilot also read git's settings in the run's folder and in the checkout where the coordinator fetches.
 There git adds the repository's `.git/config` and the files that conditional includes such as `includeIf "gitdir:…"` or `"onbranch:…"` name.
 A linked worktree can match other includes than its checkout. The checkout's branch, such as `main`, can match an `onbranch:` include that the run's branch does not.
-When either folder names a store that the home does not deny, the run stops with a message. A launch removes the worktree that it made.
-Name such a store in git's global settings and run setup again, or remove it.
+When git in either folder names another helper, the run stops with a message. A launch removes the worktree that it made.
+Remove that setting, or use a helper that the kit accepts.
 Run setup in the same environment as the launcher. Otherwise the readiness check refuses the home.
 The keychain rule matters because `gh` keeps its token there.
 Each Claude run loads only the home's settings (`--setting-sources user`).

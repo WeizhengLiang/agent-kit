@@ -4,7 +4,6 @@ import json
 import math
 import os
 import re
-import shlex
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -19,7 +18,7 @@ import run_workers as launcher
 import setup_claude_home
 from test_autopilot import (BASE, COMMIT, HEAD, MAIN, REQUIRED, SECOND_COMMIT, UPDATED_AGAIN, check, claude_world,
                             inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
-from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN, synthetic_store
+from test_setup_claude_home import REAL_GIT_CONFIG, REAL_RUN
 
 
 def test_home_lost_during_review_stops_before_fix_round(world, ready_worker_home, capsys):
@@ -89,10 +88,9 @@ def test_checkout_checks_the_clones_git_settings_before_it_fetches_the_pr(claude
     A fix round's engine counts as well as the reviewer: the job can go on to a fix."""
     if action == "fix":
         claude_world.checks = [check(conclusion="failure")]
-    store = synthetic_store(tmp_path / "stores/main")
     home, include = tmp_path / "home", tmp_path / "main.gitconfig"
     home.mkdir()
-    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", f"store --file {shlex.quote(str(store))}"],
+    REAL_RUN(["git", "config", "--file", str(include), "credential.helper", "store --file /product-credentials"],
              check=True)
     REAL_RUN(["git", "config", "--file", str(home / ".gitconfig"), "includeIf.onbranch:main.path", str(include)],
              check=True)
@@ -112,12 +110,13 @@ def test_checkout_checks_the_clones_git_settings_before_it_fetches_the_pr(claude
                      check=True)
         return claude_world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
-    assert setup_claude_home.credential_stores() == []  # outside a repository git does not name the store
+    assert setup_claude_home.check_git_settings() is None  # outside a repository git does not name the store
     assert setup_claude_home.require_denied_stores(claude_world.repo) is None
     assert claude_world.execute(*options) == 1
     stops = [r[3] for r in claude_world.rows() if r[2] == "stop"]
-    assert stops and all(re.search(r"git in \S.*/item-[^/]+/worktree names credential stores that the worker Claude "
-                                   "home does not deny: ", stop) and f"['{store}']" in stop for stop in stops)
+    assert stops and all(re.search(r"cannot check git's credential stores in \S.*/item-[^/]+/worktree: "
+                                   r"credential\.helper \(file:", stop) for stop in stops)
+    assert not any("product-credentials" in stop for stop in stops)
     assert claude_world.has("git", "clone") and not claude_world.has("git", "fetch")
     assert not claude_world.prompts and claude_world.slots == []
     assert not any(label.startswith(("autopilot-fix", "autopilot-invalid-review"))
