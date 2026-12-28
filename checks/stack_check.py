@@ -2,7 +2,7 @@
 
 Usage: python checks/stack_check.py [path/to/stack.toml] [--installed]
 Exit 0 when clean. Exit 1 and print one line per problem otherwise.
---installed checks CLI versions, pstack in both worker homes and the worker Codex home's build settings.
+--installed also compares the installed CLI versions with the pins.
 """
 
 from __future__ import annotations
@@ -15,12 +15,11 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 import setup_claude_home
-from setup_codex_home import BUILD_JOBS, MODEL_KEYS, MODEL_SLUG, check_config, check_pstack, worker_home
+from setup_codex_home import BUILD_JOBS, MODEL_KEYS, MODEL_SLUG, worker_home
 
 SCHEMA = 1
 # Each worker engine's build row pins its model settings. The keys follow each CLI's own names.
@@ -33,7 +32,7 @@ HOME_KEYS = {
 }
 # Top-level settings that an engine's runs need. Without them, a launch fails only at dispatch.
 ENGINE_SETTINGS = {"claude-code": ("worker_claude_home", "claude_max_workers")}
-KINDS = {"cli", "skill", "hook", "action", "plugin"}
+KINDS = {"cli", "plugin"}
 REQUIRED: dict[str, type] = {
     "job": str,
     "tool": str,
@@ -42,13 +41,6 @@ REQUIRED: dict[str, type] = {
     "source": str,
     "why": str,
     "conflicts": list,
-}
-EXTRA_BY_KIND: dict[str, dict[str, type]] = {
-    "cli": {"version_cmd": str},
-    "skill": {"trigger": list},
-    "hook": {},
-    "action": {},
-    "plugin": {},
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 SEMVER = re.compile(r"v?\d+(\.\d+){1,3}([-+][0-9A-Za-z.-]+)?")
@@ -88,11 +80,10 @@ def check_rows(data: dict) -> list[str]:
         return problems + ["every row must be a [[row]] table"]
 
     jobs: dict[str, int] = {}
-    triggers: dict[str, str] = {}
     for i, row in enumerate(rows, start=1):
         where = f"row {i} ({row.get('job', '?')})"
         kind = row.get("kind")
-        extra = EXTRA_BY_KIND.get(kind, {}) if isinstance(kind, str) else {}
+        extra = {"version_cmd": str} if kind == "cli" else {}
         if row.get("job") in BUILD_JOBS and kind == "cli":
             if row.get("tool") in ENGINE_KEYS:
                 extra = extra | dict.fromkeys(ENGINE_KEYS[row["tool"]], str)
@@ -124,7 +115,9 @@ def check_rows(data: dict) -> list[str]:
                 problems.append(f"{where}: job '{job}' already in row {jobs[job]} (one tool per job)")
             jobs.setdefault(job, i)
 
-        problems += _check_pin(where, kind, row.get("version"))
+        version = row.get("version")
+        if isinstance(version, str) and not (SEMVER.fullmatch(version) or SHA.fullmatch(version)):
+            problems.append(f"{where}: version '{version}' is not an exact pin")
 
         source = row.get("source")
         if isinstance(source, str) and not source.startswith("https://"):
@@ -136,12 +129,6 @@ def check_rows(data: dict) -> list[str]:
                 problems.append(f"{where}: why must be one non-empty line")
             elif len(why) > WHY_MAX:
                 problems.append(f"{where}: why is {len(why)} chars, max {WHY_MAX}")
-
-        for trig in row.get("trigger", []) if kind == "skill" else []:
-            key = str(trig).strip().lower()
-            if key in triggers:
-                problems.append(f"{where}: trigger '{trig}' already used by skill '{triggers[key]}'")
-            triggers.setdefault(key, str(row.get("tool")))
 
     # The launcher finds each engine's row by its tool, so the two build rows must name different engines.
     engines = [row.get("tool") for row in rows if row.get("job") in BUILD_JOBS and row.get("kind") == "cli"]
@@ -162,19 +149,8 @@ def check_rows(data: dict) -> list[str]:
     return problems
 
 
-def _check_pin(where: str, kind: object, version: object) -> list[str]:
-    if not isinstance(version, str):
-        return []
-    if kind in {"skill", "hook"}:
-        if not SHA.fullmatch(version):
-            return [f"{where}: version must be a 40-char commit sha for kind '{kind}'"]
-    elif not (SEMVER.fullmatch(version) or SHA.fullmatch(version)):
-        return [f"{where}: version '{version}' is not an exact pin"]
-    return []
-
-
-def check_tree(root: Path, rows: list[dict]) -> list[str]:
-    """Check vendored skills, skill code placement and tests for kit tools."""
+def check_tree(root: Path) -> list[str]:
+    """Check agent guide placement, skill code placement and tests for kit tools."""
     problems: list[str] = []
     for folder, dirs, files in os.walk(root):
         base = Path(folder).relative_to(root)
@@ -189,11 +165,6 @@ def check_tree(root: Path, rows: list[dict]) -> list[str]:
                 continue
             if name in AGENT_GUIDES or (rule_folder and path.suffix in {".md", ".mdc"}):
                 problems.append(f"{path}: move agent guidance to skills/<tool>/SKILL.md")
-    for row in rows:
-        if row.get("kind") == "skill":
-            skill_md = root / "skills" / str(row.get("tool")) / "SKILL.md"
-            if not skill_md.is_file():
-                problems.append(f"skill '{row.get('tool')}': missing {skill_md.relative_to(root)}")
 
     for path in _files(root / "skills"):
         if path != root / "skills/new-project/run.py" and _is_code(path):
@@ -223,19 +194,10 @@ def _is_code(path: Path) -> bool:
         return handle.read(2) == b"#!"
 
 
-def check_installed(rows: list[dict], run: Runner | None = None, home: Path | None = None,
-                    claude_home: Path | None = None) -> list[str]:
-    home = home or worker_home()
-    run = run or partial(_run, home=home)
+def check_installed(rows: list[dict], run: Runner | None = None) -> list[str]:
+    run = run or _run
     problems: list[str] = []
     for row in rows:
-        if row.get("kind") == "plugin" and row.get("tool") == "pstack":
-            problems.extend(check_pstack(home, row["version"]))
-            if claude_home:
-                problems.extend(setup_claude_home.check_plugins(claude_home, row["version"]))
-            continue
-        if row.get("job") in BUILD_JOBS and row.get("tool") == "codex" and row.get("kind") == "cli":
-            problems.extend(check_config(home, row))
         cmd = row.get("version_cmd")
         if row.get("kind") != "cli" or not isinstance(cmd, str):
             continue
@@ -252,9 +214,8 @@ def check_installed(rows: list[dict], run: Runner | None = None, home: Path | No
     return problems
 
 
-def _run(argv: list[str], home: Path) -> str:
-    env = dict(os.environ, CODEX_HOME=str(home)) if Path(argv[0]).name == "codex" else None
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True, env=env)
+def _run(argv: list[str]) -> str:
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
     return done.stdout + done.stderr
 
 
@@ -271,11 +232,9 @@ def main(argv: list[str] | None = None, run: Runner | None = None) -> int:
         return 1
 
     rows = [r for r in data.get("row", []) if isinstance(r, dict)] if isinstance(data.get("row"), list) else []
-    problems = check_rows(data) + check_tree(args.path.resolve().parent, rows)
+    problems = check_rows(data) + check_tree(args.path.resolve().parent)
     if args.installed and not problems:
-        home = worker_home(data) if "worker_codex_home" in data else worker_home()
-        claude_home = setup_claude_home.worker_home(data) if "worker_claude_home" in data else None
-        problems += check_installed(rows, run, home, claude_home)
+        problems += check_installed(rows, run)
     for problem in problems:
         print(f"stack_check: {problem}")
     if problems:

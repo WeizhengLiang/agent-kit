@@ -94,15 +94,6 @@ NO_CLAUDE_FAST = ("--fast needs --engine codex. Claude fast mode is billed as ex
 # Claude Code 2.1.349 gave them /tmp/claude-<uid> for /private/tmp/agent-kit-run-<8 characters>/claude-<uid>, 46 bytes.
 # So each run's folder has a short name directly in /tmp, 35 bytes with claude-501.
 RUN_TMP_ROOT = "/tmp"
-# A process in a session of its own makes a run's temp folder in argv[1] and prints its path. It removes the folder
-# when its stdin ends: when every process that holds the pipe's other end closes it or ends, even by SIGKILL. Those
-# are the process that started it and the Claude run that it passes the pipe to. At its deadline, autopilot kills each
-# job's whole process group, Claude run included, and the helper is not in it.
-TMP_KEEPER = """import sys, tempfile
-with tempfile.TemporaryDirectory(prefix="ak-", dir=sys.argv[1], ignore_cleanup_errors=True) as folder:
-    print(folder, flush=True)
-    sys.stdin.buffer.read()
-"""
 
 Run = Callable[..., subprocess.CompletedProcess]
 # What a failed command, a file that cannot be read, or output of an unexpected form raises.
@@ -168,38 +159,19 @@ def claude_environ(home: Path) -> dict[str, str]:
 
 
 @contextmanager
-def claude_scratch() -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
-    """Make a temp folder for one Claude run. Yield the descriptor that keeps it and the variables that give it to the
-    run, and remove it once this context and the run that got the descriptor have both ended.
+def claude_scratch() -> Iterator[dict[str, str]]:
+    """Make a temp folder for one Claude run, yield the variables that give it to the run, and then remove it.
 
-    Only the user can open the folder. Another run's sandbox lets it write only its own folder. TMP_KEEPER holds
-    the folder, so it also goes when this process or the run ends without cleanup, and it stays while the run goes on
-    after this process ends. A folder that cannot be removed in full stays, and does not fail a finished run.
+    Only the user can open the folder. Another run's sandbox lets it write only its own folder. A folder that cannot
+    be removed in full stays, and does not fail a finished run. A launcher that is killed also leaves its folder.
     Claude Code makes its own folder, claude-<uid>, in the run's folder, and the sandbox lets the run's commands write
     there. Those commands see CLAUDE_TMPDIR set to their TMPDIR, and the open-source sandbox runtime takes TMPDIR from
     CLAUDE_TMPDIR, so CLAUDE_TMPDIR names claude-<uid> too.
     """
-    keeper = subprocess.Popen([sys.executable, "-I", "-c", TMP_KEEPER, RUN_TMP_ROOT], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True, cwd="/", start_new_session=True)
-    try:
-        with keeper.stdout:
-            folder = keeper.stdout.readline().strip()
-        if not folder:
-            raise OSError(f"cannot make a temp folder in {RUN_TMP_ROOT}")
+    with TemporaryDirectory(prefix="ak-", dir=RUN_TMP_ROOT, ignore_cleanup_errors=True) as folder:
         folder = os.path.realpath(folder)
-        variables = {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder,
-                     "CLAUDE_TMPDIR": os.path.join(folder, f"claude-{os.getuid()}")}
-        yield (keeper.stdin.fileno(),), variables
-    finally:
-        keeper.stdin.close()
-        keeper.wait()
-
-
-@contextmanager
-def claude_tmp() -> Iterator[dict[str, str]]:
-    """Yield only the variables of claude_scratch(), for a process that holds the folder itself and starts no run."""
-    with claude_scratch() as (_, variables):
-        yield variables
+        yield {"TMPDIR": folder, "CLAUDE_CODE_TMPDIR": folder,
+               "CLAUDE_TMPDIR": os.path.join(folder, f"claude-{os.getuid()}")}
 
 
 @dataclass(frozen=True)
@@ -211,8 +183,7 @@ class Engine:
     ready: Callable[..., Path]  # returns the worker home or raises HomeNotReady
     slot: Callable[[], AbstractContextManager[tuple[int, ...]]]  # descriptors that hold a run slot
     queued: bool  # a launch can wait for its slot, so work() with no recheck reads the issue again after the wait
-    # (descriptors that keep it, variables) of a run's own temp folder
-    scratch: Callable[[], AbstractContextManager[tuple[tuple[int, ...], dict[str, str]]]]
+    scratch: Callable[[], AbstractContextManager[dict[str, str]]]  # the variables of a run's own temp folder
     # (run folder, checkout): raises HomeNotReady when the run must not start there. For Claude, git in either names a
     # credential store that the home lets the run read: the coordinator fetches in the checkout. For Codex, the home
     # of the run slot that the caller holds lets Codex load a .codex/config.toml that keeps the run from the permission
@@ -237,7 +208,7 @@ ENGINES = {
                      claude_home.require_ready_home, claude_home.slot, True, claude_scratch,
                      claude_home.require_denied_stores, claude_cmd, json=True),
     "codex": Engine("codex", "codex exec", codex_home.environ, "$pstack:poteto-mode\n\n",
-                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext(((), {})),
+                    codex_home.require_ready_home, lambda: nullcontext(()), False, lambda: nullcontext({}),
                     codex_folder_ready, codex_cmd, json=False),
 }
 
@@ -287,41 +258,21 @@ def claude_report(path: Path) -> list[dict]:
     return results
 
 
-def worker_report(texts: list[str], picks: Iterable[int]) -> str:
-    """The report texts at picks. Several results get headings that number them among all results."""
-    if len(texts) == 1:
-        return texts[0]
-    return "\n\n".join(f"### Result {i + 1} of {len(texts)}\n\n{texts[i].strip()}" for i in picks)
+def claude_result(raw: Path, result: Path, seconds: float) -> str:
+    """Save every result text of Claude's run, in order, as the worker report. Several results get numbered headings.
 
-
-def pr_body(head: str, texts: list[str], saved: str) -> str:
-    """head and then the worker report, within GitHub's PR body limit.
-
-    Show every result if they fit. Otherwise show the longest result and the last one, cut at the limit if
-    they still do not fit, and add a note that `saved` holds the whole report.
-    """
-    report = worker_report(texts, range(len(texts)))
-    if len(head + report) <= PR_BODY_MAX:
-        return head + report
-    longest = max(range(len(texts)), key=lambda i: len(texts[i].strip()))
-    report = worker_report(texts, sorted({longest, len(texts) - 1}))
-    note = f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's {saved} holds the whole report.)"
-    return head + report[:PR_BODY_MAX - len(head + note)] + note
-
-
-def claude_result(raw: Path, result: Path, seconds: float) -> tuple[list[str], str]:
-    """Save every result text of Claude's run, in order, as the worker report.
-
-    Return the result texts and the PR's usage line. Each result's duration_ms, num_turns and usage cover
-    only its own part of the run. modelUsage, total_cost_usd and subagent_stats cover the whole session,
-    so the line takes those from the last result, adds up the turns, and takes the run's wall time.
+    Return the PR's usage line. Each result's duration_ms, num_turns and usage cover only its own part of the run.
+    modelUsage, total_cost_usd and subagent_stats cover the whole session, so the line takes those from the last
+    result, adds up the turns, and takes the run's wall time.
     """
     try:
         results = claude_report(raw)
     except ValueError as exc:
         raise ValueError(f"{exc}, see {raw}") from exc
     texts = [r["result"] for r in results]
-    result.write_text(worker_report(texts, range(len(texts))), encoding="utf-8")
+    report = texts[0] if len(texts) == 1 else "\n\n".join(
+        f"### Result {i} of {len(texts)}\n\n{text.strip()}" for i, text in enumerate(texts, 1))
+    result.write_text(report, encoding="utf-8")
     last = results[-1]
     models = list((last.get("modelUsage") or {}).values())
     cached = sum(m.get("cacheReadInputTokens", 0) for m in models)
@@ -331,9 +282,8 @@ def claude_result(raw: Path, result: Path, seconds: float) -> tuple[list[str], s
     if len(results) > 1:
         turns += f" in {len(results)} results"
     agents = (last.get("subagent_stats") or {}).get("spawned", 0)
-    usage = (f"Worker usage: {seconds / 60:.1f} min, {turns}, {read:,} input tokens ({cached:,} cache reads), "
-             f"{written:,} output tokens, ${last.get('total_cost_usd', 0):.2f} estimated cost, {agents} subagents.")
-    return texts, usage
+    return (f"Worker usage: {seconds / 60:.1f} min, {turns}, {read:,} input tokens ({cached:,} cache reads), "
+            f"{written:,} output tokens, ${last.get('total_cost_usd', 0):.2f} estimated cost, {agents} subagents.")
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -354,7 +304,7 @@ def worker_env(gh_config: str | Path, engine: str, home: Path | None = None) -> 
 @contextmanager
 def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ...], dict[str, str]]]:
     """Wait for a run slot. Yield the descriptors to pass to the run and the run's environment, with a temp folder of
-    the run's own. The descriptors keep the slot and the folder while the run goes on after this process ends.
+    the run's own. The descriptors keep the slot while the run goes on after this process ends.
 
     The home can change during the wait, so the slot checks it after the wait. A folder check during the slot reads
     that home (SLOT_HOMES). At the end the slot is freed before the temp folder goes: other hubs share the slots, and a
@@ -365,10 +315,10 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
         with spec.slot() as fds:
             home = spec.ready()
             env = worker_env(gh_config, engine, home)
-            kept, variables = tmp.enter_context(spec.scratch())
+            variables = tmp.enter_context(spec.scratch())
             held = SLOT_HOMES.set(SLOT_HOMES.get() | {engine: home})
             try:
-                yield fds + kept, env | variables
+                yield fds, env | variables
             finally:
                 SLOT_HOMES.reset(held)
 
@@ -721,7 +671,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if done.returncode != 0:
         return f"#{n}: {engine} exited {done.returncode}, see {log}"
     if spec.json:
-        texts, usage = claude_result(raw, result, seconds)
+        usage = claude_result(raw, result, seconds)
     else:
         usage = f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}."
 
@@ -742,15 +692,15 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     if allowed:
         _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
     run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
-    head = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n"
-    create = ["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"]]
-    if spec.json:
-        # A body at GitHub's character limit can pass the size limit of one command-line argument.
-        body = pr_body(head, texts, f"logs/{result.name}")
-        pr = run([*create, "--body-file", "-"], input=body, cwd=wt, check=True).stdout.strip()
-    else:
-        report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
-        pr = run([*create, "--body", head + report], cwd=wt, check=True).stdout.strip()
+    report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
+    body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
+    if len(body) > PR_BODY_MAX:
+        note = (f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/{result.name} holds the whole "
+                "report.)")
+        body = body[:PR_BODY_MAX - len(note)] + note
+    # A body at GitHub's character limit can pass the size limit of one command-line argument.
+    pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body-file", "-"],
+             input=body, cwd=wt, check=True).stdout.strip()
     return f"#{n}: {pr}"
 
 
