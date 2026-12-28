@@ -140,7 +140,7 @@ def daily(hub):
     # which must not run with the owner's credentials.
     kit_map = None
     if usable:
-        kit_map = step([sys.executable, str(workers / "kit_map.py")], hub)
+        kit_map = step([sys.executable, str(workers / "kit_map.py"), "--all"], hub)
     else:
         errors.append("Skipped the kit map because the kit checkout could not be used.")
     lines = [f"# Production run {day}", "", "## Kit map", "", (kit_map or "Unavailable.").rstrip("\n"), "",

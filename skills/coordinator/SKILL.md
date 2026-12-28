@@ -21,6 +21,7 @@ The coordinator changes a repo itself only in these cases:
 - The kit's own steps need it: the first setup PR of a repo, or a merge conflict on a worker's branch.
 
 Before such a change, tell the owner which case applies.
+A PR that the session makes has the line `Made by the session: <reason>` in its body. The reason names the case.
 When no worker can run, tell the owner what blocks it. Do not make the change instead.
 
 | Current step | Reference |
