@@ -1,13 +1,15 @@
 """Exercise how head checks and commit statuses decide whether a PR waits, gets a fix or gets a review."""
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
 import autopilot as ap
 from autopilot_ci import CiDidNotRun
 from new_hub import FIX_LABELS
-from test_autopilot import BASE, REPO, URL, check, labels, ready_worker_home, runner_hubs, world
+from test_autopilot import (BASE, CHECKS_PENDING, HEAD, REPO, REQUIRED, URL, check, labels, ready_worker_home,
+                            runner_hubs, two_ticks, world)
 
 # The annotation on every job GitHub refused to start from 2026-12-08 23:31 UTC.
 NOT_STARTED = ("The job was not started because recent account payments have failed or your spending limit "
@@ -20,6 +22,31 @@ def test_stale_ci_alone_cannot_start_review(world, capsys):
     assert world.dry() == 0
     assert "pr#20\twait" in capsys.readouterr().out
     assert not world.prompts
+
+
+@pytest.mark.parametrize("step", ["review", "merge"])
+@pytest.mark.parametrize(("checks", "result"), [
+    ([check()], ""), ([check(), check(name=REQUIRED, status="in_progress", conclusion=None)], ""),
+    ([check(name=REQUIRED), check(status="in_progress", conclusion=None)], ""),
+    ([check(), check(name=REQUIRED, conclusion="skipped")], "; it finished with skipped"),
+    ([check(name=REQUIRED), check(name=REQUIRED, conclusion="neutral")], "; it finished with neutral"),
+], ids=["not-reported", "running", "other-check-running", "skipped", "one-run-neutral"])
+def test_no_review_or_merge_starts_until_the_required_check_succeeded(world, step, checks, result):
+    """#175: only a second review waited for the required check, so a first review could start without it. Two ticks.
+    For the merge, the first tick's review approves the head, and then its checks run again."""
+    started = []
+
+    def start(job, scratch):
+        started.append(job.action)
+        (scratch / "approval").write_text(HEAD)  # what the review step reports to the queue
+        world.checks = checks
+        return SimpleNamespace(poll=lambda: 0)
+    if step == "review":
+        world.checks = checks
+    two_ticks(world, start)
+    assert started == ["review"] * (step == "merge")
+    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"][-1] == [
+        "wait", f"{CHECKS_PENDING}{result}, merge state CLEAN"]
 
 
 @pytest.mark.parametrize(("state", "action"), [("PENDING", "wait"), ("FAILURE", "fix")])

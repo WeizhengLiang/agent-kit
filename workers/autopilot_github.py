@@ -11,7 +11,7 @@ import run_workers as launcher
 
 
 ISSUE_FIELDS = "number,title,body,state,labels,url"
-PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,baseRefOid,"
+PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
 # A read that fails with one of these errors runs again after each of these waits, in seconds.

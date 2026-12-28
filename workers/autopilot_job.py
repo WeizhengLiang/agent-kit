@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autopilot_ci import CiSteps, ci_state
+from autopilot_ci import CiSteps
 from autopilot_fix import FixSteps
 from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
-from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
+from autopilot_merge import MERGE_WAIT_S, MergeStep
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
 import review_grade
@@ -50,8 +49,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     merge_wait: float = MERGE_WAIT_S
     required_check: str = ""  # hub.toml's; the queue sets it for PRs
     approved: str = ""  # the approved head. Its approval covers a later head that adds only main's content.
-    rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
-    main: str = ""  # main's tip, read from origin before the job prepared its checkout. It must stay there.
+    main: str = ""  # main's tip in the job's clone
     kept: str = ""  # the file that the review row named, which the review fills with a valid verdict
 
     @property
@@ -85,7 +83,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         self.record("failure", f"{step} failed, so review_grade.py cannot grade this review: {detail(exc)}",
                     self.named(evidence))
 
-    def live(self, *, escalating=False, check_revisions=True, check_main=True, first=False):
+    def live(self, *, escalating=False, check_revisions=True):
         n = self.issue["number"]
         issue = gh(self.repo, "issue", "view", str(n), "--repo", self.remote, "--json", ISSUE_FIELDS)
         if issue["state"] != "OPEN" or "autopilot" not in tags(issue) or (
@@ -98,25 +96,12 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 raise Stale("PR comes from a fork")
             fields = ("state", "headRefName", "baseRefName", "isDraft", "closingIssuesReferences")
             if check_revisions:
-                # Once the job read main's tip, origin tells whether main moved. GitHub can show an old base for
-                # hours, and then show main's tip although main stayed put. The job's first check still compares the
-                # base with the queue's read, as GitHub can show a move of main from before the job read its tip.
-                fields += ("headRefOid", "baseRefOid") if first or not self.main else ("headRefOid",)
+                fields += ("headRefOid",)
             for key in fields:
                 if current[key] != self.pr[key]:
                     raise Stale(f"PR {key} changed")
-            if check_revisions and check_main and self.main and (tip := self.origin_main()) != self.main:
-                raise Stale(f"main moved from {self.main} to {tip}")
             if "needs-owner" in tags(current) and not escalating:
                 raise Stale("PR has needs-owner")
-            if self.rereview and self.action == "review" and check_revisions:
-                # A head that an approval did not cover is reviewed only once its required check passed. The checks
-                # can start again before the review, which calls live() once it has a reviewer slot.
-                checks = self.head_checks(current)
-                if ci_state(checks)[0] != "review" or not succeeded(checks, self.required_check):
-                    raise Stale(f"the next poll reviews {current['headRefOid']} once its checks pass, "
-                                f"{self.required_check} included")
-                self.checks = checks
             return issue, current
         prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--state", "open",
                  "--limit", LIST_LIMIT, "--json", "closingIssuesReferences")
@@ -137,31 +122,18 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         run(["gh", "pr", "edit", str(n), "--repo", self.remote, "--remove-label", name], cwd=self.repo)
         self.record("unlabel", f"pr#{n} {name}")
 
-    def origin_main(self):
-        """Read main's tip from origin. If that runs out of time, the next poll reads it again."""
-        try:
-            return self.branch_tip("main")
-        except subprocess.TimeoutExpired as exc:
-            raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
-
     def checkout(self, wt):
-        """Check out the PR head in a clone of main. Main must still be at the tip that the job read before it
-        prepared the checkout: a move of main, such as one that makes the PR conflict, can change the action."""
+        """Check out the PR head in a clone of main, whose main the job uses even if origin's moves later."""
         branch = self.pr["headRefName"]
         clone_main(self.repo, wt, (self.reviewer, self.engine))
         run(["git", "fetch", "--quiet", "origin", f"refs/pull/{self.pr['number']}/head"], cwd=wt)
-        head, main = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
+        head, self.main = run(["git", "rev-parse", "FETCH_HEAD", "main"], cwd=wt).stdout.splitlines()
         if head != self.pr["headRefOid"]:
             raise Stale("branch moved before checkout")
-        if main != self.main:
-            raise Stale(f"main moved from {self.main} to {main} before checkout")
-        # GitHub can show an old base for hours after main moved, as for a conflicting PR. Ask origin.
-        if (tip := self.origin_main()) != main:
-            raise Stale(f"main moved from {main} to {tip} during checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
 
-    def escalate(self, rounds, *, check_main=True):
-        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS, check_main=check_main)
+    def escalate(self, rounds):
+        issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS)
         if rounds[-1] not in tags(pr):
             raise Stale(f"{rounds[-1]} label changed")
         if "needs-owner" not in tags(pr):
@@ -170,8 +142,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             self.label("issue", "needs-owner")
 
     def record_attempt(self, rounds):
-        # The label's checks of the worker homes can take minutes, so they run before the PR and main's tip are read
-        # again. A move of main until the fix round has its label stops the round, as it can make the PR conflict.
+        # The label's checks of the worker homes can take minutes, so they run before the PR is read again.
         require_homes(self.engine, self.reviewer)
         # Invalid verdicts accrue to the PR even if a revision moved during review.
         _, current = self.live(check_revisions=rounds == FIX_LABELS)
@@ -200,12 +171,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if self.action == "needs-owner":
             self.escalate(INVALID_REVIEW_LABELS if INVALID_REVIEW_LABELS[-1] in tags(self.pr) else FIX_LABELS)
             return
-        if self.action in {"update", "fix", "review", "merge"}:
-            # Read main's tip before the first check of the PR, which reads it again. A move of main, such as one that
-            # makes the PR conflict, can change the action that the queue chose, so it stops the job until a fix round
-            # takes its label.
-            self.main = self.origin_main()
-        self.live(first=True)
+        self.live()
         if self.action == "launch":
             self.launch()
             return
@@ -225,8 +191,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             return
         if self.action == "review":
             verdict = self.review(wt, scratch)
-            self.rereview = False
-            if verdict["verdict"] == "approve":  # the merge step revalidates, allowing for main moving
+            if verdict["verdict"] == "approve":  # the merge step revalidates
                 self.approved = self.pr["headRefOid"]
                 self.merge(wt)
                 return
@@ -250,10 +215,6 @@ def worker(job, scratch):
         job.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
         return 1
     finally:
-        if job.approved:  # the queue keeps it for the PR's next item
+        if job.pr:  # the queue keeps the approval, or "" for none, for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
-        # Last, as the queue reads the PR's state only from an item that wrote it. "1" if the PR's next review waits
-        # for its required check.
-        if job.pr:
-            (scratch / "rereview").write_text(str(int(job.rereview)), encoding="utf-8")
     return 0

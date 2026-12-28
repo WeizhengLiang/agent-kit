@@ -185,10 +185,10 @@ def codex_review_cmd(instruction, result):
 def main_lens(wt, invalid):
     """The lens with checks on the review clone's main, or None to review as without a lens.
 
-    The reviewed head cannot change the lens that reviews it: the clone's main is main's tip, which autopilot's checkout
-    verified. An invalid lens does not stop the review, which runs without it: invalid(why) reports it. A Git failure
-    does stop it: git cat-file fails alike for a missing path and an unreadable object, so only an empty ls-tree means
-    that main has no lens.
+    The reviewed head cannot change the lens that reviews it: the clone's main comes from origin's main, never from the
+    PR. An invalid lens does not stop the review, which runs without it: invalid(why) reports it. A Git failure does
+    stop it: git cat-file fails alike for a missing path and an unreadable object, so only an empty ls-tree means that
+    main has no lens.
     """
     listed = run(["git", "ls-tree", "main", "--", review_lens.PATH], cwd=wt).stdout
     if not listed:  # main has no lens. An empty one is invalid: the parser reports its missing sections.
