@@ -11,6 +11,7 @@
    A fix round frees its slot when the engine exits, before it stages, commits and pushes.
    Restrict kit runs to the kit-owner hub because autopilot can launch workers and merge PRs.
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
+   When the issue also has the `pstack` label, its worker and each fix round start in pstack's poteto-mode. The [issues reference](issues.md) says when to suggest that label.
    Preview the queue and read the reasons for skipped issues before dispatch.
    An open autopilot PR keeps its issue's Allowed paths from new launches, also while it waits or is paused.
    Open PRs whose issues' Allowed paths overlap, or that close the same issue, take their steps one at a time.
