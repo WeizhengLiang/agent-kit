@@ -458,7 +458,7 @@ def test_queued_launch_rechecks_the_issue_before_it_creates_a_worktree(claude_wo
             os.close(held.pop())
     monkeypatch.setattr(setup_claude_home, "sleep", owner_acts_while_the_launch_waits)
     claude_world.execute()
-    reason = {"paused": "paused or edited", "edited": "body changed while this launch waited for a run slot"}[change]
+    reason = {"paused": "paused or edited", "edited": "body changed after this launch read it"}[change]
     assert any(r[2] == "skip" and reason in r[3] for r in claude_world.rows())
     if change == "paused":
         assert not claude_world.has("git", "worktree", "add") and not claude_world.prompts

@@ -141,10 +141,42 @@ def test_clone_main_clones_the_origin_url_that_it_gets_or_reads(monkeypatch, tmp
                                                                        folder_ready=ready.append))
     repo, wt = tmp_path / "project", tmp_path / "worktree"
     autopilot_job.clone_main(repo, wt, ("codex", "codex"), **({} if origin is None else {"origin": origin}))
-    clone = ["git", "clone", "--quiet", "--no-checkout", "--reference-if-able", repo, "--single-branch", "--branch",
-             "main", "--", origin or "https://github.com/octo/project.git", str(wt)]
+    clone = ["git", "clone", "--quiet", "--no-checkout", "--no-tags", "--reference-if-able", repo, "--single-branch",
+             "--branch", "main", "--", origin or "https://github.com/octo/project.git", str(wt)]
     assert calls == [*([(["git", "remote", "get-url", "origin"], repo)] if origin is None else []), (clone, repo)]
     assert ready == [wt]
+
+
+@pytest.mark.parametrize("tagged", ["older main", "PR head"])
+def test_a_tag_named_main_in_the_origin_does_not_change_main_in_the_clone(monkeypatch, tmp_path, tagged):
+    """Review of PR #182: Git prefers a tag over a branch of the same name. The clone would take a tag on main's
+    history, and the fetch of the PR head one on the PR's commit."""
+    origin, wt = tmp_path / "origin", tmp_path / "worktree"
+
+    def git(*args):
+        return REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=origin, check=True,
+                        capture_output=True, text=True).stdout.strip()
+
+    def commit(message):
+        git("commit", "-q", "--allow-empty", "-m", message)
+        return git("rev-parse", "HEAD")
+    origin.mkdir()
+    git("init", "-q", "-b", "main")
+    older, main = commit("older"), commit("main")
+    git("checkout", "-q", "-b", "topic")
+    head = commit("PR")
+    git("update-ref", "refs/pull/20/head", head)
+    git("checkout", "-q", "main")
+    git("tag", "main", older if tagged == "older main" else head)
+    git("remote", "add", "origin", str(origin))  # the checkout, whose main and tag the clone must not take either
+    monkeypatch.setitem(launcher.ENGINES, "codex", dataclasses.replace(launcher.ENGINES["codex"],
+                                                                       folder_ready=lambda *folders: None))
+    job = autopilot_job.Job(str(origin), REPO, URL, "codex", "", {}, "review", engine="codex",
+                            pr={"number": 20, "headRefName": "topic", "headRefOid": head})
+    job.checkout(wt)
+    assert job.main == main
+    assert REAL_RUN(["git", "rev-parse", "main", "HEAD"], cwd=wt, check=True, capture_output=True,
+                    text=True).stdout.split() == [main, head]
 
 
 def test_a_missing_claude_home_stops_the_eval_at_its_first_clone_without_a_report(product, capsys, tmp_path):

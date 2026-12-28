@@ -21,13 +21,14 @@ def clone_main(repo, wt, engines, git=("git",), *, origin=None):
     A private clone gives the reviewer a local main at main's tip, independent of the owner's checkout and any worktree
     already using the reviewed branch. A later fetch reads the clone's settings while main is checked out, so an
     includeIf "onbranch:main" can name a store that the review's and the fix's checks, on the reviewed branch, do not
-    see. So each engine checks the clone now. git is the command that runs Git: review_eval.py's turns hooks off.
+    see. So each engine checks the clone now. The clone and its later fetches take no tags: Git prefers a tag named main
+    over the branch. git is the command that runs Git: review_eval.py's turns hooks off.
     origin is origin's URL, which review_eval.py reads and checks once for all its clones. Without it, clone_main reads
     the URL in repo.
     """
     if origin is None:
         origin = run([*git, "remote", "get-url", "origin"], cwd=repo).stdout.strip()
-    run([*git, "clone", "--quiet", "--no-checkout", "--reference-if-able", repo,
+    run([*git, "clone", "--quiet", "--no-checkout", "--no-tags", "--reference-if-able", repo,
          "--single-branch", "--branch", "main", "--", origin, str(wt)], cwd=repo)
     for engine in dict.fromkeys(engines):
         launcher.ENGINES[engine].folder_ready(wt)
