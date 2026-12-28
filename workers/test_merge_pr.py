@@ -52,12 +52,12 @@ def exercise(monkeypatch, runner_hubs):
 
         def gh(cmd, **kwargs):
             if cmd[0] != "gh":
-                if origin is not None and {"fetch", "ls-remote"} & set(cmd):
-                    cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
-                elif "ls-remote" in cmd:
+                if "ls-remote" in cmd and (main or origin is None):
                     assert cmd[-2:] == ["origin", f"refs/heads/{base}"]
                     assert Path(kwargs["cwd"]) == merge_pr.owned_repo(REPO)[1]
                     return subprocess.CompletedProcess(cmd, 0, stdout=f"{main}\trefs/heads/{base}\n")
+                if origin is not None and {"fetch", "ls-remote"} & set(cmd):
+                    cmd = [str(origin) if arg == "origin" else arg for arg in cmd]
                 if merge_renames and "merge-tree" in cmd:
                     # Like Git 2.43, whose merge-tree detects renames whatever the caller configures.
                     at = cmd.index("merge-tree")
@@ -319,9 +319,10 @@ def test_expect_head_reads_the_tip_of_the_prs_base_branch(exercise, runner_hubs,
     assert result == 0 and merges == [0], capsys.readouterr().err
 
 
-def test_expect_head_compares_in_the_given_clone_when_the_checkout_is_shallow(exercise, runner_hubs, tmp_path):
+def test_expect_head_never_compares_in_a_shallow_checkout(exercise, runner_hubs, tmp_path, capsys):
     """Review of PR #181: a shallow checkout can hide that a head contains main. Then the head's base looks older than
-    main's lib.py edit, and the head's revert of that edit looks like a file that the head left alone."""
+    main's lib.py edit, and the head's revert of that edit looks like a file that the head left alone. So the CLI
+    refuses to compare there, and autopilot gives a full clone."""
     project = runner_hubs[1] / "project"
     commits = make_history(project)
     clone = tmp_path / "clone"
@@ -329,6 +330,9 @@ def test_expect_head_compares_in_the_given_clone_when_the_checkout_is_shallow(ex
     (project / ".git" / "shallow").write_text(commits["side"] + "\n")
     reviewed, head, main = commits["reviewed"], commits["side-drops-main"], commits["main"]
     assert merge_pr.unreviewed_files(project, reviewed, head, main, lambda: 30) == []
+    result, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed, main=main)
+    assert result == 1 and merges == []
+    assert f"{project} is shallow" in capsys.readouterr().err
     caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=reviewed, main=main,
                                  refusal=True, history=clone)
     assert type(caught) is merge_pr.Unreviewed and merges == []
@@ -394,6 +398,17 @@ def test_reviewed_commit_that_origin_lost_leaves_the_head_unreviewed(origin, exe
                                  origin=path, refusal=True)
     assert type(caught) is merge_pr.Unreviewed and merges == []
     assert OTHER in str(caught) and head in str(caught)
+
+
+def test_failed_fetch_for_the_comparison_is_not_a_verdict_on_the_head(origin, exercise, tmp_path):
+    """Review of PR #181: Git could not reach origin for the commits to compare. A later try can, so the error must not
+    be Unreviewed, which drops an approval."""
+    _, commits = origin
+    head = commits["update"]
+    caught, merges, _ = exercise(Poll([run_info(sha=head)], head=head), expect_head=commits["reviewed"],
+                                 main=commits["main"], origin=tmp_path / "unreachable", refusal=True)
+    assert type(caught) is RuntimeError and merges == []
+    assert "cannot compare" in str(caught) and "unreachable" in str(caught)
 
 
 def test_comparison_that_outlasts_the_wait_is_a_timeout(origin, exercise, monkeypatch):

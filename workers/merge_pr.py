@@ -25,7 +25,7 @@ class Moved(RuntimeError):
 
 class Unreviewed(RuntimeError):
     """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base,
-    or cannot be compared with the reviewed head."""
+    or origin lost the reviewed head."""
 
 
 class RulesRefused(RuntimeError):
@@ -149,8 +149,8 @@ def shown(path: bytes) -> str:
 def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
              *, checkout: Path, history: Path | None = None, run_gh=None, expect_head: str | None = None,
              expect_base: str | None = None, rules_if_present: Path | None = None) -> None:
-    """Merge pr. history is a full clone to compare heads in, as a shallow checkout can hide that a head has main.
-    expect_base is the only base branch to compare with and merge into."""
+    """Merge pr. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
+    compare with and merge into."""
     deadline = monotonic() + timeout
     if run_gh is None:
         run_gh = subprocess.run
@@ -180,13 +180,21 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
                                 stdout=subprocess.PIPE, text=True, timeout=remaining()).stdout
         # Git also lists longer names that end in ref.
         tip = {name: sha for sha, name in map(str.split, listed.splitlines())}[ref]
+        # A shallow history can hide that the head has main, and so that the head reverts a change of main's.
+        history = history or checkout
+        if subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=history, check=True, text=True,
+                          stdout=subprocess.PIPE, timeout=remaining()).stdout.strip() != "false":
+            raise RuntimeError(f"cannot compare reviewed head {expect_head} with {head}: {history} is shallow; "
+                               "run git fetch --unshallow there")
         try:
-            extra = unreviewed_files(history or checkout, expect_head, head, tip, remaining)
+            extra = unreviewed_files(history, expect_head, head, tip, remaining)
         except RuntimeError as exc:
             if isinstance(exc.__cause__, TimeoutError):
                 raise TimeoutError(str(exc)) from exc
-            # Also a failed comparison: for example, a force push removed the reviewed commit.
-            raise Unreviewed(str(exc)) from exc
+            # Origin lost the reviewed commit, say after a force push. Any other failure says nothing about the head.
+            if f"not our ref {expect_head}" in str(getattr(exc.__cause__, "stderr", "")):
+                raise Unreviewed(str(exc)) from exc
+            raise
         if extra:
             raise Unreviewed(f"head moved from reviewed {expect_head} to {head} with changes beyond "
                              f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")

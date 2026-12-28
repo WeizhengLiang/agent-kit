@@ -123,8 +123,7 @@ class World:
         return pull
 
     def unreviewed_files(self, checkout, reviewed, head, tip, remaining):
-        # The job's own clone has main's whole history. The owner's checkout can be shallow.
-        assert checkout != self.repo and (checkout / ".git").is_dir()
+        assert checkout != self.repo and (checkout / ".git").is_dir()  # the job's own clone
         self.compared.append((reviewed, head, tip))
         self.main_tip()
         if self.mains.index(tip) < self.mains.index(self.merged.get(head, BASE)):
@@ -220,6 +219,8 @@ class World:
             elif cmd[1] == "ls-tree":
                 assert cmd[-1] == "rules.toml"
                 out = "rules.toml\n" if self.rules_revisions.intersection(cmd) else ""
+            elif cmd[1:] == ["rev-parse", "--is-shallow-repository"]:
+                out = str(Path(kw["cwd"]) == self.repo).lower()  # the owner's checkout can be shallow
             elif cmd[1] == "rev-parse":
                 refs = [v for v in cmd[2:] if not v.startswith("-")]
                 def resolve(ref):

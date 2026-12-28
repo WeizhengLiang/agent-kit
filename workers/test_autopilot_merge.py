@@ -641,6 +641,30 @@ def test_comparison_timeout_after_an_update_keeps_the_approval(world, monkeypatc
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
 
 
+@pytest.mark.parametrize("lost", [False, True], ids=["origin-unreachable", "reviewed-commit-lost"])
+def test_failed_comparison_drops_the_approval_only_if_origin_lost_the_reviewed_commit(world, monkeypatch, lost):
+    """Review of PR #181: Git could not fetch the commits to compare after the step updated the branch. A short network
+    failure is a failure of the step, and the next poll merges with the kept approval. Without the reviewed commit,
+    nothing can show that the approval covers the update."""
+    pull = world.prs[0]
+    behind_after_review(world)
+    stderr = f"remote error: upload-pack: not our ref {HEAD}" if lost else "Could not resolve host: github.com"
+    failed = []
+    def compare(checkout, reviewed, head, tip, remaining):
+        if not failed:
+            failed.append((reviewed, head))
+            raise RuntimeError(f"cannot compare reviewed head {reviewed} with {head}: {stderr}") from (
+                subprocess.CalledProcessError(128, ["git", "fetch"], b"", stderr))
+        return world.unreviewed_files(checkout, reviewed, head, tip, remaining)
+    monkeypatch.setattr(merge_pr, "unreviewed_files", compare)
+    assert world.execute() == 0
+    rows = [r for r in world.rows() if r[1] == "pr#20"]
+    assert failed == [(HEAD, COMMIT)] and stderr in rows[3][3]
+    assert [r[2] for r in rows] == ["review", "updated", "wait", *(
+        ["skip", "review", "wait", "merge"] if lost else ["failure", "merge", "wait", "merge"])]
+    assert len(world.prompts) == 1 + lost and pull["state"] == "MERGED" and pull["headRefOid"] == COMMIT
+
+
 @pytest.mark.parametrize(("read", "clock"), [("comparison", 0), ("end of the wait", 60), ("next poll", 400)])
 def test_timeout_reading_mains_tip_keeps_the_approval(world, monkeypatch, read, clock):
     """Main moved after the review, and the checks on the update of the approved head outlast the merge wait. Reading
