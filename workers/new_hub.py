@@ -100,6 +100,26 @@ def links_to(link, source):
     return link.is_symlink() and link.exists() and link.samefile(source)
 
 
+def codex_items(hub):
+    """What a Codex session loads in the hub: each path, with the target of its link or the text of its file."""
+    # A session that can edit the kit scripts must not run its edits outside the sandbox without a question.
+    read = "prompt" if KIT.is_relative_to(hub) else "allow"
+    rules = (KIT / "templates/hub/agent-kit.rules").read_text(encoding="utf-8").format(
+        kit=json.dumps(str(KIT), ensure_ascii=False)[1:-1], read=read)
+    return {hub / "AGENTS.md": Path("CLAUDE.md"),
+            **{hub / ".agents/skills" / source.name: source for source in skills()},
+            hub / ".codex/rules/agent-kit.rules": rules}
+
+
+def codex_problem(path, wanted):
+    """Return None for the item that the installer adds. Otherwise say whether it is missing or different."""
+    if not os.path.lexists(path):
+        return "missing"
+    same = (links_to(path, path.parent / wanted) if isinstance(wanted, Path)
+            else path.is_file() and path.read_bytes() == wanted.encode())
+    return None if same else "different"
+
+
 def install_user_skills():
     link = user_skill_link()
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +143,8 @@ def validate_config(config):
     names = set()
     for repo, check in repos.items():
         name = repo_name(repo).lower()
-        if name in names or name in {".git", ".claude", "claude.md", "hub.toml", "hubs.toml", "notes"}:
+        if name in names or name in {".git", ".claude", ".agents", ".codex", "claude.md", "agents.md", "hub.toml",
+                                     "hubs.toml", "notes"}:
             raise ValueError(f"repo name {name!r} conflicts with the hub layout")
         if not isinstance(check, str) or not check.strip() or check.splitlines() != [check]:
             raise ValueError(f"invalid required check for {repo}")
@@ -480,6 +501,13 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
             with path.open("x", encoding="utf-8") as out:
                 out.write(content)
 
+    def link_missing(link, source):
+        if not os.path.lexists(link):
+            prepare_parent(link)
+            print(f"link {link} -> {source}")
+            if not dry:
+                link.symlink_to(source)
+
     # Keep the intended clones on disk so a removed checkout still fails --check.
     if not existing:
         lines = [f'kit = {json.dumps(str(KIT), ensure_ascii=False)}',
@@ -521,12 +549,15 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
     skill_dir = hub / ".claude/skills"
     for source in skills():
-        link = skill_dir / source.name
-        if not os.path.lexists(link):
-            prepare_parent(link)
-            print(f"link {link} -> {source}")
-            if not dry:
-                link.symlink_to(source, target_is_directory=True)
+        link_missing(skill_dir / source.name, source)
+    for path, wanted in codex_items(hub).items():
+        if codex_problem(path, wanted) == "different":
+            # /new-project hides this command's stdout.
+            print(f"keep {path}: it differs from the kit's version", file=sys.stderr)
+        elif isinstance(wanted, Path):
+            link_missing(path, wanted)
+        else:
+            write_missing(path, wanted)
 
     if adopt:
         for link in skill_dir.glob("coord-*"):
@@ -743,6 +774,23 @@ def check_claude_pstack(hub):
         print(f"WARN Claude Code: could not check pstack: {detail(exc)}")
 
 
+def check_codex_items(hub):
+    """Warn when a Codex session here would miss its guide, a skill or its command rules. The warning is no setup
+    item, so it changes no exit status."""
+    found = {"missing": [], "different": []}
+    try:
+        for path, wanted in codex_items(hub).items():
+            if problem := codex_problem(path, wanted):
+                found[problem].append(path.relative_to(hub).as_posix())
+    except ERRORS as exc:
+        print(f"WARN Codex in this hub: could not check its files: {detail(exc)}")
+        return
+    if any(found.values()):
+        problems = "; ".join(f"{problem}: {', '.join(paths)}" for problem, paths in found.items() if paths)
+        print(f"WARN Codex in this hub: {problems}. Run new_hub.py with --adopt to add a missing item. "
+              "It keeps a different one, so remove that one first to replace it")
+
+
 def has_codex_home():
     """A bad worker_codex_home setting counts as present, so the readiness check reports it."""
     try:
@@ -831,6 +879,7 @@ def check_hub(hub, create_labels):
     with report.item("CLAUDE.md"):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")
+    check_codex_items(hub)
     for repo, missing in sorted(report.needs_setup.items()):
         print_setup_steps(hub, repo, repos[repo], missing, repo in public)
     return int(report.failed)

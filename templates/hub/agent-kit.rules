@@ -1,0 +1,20 @@
+# Command rules for a Codex session in this hub. The kit's workers/new_hub.py writes this file.
+# allow: the command runs outside the sandbox without a question. prompt: Codex asks first.
+# The strictest matching rule wins, so no rule covers all of gh or all of new_hub.py.
+# A rule matches the first words of a command as written, so write the full path of a kit script.
+
+# These read the project. They ask first in a hub whose session can edit the kit scripts.
+prefix_rule(pattern=["python3", "{kit}/workers/kit_map.py"], decision="{read}")
+prefix_rule(pattern=["python3", "{kit}/workers/kit_help.py"], decision="{read}")
+prefix_rule(pattern=["python3", "{kit}/workers/issue_check.py"], decision="{read}")
+prefix_rule(pattern=["python3", "{kit}/workers/new_hub.py", "--check"], decision="{read}")
+prefix_rule(pattern=["gh", "issue", ["list", "view"]], decision="allow")
+prefix_rule(pattern=["gh", "pr", ["list", "view", "checks"]], decision="allow")
+
+# These start workers, or change a repo, an issue or a PR.
+prefix_rule(pattern=["python3", "{kit}/workers/run_workers.py"], decision="prompt")
+prefix_rule(pattern=["python3", "{kit}/workers/autopilot.py"], decision="prompt")
+prefix_rule(pattern=["python3", "{kit}/workers/merge_pr.py"], decision="prompt")
+prefix_rule(pattern=["python3", "{kit}/workers/cleanup_worktrees.py"], decision="prompt")
+prefix_rule(pattern=["gh", "issue", ["create", "edit"]], decision="prompt")
+prefix_rule(pattern=["gh", "pr", "create"], decision="prompt")

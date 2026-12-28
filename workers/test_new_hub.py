@@ -803,6 +803,133 @@ def test_adopt_refreshes_old_kit_links_and_preserves_custom_links(offline):
     assert (skills / "coordinator/SKILL.md").is_file()
 
 
+CODEX_RULES = ".codex/rules/agent-kit.rules"
+
+
+def codex_paths():
+    return ["AGENTS.md", *(f".agents/skills/{source.parent.name}" for source in sorted(KIT.glob("skills/*/SKILL.md"))),
+            CODEX_RULES]
+
+
+def codex_warnings(out):
+    return [line for line in out.splitlines() if line.startswith("WARN") and "Codex" in line]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-hub", "existing-hub"])
+def test_install_adds_what_a_codex_session_loads(offline, capsys, existing):
+    args = ("--repo", "team/product")
+    if existing:  # a hub from before the kit supported Codex sessions
+        assert run(offline, *args) == 0
+        (offline / "AGENTS.md").unlink()
+        shutil.rmtree(offline / ".agents")
+        shutil.rmtree(offline / ".codex")
+        args += ("--adopt",)
+    before = {path: path.lstat().st_mtime_ns for path in (offline / ".claude").rglob("*")}
+    capsys.readouterr()
+    assert run(offline, *args, "--dry-run") == 0
+    planned = capsys.readouterr().out
+    assert [path for path in codex_paths() if f" {offline / path}" not in planned] == []
+    assert not any(os.path.lexists(offline / path) for path in (*codex_paths(), ".agents", ".codex"))
+
+    assert run(offline, *args) == 0
+    assert capsys.readouterr().err == ""
+    guide = offline / "AGENTS.md"
+    assert guide.is_symlink() and guide.readlink() == Path("CLAUDE.md")  # the link survives a move of the hub
+    assert guide.read_bytes() == (offline / "CLAUDE.md").read_bytes()
+    links = sorted((offline / ".agents/skills").iterdir())
+    assert [link.name for link in links] == [source.parent.name for source in sorted(KIT.glob("skills/*/SKILL.md"))]
+    assert all(link.is_symlink() and link.readlink() == KIT / "skills" / link.name for link in links)
+    # A .codex/config.toml could make require_profiles_apply() refuse worker runs.
+    assert [path for path in (offline / ".codex").rglob("*") if path.is_file()] == [offline / CODEX_RULES]
+    assert f'"{KIT}/workers/kit_map.py"], decision="allow"' in (offline / CODEX_RULES).read_text()
+    if existing:
+        assert {path: path.lstat().st_mtime_ns for path in (offline / ".claude").rglob("*")} == before
+    assert run(offline, "--check") == 0
+    assert codex_warnings(capsys.readouterr().out) == []
+
+
+def test_adopt_keeps_and_names_codex_files_that_are_already_there(offline, capsys):
+    own = {"AGENTS.md": b"owner text\r\n", ".agents/skills/kit-map/SKILL.md": b"own skill", CODEX_RULES: b"\xff own"}
+    for name, content in own.items():
+        (offline / name).parent.mkdir(parents=True, exist_ok=True)
+        (offline / name).write_bytes(content)
+    dangling = offline / ".agents/skills/kit-help"
+    dangling.symlink_to("elsewhere")
+    kept = ["AGENTS.md", ".agents/skills/kit-help", ".agents/skills/kit-map", CODEX_RULES]
+    # /new-project hides the installer's stdout, so the kept files are named on stderr.
+    adopted = project(offline, "--adopt")
+    assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+    named = [line.split(": ")[0] for line in adopted.stderr.splitlines()]
+    assert named == [f"keep {offline / path}" for path in kept]
+    assert {name: (offline / name).read_bytes() for name in own} == own
+    assert dangling.readlink() == Path("elsewhere")
+    assert (offline / ".agents/skills/coordinator/SKILL.md").is_file()
+    assert run(offline, "--check") == 0
+    warning, = codex_warnings(capsys.readouterr().out)
+    assert [path for path in codex_paths() if path in warning] == kept
+    assert "different: " + ", ".join(kept) in warning and "missing: " not in warning
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_check_warns_once_about_codex_items_without_changing_the_exit_status(offline, capsys, status):
+    assert run(offline, "--repo", "team/product") == 0
+    repo_state(offline, form=not status)
+    capsys.readouterr()
+    assert run(offline, "--check") == status
+    clean = capsys.readouterr().out.splitlines()
+    assert codex_warnings("\n".join(clean)) == []
+
+    def warning():
+        assert run(offline, "--check") == status
+        lines = capsys.readouterr().out.splitlines()
+        line, = codex_warnings("\n".join(lines))
+        assert [other for other in lines if other != line] == clean
+        return line
+
+    for path in codex_paths():
+        item = offline / path
+        moved = item.rename(offline / "moved")
+        assert f"missing: {path}." in warning()
+        item.write_text("custom")
+        assert f"different: {path}." in warning()
+        item.unlink()
+        moved.rename(item)
+    (offline / "AGENTS.md").unlink()
+    shutil.rmtree(offline / ".agents")
+    (offline / CODEX_RULES).write_text("custom")
+    assert f"missing: {', '.join(codex_paths()[:-1])}; different: {CODEX_RULES}." in warning()
+    (KIT / "templates/hub/agent-kit.rules").unlink()
+    assert "could not check" in warning()
+
+
+@pytest.mark.parametrize("folder", [".agents", ".codex"])
+def test_install_writes_no_codex_item_outside_the_hub(offline, capsys, folder):
+    """A hub's .codex can be a link to the owner's ~/.codex, which the kit never changes."""
+    personal = Path.home() / folder
+    personal.mkdir(parents=True)
+    offline.mkdir()
+    (offline / folder).symlink_to(personal)
+    assert run(offline, "--adopt", "--repo", "team/product") == 1
+    assert "points outside the hub" in capsys.readouterr().err
+    assert list(personal.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", [".agents", ".codex", "AGENTS.md", "agents.md", ".Codex"])
+def test_hub_refuses_a_repo_named_like_a_codex_item(offline, capsys, name):
+    assert run(offline, "--repo", f"team/{name}") == 1
+    assert "conflicts with the hub layout" in capsys.readouterr().err
+    assert not offline.exists()
+
+
+def test_guide_says_how_to_start_codex_in_a_hub():
+    guide = (KIT / "skills/coordinator/guide.md").read_text(encoding="utf-8")
+    section = guide.split("## Use Codex in a hub\n")[1].split("\n## ")[0]
+    for text in ("Run `codex` in the hub", "trust the folder once", "keep the default sandbox",
+                 "`$kit-map` for `/kit-map`"):
+        assert text in section
+    assert [row for row in ("`AGENTS.md`", "`.agents/skills/`", f"`{CODEX_RULES}`") if f"| {row} |" not in guide] == []
+
+
 def write_inventory(hub, kit, repo):
     hub.mkdir(parents=True, exist_ok=True)
     (hub / "hub.toml").write_text(f'kit = {json.dumps(str(kit))}\n'
