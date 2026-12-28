@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from test_kit_map import PHASES, TOKEN, tables, write_kit
+from test_kit_map import STEPS, TOKEN, milestone, tables, use_tools, write_kit
 from test_new_hub import runner_hubs
 from test_review_grade import deadline
 
@@ -78,7 +78,7 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     cleanups = [cmd for name, cmd in scripts if name == "cleanup_worktrees.py"]
     assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
     assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
-    assert scripts[-2][1][2:] == ["--repo", str(kit)]
+    assert scripts[-2][1][2:] == ["--repo", str(kit)] and scripts[-1][1][2:] == ["--all"]
     report = (notes / f"daily-{date.today()}.md").read_text()
     for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
         assert value in report
@@ -226,11 +226,14 @@ def test_daily_runs_no_script_of_an_unmerged_kit_branch(runner_hubs, monkeypatch
 
 @pytest.mark.parametrize("fault", [None, "invalid stack", "crash"])
 def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path, fault):
-    """The map runs for real, on fixture settings and homes. Its failure costs the report only the map."""
+    """The map of every hub runs for real, on fixture settings and homes. Its failure costs the report only the map, and
+    a repo that GitHub cannot show costs only its rows."""
     import daily
     owner, project = runner_hubs
     kit = owner / "agent-kit"
     write_kit(kit, tmp_path / "homes")
+    tools = use_tools(tmp_path / "bin", monkeypatch, ["team/agent-kit"])
+    tools.github({"team/agent-kit": {"milestones": [[milestone(1, "Pilot")]]}, "octo/project": {"down": ["prs"]}})
     if fault == "invalid stack":
         (kit / "stack.toml").write_text("[[row")
     elif fault == "crash":
@@ -258,7 +261,8 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
         assert "kit_map.py" in failures and ("synthetic crash" if fault == "crash" else "stack.toml") in failures
     else:
         found = tables(first)
-        assert [row[0] for row in found["Phases"][1:]] == PHASES
-        assert [row[:2] for row in found["Projects"][1:]] == [[str(owner), "team/agent-kit"],
-                                                             [str(project), "octo/project"]]
+        assert [row[0] for row in found["The loop"][1:]] == STEPS
+        assert found[str(owner), "Project phases"][1] == ["team/agent-kit", "Pilot", "0 of 0 closed", "now"]
+        assert found[str(project), "Project phases"][1][:2] == ["octo/project", "none set"]
+        assert "GitHub cannot be read" in found[str(project), "Who did the work"][1][1]
         assert failures == "None." and TOKEN not in report

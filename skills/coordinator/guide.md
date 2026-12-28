@@ -1,6 +1,6 @@
 # Coordinate a product
 
-Start Claude Code in the hub and say what you need. For example, “plan the next milestone,” “start workers for issues 12 and 15,” or “review the product PR.” The coordinator skill loads automatically, reads the reference for that step, and runs the kit tools.
+Start Claude Code in the hub and say what you need. For example, “plan the next phase,” “start workers for issues 12 and 15,” or “review the product PR.” The coordinator skill loads automatically, reads the reference for that step, and runs the kit tools.
 
 Workers make the changes to the product repos, and the coordinator manages the work. To have the coordinator make one change itself, say “do it here.”
 
@@ -39,7 +39,13 @@ A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keep
 
 ## Optional commands
 
-`/kit-map` shows the agent and model of each phase, and the projects that use the kit.
+`/kit-map` shows the map of the hub's project:
+
+- **Project phases:** each phase is a GitHub milestone. The map shows its closed issues, and whether it is finished, now or next.
+- **Who did the work:** how many of the last 20 merged PRs a worker made, how many the session made, and which of those give no reason.
+- **The loop:** the agent and model of each step, and the issue or PR that the step works on now.
+
+Say `/kit-map all` for every project that uses the kit.
 
 `/kit-help` lists every kit command with one line each: slash commands, plain-word skills and scripts.
 
