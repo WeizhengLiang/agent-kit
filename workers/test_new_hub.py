@@ -815,14 +815,19 @@ def codex_warnings(out):
     return [line for line in out.splitlines() if line.startswith("WARN") and "Codex" in line]
 
 
+def remove_codex_items(hub):
+    """Turn the hub into one from before the kit supported Codex sessions."""
+    (hub / "AGENTS.md").unlink()
+    shutil.rmtree(hub / ".agents")
+    shutil.rmtree(hub / ".codex")
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["new-hub", "existing-hub"])
 def test_install_adds_what_a_codex_session_loads(offline, capsys, existing):
     args = ("--repo", "team/product")
-    if existing:  # a hub from before the kit supported Codex sessions
+    if existing:
         assert run(offline, *args) == 0
-        (offline / "AGENTS.md").unlink()
-        shutil.rmtree(offline / ".agents")
-        shutil.rmtree(offline / ".codex")
+        remove_codex_items(offline)
         args += ("--adopt",)
     before = {path: path.lstat().st_mtime_ns for path in (offline / ".claude").rglob("*")}
     capsys.readouterr()
@@ -846,6 +851,58 @@ def test_install_adds_what_a_codex_session_loads(offline, capsys, existing):
         assert {path: path.lstat().st_mtime_ns for path in (offline / ".claude").rglob("*")} == before
     assert run(offline, "--check") == 0
     assert codex_warnings(capsys.readouterr().out) == []
+
+
+def test_reinstall_without_adopt_leaves_a_hub_from_before_codex_support_unchanged(offline, capsys):
+    """The rules let commands run outside the sandbox, so an existing hub gets them only with --adopt."""
+    args = ("--repo", "team/product")
+    assert run(offline, *args) == 0
+    remove_codex_items(offline)
+    before = {path: path.lstat().st_mtime_ns for path in (offline, *offline.rglob("*"))}
+    capsys.readouterr()
+    for options in (("--dry-run",), ()):
+        assert run(offline, *args, *options) == 0
+        assert capsys.readouterr() == ("", "")
+        assert {path: path.lstat().st_mtime_ns for path in (offline, *offline.rglob("*"))} == before
+    assert run(offline, "--check") == 0
+    warning, = codex_warnings(capsys.readouterr().out)
+    assert f"missing: {', '.join(codex_paths())}." in warning and "--adopt" in warning
+
+
+def test_rerun_without_adopt_finishes_an_interrupted_new_hub_with_its_codex_files(offline, capsys):
+    """setup.py and the --create-repo hint finish a new hub with a plain rerun, which must not lose these files."""
+    repo_state(offline, exists=False, form=False, protection=None, protection_error="protection unavailable")
+    assert run(offline, "--repo", "team/product", "--create-repo") == 1
+    assert not (offline / "CLAUDE.md").exists()
+    assert run(offline, "--repo", "team/product") == 0
+    capsys.readouterr()
+    run(offline, "--check")
+    assert codex_warnings(capsys.readouterr().out) == []
+    assert (offline / "AGENTS.md").read_bytes() == (offline / "CLAUDE.md").read_bytes()
+
+
+def test_repeated_adopt_names_each_codex_file_that_it_keeps(offline, capsys):
+    args = ("--adopt", "--repo", "team/product")
+    assert run(offline, *args) == 0
+    before = {path: path.lstat().st_mtime_ns for path in offline.rglob("*")}
+    capsys.readouterr()
+    for options in (("--dry-run",), ()):
+        assert run(offline, *args, *options) == 0
+        assert capsys.readouterr().err.splitlines() == [
+            f"keep {offline / path}: it matches the kit's version" for path in codex_paths()]
+    assert {path: path.lstat().st_mtime_ns for path in offline.rglob("*")} == before
+
+    (offline / CODEX_RULES).write_text("custom")
+    (offline / ".agents/skills/kit-map").unlink()
+    (offline / "CLAUDE.md").unlink()  # AGENTS.md still links to it, and the same run writes it again
+    assert run(offline, *args) == 0
+    out, err = capsys.readouterr()
+    assert f"link {offline / '.agents/skills/kit-map'} -> " in out
+    assert err.splitlines() == [
+        *(f"keep {offline / path}: it matches the kit's version" for path in codex_paths()[:-1]
+          if path != ".agents/skills/kit-map"),
+        f"keep {offline / CODEX_RULES}: it differs from the kit's version"]
+    assert (offline / CODEX_RULES).read_text() == "custom"
 
 
 def test_adopt_keeps_and_names_codex_files_that_are_already_there(offline, capsys):

@@ -115,8 +115,10 @@ def codex_problem(path, wanted):
     """Return None for the item that the installer adds. Otherwise say whether it is missing or different."""
     if not os.path.lexists(path):
         return "missing"
-    same = (links_to(path, path.parent / wanted) if isinstance(wanted, Path)
-            else path.is_file() and path.read_bytes() == wanted.encode())
+    if isinstance(wanted, Path):  # The installer links AGENTS.md before it writes CLAUDE.md.
+        same = path.is_symlink() and path.readlink() == wanted or links_to(path, path.parent / wanted)
+    else:
+        same = path.is_file() and path.read_bytes() == wanted.encode()
     return None if same else "different"
 
 
@@ -515,6 +517,20 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
         lines.extend(f"{json.dumps(r)} = {json.dumps(c, ensure_ascii=False)}" for r, c in config["repos"].items())
         write_missing(config_path, "\n".join(lines) + "\n")
 
+    # The rules let commands run outside Codex's sandbox, so an existing hub gets these files only with --adopt.
+    # They come before the clone, because a plain rerun finishes a new hub whose clone or repo setup failed.
+    if adopt or not existing:
+        for path, wanted in codex_items(hub).items():
+            problem = codex_problem(path, wanted)
+            if problem != "missing":
+                state = "differs from" if problem else "matches"
+                # /new-project hides this command's stdout.
+                print(f"keep {path}: it {state} the kit's version", file=sys.stderr)
+            elif isinstance(wanted, Path):
+                link_missing(path, wanted)
+            else:
+                write_missing(path, wanted)
+
     if not has_checkout:
         clone = ["gh", "repo", "clone", repo, str(checkout)]
         print(shlex.join(clone))
@@ -550,14 +566,6 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
     skill_dir = hub / ".claude/skills"
     for source in skills():
         link_missing(skill_dir / source.name, source)
-    for path, wanted in codex_items(hub).items():
-        if codex_problem(path, wanted) == "different":
-            # /new-project hides this command's stdout.
-            print(f"keep {path}: it differs from the kit's version", file=sys.stderr)
-        elif isinstance(wanted, Path):
-            link_missing(path, wanted)
-        else:
-            write_missing(path, wanted)
 
     if adopt:
         for link in skill_dir.glob("coord-*"):
