@@ -4,10 +4,14 @@ The other test_autopilot_*.py files run their items through the World and fixtur
 """
 import fcntl
 import json
+import os
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -469,20 +473,68 @@ def test_dry_run_that_the_network_fails_reports_it(world, monkeypatch, capsys):
     assert "\tnetwork\t" in capsys.readouterr().out
 
 
-def test_steps_that_the_network_fails_count_apart_from_failures(world):
+def end_steps(queue, folder, *errors, launched=None):
+    """Give queue running steps that ended in the order of errors, with None for a step that succeeded. launched gives
+    the order that they started in."""
+    ended = []
+    for error in errors:
+        def perform(scratch, error=error):
+            if error:
+                raise subprocess.CalledProcessError(1, ["gh", "issue", "view"], stderr=error)
+        job = SimpleNamespace(action="review", pr=None, approved="", rereview=False, perform=perform,
+                              record=lambda *row: None)
+        scratch = tempfile.TemporaryDirectory(dir=folder)
+        code = ap.worker(job, Path(scratch.name))
+        ended.append((job, SimpleNamespace(poll=lambda code=code: code), scratch))
+        time.sleep(0.02)  # a file system can keep times in steps of some milliseconds
+    queue.running = {n: ended[n] for n in launched or range(len(ended))}
+
+
+def test_steps_that_the_network_fails_count_apart_from_failures(tmp_path):
     """Several steps can end between two polls, so they alone can reach either limit."""
-    queue = ap.Queue(SimpleNamespace(repo=world.repo), "", None)
-    def collect(*codes):
-        for n, code in enumerate(codes):
-            scratch = SimpleNamespace(name=str(world.repo / "none"), cleanup=lambda: None)
-            job = SimpleNamespace(action="review", pr=None)
-            queue.running[n] = job, SimpleNamespace(poll=lambda code=code: code), scratch
-        queue.collect()
-        return queue.failures, queue.network
-    lost = ap.autopilot_job.NETWORK_EXIT
-    assert collect(1, lost, 1) == (2, 1) and not queue.exhausted()
-    assert collect(lost, 0, lost) == (0, 1)
-    assert collect(*[lost] * 9) == (0, 10) and "network" in queue.exhausted()
+    def collected(*errors):
+        queue = ap.Queue(SimpleNamespace(repo=tmp_path), "", None)
+        end_steps(queue, tmp_path, *errors)
+        assert queue.collect() and not queue.running
+        return queue
+    queue = collected(FORBIDDEN, NETWORK, FORBIDDEN)
+    assert queue.failures == 2 and not queue.exhausted()
+    queue = collected(*[NETWORK] * 10)
+    assert queue.failures == 0 and "network" in queue.exhausted()
+    assert not collected(*[NETWORK] * 9).exhausted()
+
+
+@pytest.mark.parametrize(("errors", "more"), [((NETWORK, None), 10), ((None, NETWORK), 9)])
+@pytest.mark.parametrize("launched", [(0, 1), (1, 0)])
+def test_network_failures_count_from_the_success_that_ended_last(
+        world, monkeypatch, tmp_path, errors, more, launched):
+    """Two steps end before a poll collects them, whichever started first. Every poll then fails."""
+    collect, polls = ap.Queue.collect, []
+    def collect_ended(queue):
+        polls.append(None)
+        if len(polls) == 1:
+            end_steps(queue, tmp_path, *errors, launched=launched)
+        return collect(queue)
+    monkeypatch.setattr(ap.Queue, "collect", collect_ended)
+    failing_polls(world, monkeypatch, *[NETWORK] * 99)
+    assert world.execute() == 1
+    assert outcomes(world) == ["network"] * more + [
+        ["stop", "10 network failures without a successful poll or step between them"]]
+
+
+def test_step_that_the_network_ends_during_a_successful_poll_counts_before_it(world, monkeypatch, tmp_path):
+    """The next poll collects the step, whose failure came before the success. Every later poll fails."""
+    world.checks = [check(status="in_progress", conclusion=None)]
+    failing_polls(world, monkeypatch, None, *[NETWORK] * 99)
+    tick, polls = ap.Queue.tick, []
+    def tick_as_a_step_ends(queue):
+        polls.append(tick(queue))
+        if len(polls) == 1:
+            end_steps(queue, tmp_path, NETWORK)
+        return polls[-1]
+    monkeypatch.setattr(ap.Queue, "tick", tick_as_a_step_ends)
+    assert world.execute() == 1
+    assert outcomes(world)[:-1] == ["network"] * 10
 
 
 def test_deadline_while_waiting_for_ci(world):
@@ -513,11 +565,10 @@ def test_dry_prs_plan_fix_review_update_and_owner_without_writes(world, capsys):
     assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
 
 
-def test_real_poll_loop_keeps_one_slow_review_in_flight(tmp_path):
-    """Run both coordinator and item interpreter with only fake executables on PATH."""
-    import os
-    import sys
-
+@pytest.fixture
+def real_kit(tmp_path, monkeypatch):
+    """A hub and a copy of the kit, whose coordinator and item interpreters find only fake executables on PATH. If the
+    file "fault" holds part of a command and an error, the next such command prints the error to stderr and fails."""
     repo = tmp_path / "project"
     repo.mkdir()
     write_test_stack(tmp_path)
@@ -549,6 +600,11 @@ with (root / "commands").open("a") as log:
     log.write(json.dumps([tool, *args]) + "\\n")
 def data(name):
     return json.loads((root / name).read_text())
+fault = root / "fault"
+if fault.exists() and data("fault")[0] in " ".join(args):
+    error = data("fault")[1]
+    fault.unlink()
+    sys.exit(error)
 if tool == "git":
     if args[0] == "--no-replace-objects":
         args = args[1:]
@@ -606,13 +662,25 @@ else:
     fake.chmod(0o755)
     for name in ("git", "gh", "codex", "claude"):
         (bin_dir / name).symlink_to(fake)
-    env = dict(os.environ, PATH=str(bin_dir), FIXTURE=str(tmp_path), GH_TOKEN="test")
-    result = subprocess.run([sys.executable, workers / "autopilot.py", "--repo", str(repo), "--interval", "0.02",
-                             "--hours", "0.01"], env=env, cwd=repo, text=True, capture_output=True, timeout=15)
-    logs = repo.parent / "project-wt/logs"
-    rows = next(logs.glob("*.tsv")).read_text()
-    assert result.returncode == 0, (result.stderr, rows)
-    calls = [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()]
+    for name, value in {"PATH": str(bin_dir), "FIXTURE": str(tmp_path), "GH_TOKEN": "test"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(repo)
+    logs = tmp_path / "project-wt/logs"
+
+    def execute():
+        result = subprocess.run([sys.executable, workers / "autopilot.py", "--repo", str(repo), "--interval", "0.02",
+                                 "--hours", "0.01"], text=True, capture_output=True, timeout=30)
+        rows = next(logs.glob("*.tsv")).read_text()
+        assert result.returncode == 0, (result.stderr, rows)
+        return rows
+    return SimpleNamespace(
+        repo=repo, workers=workers, logs=logs, execute=execute,
+        fail=lambda command, error: (tmp_path / "fault").write_text(json.dumps([command, error])),
+        calls=lambda: [json.loads(line) for line in (tmp_path / "commands").read_text().splitlines()])
+
+
+def test_real_poll_loop_keeps_one_slow_review_in_flight(real_kit, tmp_path):
+    rows, calls, logs = real_kit.execute(), real_kit.calls(), real_kit.logs
     assert sum(c[:2] == ["codex", "exec"] for c in calls) == 1
     assert ["git", "ls-tree", "main", "--", ".github/review-lens.md"] in calls and "\tlens\t" not in rows
     assert (tmp_path / "merged").exists() and "two empty ticks" in rows
@@ -623,8 +691,34 @@ else:
     assert f"\treview\thead checks passed\t{review}\n" in rows
 
 
+@pytest.mark.parametrize(("error", "row"), [(NETWORK, "network"), (FORBIDDEN, "failure")])
+def test_read_that_fails_in_the_merge_gate_is_logged_by_its_error(real_kit, tmp_path, error, row):
+    """merge_pr's gh commands print their errors to the item's log, and the next poll merges."""
+    real_kit.fail("--json headRefOid,baseRefName,baseRefOid", error)
+    rows = [line.split("\t") for line in real_kit.execute().splitlines()]
+    [ended] = [r for r in rows if r[2] in {"network", "failure"}]
+    assert ended[1:3] == ["pr#20", row] and error in ended[3]
+    assert sum(c[:3] == ["gh", "pr", "merge"] for c in real_kit.calls()) == 1 and (tmp_path / "merged").exists()
+    assert any(error in log.read_text() for log in real_kit.logs.glob("*-pr#20-*.log"))
+
+
+def test_item_process_keeps_its_waits_inside_the_runs_deadline(real_kit, tmp_path, monkeypatch):
+    real_kit.fail("ls-remote", NETWORK)
+    monkeypatch.setattr(ap, "__file__", str(real_kit.workers / "autopilot.py"))
+    log, scratch = tmp_path / "run.tsv", tmp_path / "item"
+    scratch.mkdir()
+    job = ap.Job(str(real_kit.repo), REPO, URL, "codex", str(log), issue(), "review", pr(), engine="codex")
+    token = ap.DEADLINE.set(time.monotonic() + 4)  # which the first wait of five seconds would pass
+    try:
+        proc = ap.start_job(job, scratch)
+    finally:
+        ap.DEADLINE.reset(token)
+    assert proc.wait(timeout=60) == ap.autopilot_job.NETWORK_EXIT
+    assert [line.split("\t")[2] for line in log.read_text().splitlines()] == ["started", "network"]
+    assert sum(c[:2] == ["git", "ls-remote"] for c in real_kit.calls()) == 1
+
+
 def test_deadline_reaps_an_active_item_process(world):
-    import sys
     children = []
     def start(job, scratch):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],

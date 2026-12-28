@@ -17,7 +17,8 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyErro
 
 
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
-
+# The run's deadline in an item's process. It bounds only the waits below, as the coordinator ends the item then.
+ITEM_DEADLINE = ContextVar("autopilot_item_deadline", default=math.inf)
 RETRY_WAITS_S = (5, 15, 30)  # before each repeat of a read that the network failed
 READS = {("gh", "issue", "view"), ("gh", "issue", "list"), ("gh", "pr", "view"), ("gh", "pr", "list"),
          ("gh", "label", "list"), ("git", "fetch"), ("git", "ls-remote"), ("git", "clone")}
@@ -26,10 +27,9 @@ REMOTE = {"fetch", "ls-remote", "clone", "push"}  # git's commands that use the 
 ANSWERED = re.compile(r"\bHTTP(/[\d.]+)? \d{3}\b|returned error: \d{3}\b|status code:? \d{3}\b|gh auth login"
                       r"|authentication failed|permission denied|bad credentials"
                       r"|could not read (username|password)", re.I)
-# What gh, git's curl and ssh print for a timeout, a failed name lookup and a reset connection. gh prints "error
-# connecting to" for a failed lookup, and curl can print only "failed to connect to" for a connect timeout.
-NETWORK = re.compile(r"TLS handshake timeout|SSL connection timeout|i/o timeout|timeout awaiting response"
-                     r"|(connection|operation|resolving)\b.* timed out|operation too slow|failed to connect to"
+# What gh, git's curl and ssh print for a timeout, a failed name lookup and a reset connection.
+NETWORK = re.compile(r"TLS handshake timeout|connection timeout|timeout was reached|i/o timeout|failed to connect to"
+                     r"|(connection|operation|resolving)\b.* timed out|operation too slow|timeout awaiting response"
                      r"|no such host|could not resolve host|error connecting to|failure in name resolution"
                      r"|connection reset|SSL_ERROR_SYSCALL", re.I)
 
@@ -59,9 +59,8 @@ def network_failure(exc):
     failed = exc if isinstance(exc, subprocess.CalledProcessError) else exc.__cause__
     if not isinstance(failed, subprocess.CalledProcessError):
         return False
-    tool, *words = failed.cmd
-    stderr = str(failed.stderr)
-    return (tool == "gh" or tool == "git" and not REMOTE.isdisjoint(words)) and (
+    cmd, stderr = failed.cmd, str(failed.stderr)
+    return (cmd[0] == "gh" or cmd[0] == "git" and not REMOTE.isdisjoint(cmd)) and (
         not ANSWERED.search(stderr) and bool(NETWORK.search(stderr)))
 
 
@@ -71,13 +70,12 @@ def run(cmd, **kw):
     kw.setdefault("text", True)
     kw.setdefault("check", True)
     limit = kw.pop("timeout", 60)
-    waits = iter(RETRY_WAITS_S if {tuple(cmd[:2]), tuple(cmd[:3])} & READS else ())
-    while True:
+    waits = RETRY_WAITS_S if {tuple(cmd[:2]), tuple(cmd[:3])} & READS else ()
+    for wait in (*waits, math.inf):  # no deadline allows the last one
         try:
             return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw)
         except subprocess.CalledProcessError as exc:
-            wait = next(waits, None) if network_failure(exc) else None
-            if wait is None or wait >= DEADLINE.get() - monotonic():
+            if not network_failure(exc) or wait >= min(DEADLINE.get(), ITEM_DEADLINE.get()) - monotonic():
                 raise
         sleep(wait)
 

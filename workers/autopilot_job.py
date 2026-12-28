@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -182,8 +183,13 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
                 self.record("covered", f"approval of {approved} covers {head} against main's tip {self.main}; "
                                        f"GitHub shows the older base {shown}")
                 self.approved = head
+        printed = os.fstat(2).st_size
         try:
             super().merge(wt)
+        except subprocess.CalledProcessError as exc:
+            if exc.stderr is None:  # merge_pr's gh commands print their errors to the item's log, this process's stderr
+                exc.stderr = os.pread(2, 1 << 16, printed).decode(errors="replace")
+            raise
         finally:
             self.pinned = ""
             # The queue keeps the review's approval, unless the merge step dropped it. Coverage is not transitive:
@@ -302,8 +308,7 @@ def worker(job, scratch):
     finally:
         if job.approved:  # the queue keeps it for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
-        # Last, as the queue reads the PR's state only from an item that wrote it. "1" if the PR's next review waits
-        # for its required check.
-        if job.pr:
-            (scratch / "rereview").write_text(str(int(job.rereview)), encoding="utf-8")
+        # Last, as the queue reads the PR's state only from an item that wrote it, and takes the folder's time as the
+        # item's end. "1" if the PR's next review waits for its required check.
+        (scratch / "rereview").write_text(str(int(job.rereview)), encoding="utf-8")
     return 0

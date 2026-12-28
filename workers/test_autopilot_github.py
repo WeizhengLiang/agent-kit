@@ -3,6 +3,7 @@
 The queue tests in test_autopilot.py cover the GitHub reads and issue parsing in autopilot_github.py.
 """
 import json
+import math
 import os
 import subprocess
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ def test_home_checks_share_one_deadline(ready_claude_home, monkeypatch, deadline
 TLS_TIMEOUT = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout'
 ORIGIN = "fatal: unable to access 'https://github.com/octo/project.git/': "
 RECEIVE_TIMEOUT = ORIGIN + "Recv failure: Operation timed out"
+CONNECT_TIMEOUT = ORIGIN + "Connection timeout after 10000 ms"
 READS = ["gh issue view 1", "gh issue list", "gh pr view 20", "gh pr list", "gh label list", "git fetch -q origin main",
          "git ls-remote origin refs/heads/main", "git clone --quiet -- origin wt"]
 
@@ -93,24 +95,36 @@ def test_read_that_the_network_fails_twice_then_works(tools, command):
     assert tools.calls() == [command] * 3 and tools.waits == [5, 15]
 
 
-def test_read_that_the_network_keeps_failing_ends_with_its_error(tools):
-    tools.errors = [TLS_TIMEOUT] * 9
+@pytest.mark.parametrize(("command", "error"), [
+    ("gh issue list", TLS_TIMEOUT), ("git fetch -q origin main", CONNECT_TIMEOUT)])
+def test_read_that_the_network_keeps_failing_ends_with_its_error(tools, command, error):
+    tools.errors = [error] * 9
     with pytest.raises(subprocess.CalledProcessError) as failed:
-        tools.run("gh issue list")
-    assert failed.value.stderr == TLS_TIMEOUT and github.network_failure(failed.value)
+        tools.run(command)
+    assert failed.value.stderr == error and github.network_failure(failed.value)
     assert len(tools.calls()) == 4 and tools.waits == [5, 15, 30]
 
 
+@pytest.mark.parametrize("limit", [github.DEADLINE, github.ITEM_DEADLINE])
 @pytest.mark.parametrize(("deadline", "waits"), [(5., []), (20., [5]), (21., [5, 15])])
-def test_waits_stay_inside_the_runs_deadline(tools, deadline, waits):
+def test_waits_stay_inside_the_runs_deadline(tools, limit, deadline, waits):
     tools.errors = [TLS_TIMEOUT] * 9
-    token = github.DEADLINE.set(deadline)
+    token = limit.set(deadline)
     try:
         with pytest.raises(subprocess.CalledProcessError):  # the network's error, not the deadline's
             tools.run("gh issue list")
     finally:
-        github.DEADLINE.reset(token)
+        limit.reset(token)
     assert tools.waits == waits and tools.clock < deadline
+
+
+def test_the_runs_deadline_ends_no_command_of_an_item(tools):
+    """The coordinator ends the item then. An item that ended its own review or home check would log a failure."""
+    token = github.ITEM_DEADLINE.set(-1.)
+    try:
+        assert tools.run("gh issue list").stdout == "[]\n" and github.remaining() == math.inf
+    finally:
+        github.ITEM_DEADLINE.reset(token)
 
 
 @pytest.mark.parametrize("command", [
@@ -127,7 +141,9 @@ def test_other_command_that_the_network_fails_runs_once(tools, command):
 
 
 @pytest.mark.parametrize("error", [
-    TLS_TIMEOUT, RECEIVE_TIMEOUT,
+    TLS_TIMEOUT, RECEIVE_TIMEOUT, CONNECT_TIMEOUT,
+    ORIGIN + "Connection timed out after 300015 milliseconds",
+    ORIGIN + "Timeout was reached",
     'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout',
     'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: connect: operation timed out',
     'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host',

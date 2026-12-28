@@ -16,11 +16,11 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh,
-                              network_failure, refs, remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, ITEM_DEADLINE, PR_FIELDS, approved, audit, blockers,
+                              gh, network_failure, refs, remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
@@ -63,8 +63,8 @@ def reserved(n, body):
 
 def start_job(job, scratch):
     detail = scratch.parent / f"{Path(job.log).stem}-{job.item}-{scratch.name}.log"
-    with detail.open("x", encoding="utf-8") as out:
-        proc = subprocess.Popen([sys.executable, __file__, "--work-item", str(scratch)],
+    with detail.open("x+", encoding="utf-8") as out:  # the item reads its commands' errors from it
+        proc = subprocess.Popen([sys.executable, __file__, "--work-item", str(scratch), str(DEADLINE.get())],
                                 stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
                                 text=True, start_new_session=True)
     try:
@@ -96,7 +96,7 @@ class Queue:
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
-        self.network = 0  # network failures since the last successful poll or step
+        self.lost, self.worked = [], 0  # when the network ended polls and steps, and when the last one succeeded
         self.identity = None
         self.labels_ready = False
 
@@ -104,12 +104,11 @@ class Queue:
         audit(self.log, "queue", action, reason, self.log or self.repo)
 
     def exhausted(self):
-        """Why the run must stop, or "" if it can go on."""
+        """Why the run must stop, or None if it can go on."""
         if self.failures >= 3:
             return "three consecutive failures"
-        if self.network >= NETWORK_LIMIT:
+        if sum(end > self.worked for end in self.lost) >= NETWORK_LIMIT:
             return f"{NETWORK_LIMIT} network failures without a successful poll or step between them"
-        return ""
 
     def collect(self):
         finished = False
@@ -141,15 +140,16 @@ class Queue:
                         self.rereviews.add(job.pr["number"])
                     else:
                         self.rereviews.discard(job.pr["number"])
+                end = os.stat(scratch.name).st_mtime  # steps can end in another order than they started in
                 scratch.cleanup()
                 del self.running[n]
+                if result == autopilot_job.NETWORK_EXIT:
+                    self.lost.append(end)
+                    continue
                 if not result:
-                    self.failures = self.network = 0
-                elif result == autopilot_job.NETWORK_EXIT:
-                    self.network += 1
-                else:
-                    self.failures += 1
-                if self.exhausted():
+                    self.worked = max(self.worked, end)
+                self.failures = self.failures + 1 if result else 0
+                if self.failures >= 3:
                     break
         return finished
 
@@ -589,12 +589,12 @@ def main(argv=None, *, start_job=start_job):
                     lost = network_failure(exc)
                     queue.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
                     if lost:
-                        queue.network += 1
+                        queue.lost.append(time())
                     else:
                         queue.failures += 1
                     active = True
                 else:
-                    queue.network = 0
+                    queue.worked = time()
                     if not finished and not queue.running:
                         queue.failures = 0
                 empty = 0 if active else empty + 1
@@ -602,7 +602,7 @@ def main(argv=None, *, start_job=start_job):
                 queue.record("stop", reason)
                 return 1
             if args.dry_run:
-                return int(bool(queue.failures or queue.network))
+                return int(bool(queue.failures or queue.lost))
             if empty == 2:
                 queue.record("stop", "two empty ticks")
                 return 0
@@ -612,7 +612,8 @@ def main(argv=None, *, start_job=start_job):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--work-item":
+    if len(sys.argv) == 4 and sys.argv[1] == "--work-item":
+        ITEM_DEADLINE.set(float(sys.argv[3]))  # on the clock that all processes share
         job = Job(**json.load(sys.stdin))
         try:
             remote, _ = owned_repo(Path(job.repo))
