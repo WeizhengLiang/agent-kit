@@ -16,24 +16,10 @@ USER_SKILL = "new-project"  # new_hub.py --install-user-skills links this skill 
 NO_DESCRIPTION = "no description"
 
 
-def scalar(text):
-    """A plain, quoted or block YAML string, on one line."""
-    text = " ".join(text.split())
-    if quoted := re.match(r'"(?:[^"\\]|\\.)*"', text):
-        return ast.literal_eval(quoted[0])  # Python has the usual YAML escapes
-    if quoted := re.match(r"'((?:[^']|'')*)'", text):
-        return quoted[1].replace("''", "'")
-    if block := re.match(r"[|>][-+\d]*(?: |$)", text):
-        return text[block.end():]
-    return re.split(r"(?:^| )#", text)[0].strip()
-
-
 def front_matter(path):
-    """The top-level fields of the file's YAML front matter, as strings. The owner's python3 may have no PyYAML."""
+    """The one-line fields of the file's YAML front matter, as plain text. The owner's python3 may have no PyYAML."""
     front = re.match(r"---[ \t]*\n(.*?)^---[ \t]*$", path.read_text(encoding="utf-8"), re.S | re.M)
-    # A value goes on through the indented and blank lines after its key.
-    fields = re.findall(r"^([\w-]+):(.*\n(?:(?:[ \t].*)?\n)*)", front[1] if front else "", re.M)
-    return {key: scalar(value) for key, value in fields}
+    return dict(re.findall(r"^([\w-]+): *(.*)$", front[1] if front else "", re.M))
 
 
 def commands():
@@ -49,7 +35,8 @@ def commands():
         slash[f"/agent-kit:{path.stem}"] = front_matter(path), "plugin"
 
     def usage(name, fields):
-        return f"`{' '.join(filter(None, (name, fields.get('argument-hint'))))}`"
+        hint = fields.get("argument-hint", "").strip('"')  # YAML needs the quotes around a [
+        return f"`{f'{name} {hint}'.strip()}`"
 
     def description(fields):
         return fields.get("description") or NO_DESCRIPTION

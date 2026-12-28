@@ -15,6 +15,19 @@ from test_new_hub import runner_hubs
 from test_review_grade import deadline
 
 
+def fake_commands(monkeypatch, *real):
+    """Fake the report's commands, except local git and the kit scripts named in real. gh lists nothing."""
+    real_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if args[0] == "git" and "pull" not in args or Path(args[1]).name in real:
+            return real_run(cmd, **kw)
+        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(subprocess, "run", run)
+
+
 def test_launchagent_install_and_uninstall(runner_hubs, monkeypatch, tmp_path, capsys):
     import new_hub
     hub, project = runner_hubs
@@ -148,15 +161,7 @@ def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypa
             "repository": "team/project", "pr": 4, "issue": 2, "head": "b" * 40, "reviewer": "codex",
             "verdict": "approve", "findings": [], "notes": [], "lens_mode": None, "lens_checks": []})
         os.mkfifo(other / "review-grades.tsv")
-    real_run = subprocess.run
-
-    def run(cmd, **kw):
-        args = list(map(str, cmd))
-        if args[0] == "git" and "pull" not in args:
-            return real_run(cmd, **kw)
-        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
-        return subprocess.CompletedProcess(cmd, 0, out, "")
-    monkeypatch.setattr(subprocess, "run", run)
+    fake_commands(monkeypatch)
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == (project_logs in UNAVAILABLE)
     report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
@@ -183,15 +188,7 @@ def test_daily_review_value_adds_the_latest_eval(runner_hubs, monkeypatch):
     other.mkdir(parents=True)
     review_grade.store_eval(other, {"repository": "octo/project", "reviewer": "codex", "caught": 2, "flaws": 3,
                                     "false_alarms": 1, "controls": 2, "errors": 0, "checks": [], "cases": []})
-    real_run = subprocess.run
-
-    def run(cmd, **kw):
-        args = list(map(str, cmd))
-        if args[0] == "git" and "pull" not in args:
-            return real_run(cmd, **kw)
-        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
-        return subprocess.CompletedProcess(cmd, 0, out, "")
-    monkeypatch.setattr(subprocess, "run", run)
+    fake_commands(monkeypatch)
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == 0
     report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
@@ -238,15 +235,7 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
         (kit / "stack.toml").write_text("[[row")
     elif fault == "crash":
         (kit / "workers/kit_map.py").write_text("raise RuntimeError('synthetic crash')\n")
-    real_run = subprocess.run
-
-    def run(cmd, **kw):
-        args = list(map(str, cmd))
-        if args[0] == "git" and "pull" not in args or args[1].endswith("kit_map.py"):
-            return real_run(cmd, **kw)
-        out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
-        return subprocess.CompletedProcess(cmd, 0, out, "")
-    monkeypatch.setattr(subprocess, "run", run)
+    fake_commands(monkeypatch, "kit_map.py")
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == bool(fault)
     report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
