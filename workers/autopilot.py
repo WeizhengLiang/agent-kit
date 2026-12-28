@@ -130,9 +130,11 @@ class Queue:
         folders = {int(n): path for path, n in  # git lists a worktree's HEAD, then its branch
                    re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)}
         busy = self.running.keys() | issue_check.running_issues(remote)  # the issues that take a worker slot
-        # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree.
+        # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree, also
+        # of a closed one, which the open issues omit. One that GitHub cannot show has no body and reserves every path.
         # A running step also keeps the paths it started with if the owner closes or edits its issue meanwhile.
-        scopes = {(n, issues[n]["body"]) for n in busy | linked | folders.keys() if n in issues}
+        scopes = {(n, issues[n]["body"] if n in issues else issue_check.issue_body(remote, n) or "")
+                  for n in busy | linked | folders.keys()}
         scopes |= {(n, job.issue["body"]) for n, (job, _, _) in self.running.items()}
         taken = [path for n, body in sorted(scopes) for path in reserved(n, body)]
         active = bool(self.running)
@@ -140,24 +142,29 @@ class Queue:
 
         def schedule(job, reason):
             nonlocal active, start_point
-            n = job.issue["number"]
-            if n in busy or len(busy) >= self.args.max_workers:
-                active = True
-                job.record("wait", "worker active or at capacity")
-                return
+            n, body = job.issue["number"], job.issue["body"]
+            launch = job.action == "launch"
+            full = n in busy or len(busy) >= self.args.max_workers
+            active = active or full  # the run goes on until a slot is free
             try:
                 if job.action != "needs-owner":  # a handoff to the owner changes no paths
-                    # Each step needs usable Allowed paths. Only a launch checks for overlaps, and adds its paths.
-                    launcher._check_paths(n, job.issue["body"], taken if job.action == "launch" else [])
+                    # Each step needs usable Allowed paths. Only a launch checks for overlaps, also when no slot is
+                    # free, so its row names the other issue.
+                    launcher._check_paths(n, body, list(taken) if launch else [])
             except ValueError as exc:
                 job.record("skip", str(exc))
                 return
-            job.record(job.action, reason)
             active = True
+            if full:
+                job.record("wait", "worker active or at capacity")
+                return
+            job.record(job.action, reason)
             busy.add(n)
+            if launch:
+                taken.extend(reserved(n, body))
             if self.args.dry_run:
                 return
-            if job.action == "launch":
+            if launch:
                 if not start_point:
                     run(["git", "fetch", "-q", "origin", "main"], cwd=self.repo)
                     start_point = run(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"],

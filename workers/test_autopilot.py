@@ -145,7 +145,8 @@ class World:
             elif cmd[1:3] == ["pr", "list"]:
                 out = [self.shown(p) for p in self.prs if p["state"] == "OPEN"]
             elif cmd[1:3] == ["issue", "view"]:
-                out = next(i for i in self.issues if str(i["number"]) == cmd[3])
+                out = next((i for i in self.issues if str(i["number"]) == cmd[3]), None)
+                rc = int(out is None)
             elif cmd[1:3] == ["pr", "view"]:
                 out = self.shown(next(p for p in self.prs if str(p["number"]) == cmd[3]))
             elif cmd[1:3] == ["label", "list"]:
@@ -596,14 +597,18 @@ def test_pr_from_a_fork_gets_only_a_skip_row_each_poll(world, state, conclusion,
 
 
 def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
+    """Review of PR #187: a row names the overlapping issue also when no slot is free. #3, which waits for a slot,
+    keeps no paths from #4."""
     world.prs = []
-    world.issues = [issue(1, "src/changed.py"), issue(2, "docs/**"), issue(3, "other"),
-                    issue(9, "src/**")]
+    world.issues = [issue(1, "src/changed.py"), issue(2, "docs/**"), issue(3, "other"), issue(4, "other"),
+                    issue(5, "docs/file.md"), issue(9, "src/**")]
     world.worktrees = "worktree /tmp/existing\nbranch refs/heads/9-task-9\n\n"
     rows = dry_rows(world, capsys, "--max-workers", "1")
     assert [r for r in rows if r[0].startswith("issue#")] == [
         ["issue#1", "skip", "allowed path src/changed.py overlaps #9's src/**"], ["issue#2", *LAUNCH],
-        ["issue#3", "wait", "worker active or at capacity"], ["issue#9", "skip", left_in("/tmp/existing")]]
+        ["issue#3", *AT_CAPACITY], ["issue#4", *AT_CAPACITY],
+        ["issue#5", "skip", "allowed path docs/file.md overlaps #2's docs/**"],
+        ["issue#9", "skip", left_in("/tmp/existing")]]
 
 
 @pytest.mark.parametrize("state", ["waiting", "paused", "issue-not-approved"])
@@ -669,8 +674,8 @@ def test_overlapping_open_prs_take_their_steps_in_the_same_poll(world, capsys, s
     rows = dry_rows(world, capsys, "--max-workers", workers)
     second = [step, reason] if workers == "3" else AT_CAPACITY
     assert [r for r in rows if r[0].startswith("pr#")] == [["pr#107", step, reason], ["pr#108", *second]]
-    # An open PR still keeps its paths from launches (#99).
-    assert (LAUNCH_OVERLAP if workers == "3" else ["issue#110", *AT_CAPACITY]) in rows
+    # An open PR still keeps its paths from launches (#99). The row names its issue also when no slot is free.
+    assert LAUNCH_OVERLAP in rows
 
 
 def test_running_step_keeps_no_overlapping_pr_from_its_step(world):
@@ -827,6 +832,28 @@ def running_worker(world, n):
     world.processes += f"/opt/bin/codex exec --json -C {wt} -o {wt.parent}/logs/{n}.result.md -\n"
 
 
+@pytest.mark.parametrize("shown", [True, False], ids=["readable", "unreadable"])
+@pytest.mark.parametrize("held_by", ["worker", "worktree", "pr"])
+def test_closed_issue_keeps_its_paths_while_its_work_is_active(world, capsys, held_by, shown):
+    """Review of PR #187: the owner closes #76 while a worker that autopilot did not start runs, or while the issue's
+    launch worktree or open PR is left. The open issues then omit #76."""
+    overlapping_prs(world)
+    if held_by != "pr":
+        del world.prs[1]
+        running_worker(world, 76)
+    if held_by == "worktree":
+        world.processes = ""
+    world.issues.append(issue(111, "docs/**"))
+    world.issues[0]["state"] = "CLOSED"
+    if not shown:
+        del world.issues[0]
+    rows = dry_rows(world, capsys)
+    assert [r for r in rows if r[0] in {"issue#76", "issue#110", "issue#111"}] == (
+        [LAUNCH_OVERLAP, ["issue#111", *LAUNCH]] if shown else
+        [["issue#110", "skip", "allowed path workers/test_run_workers.py overlaps #76's **"],
+         ["issue#111", "skip", "allowed path docs/** overlaps #76's **"]])
+
+
 @pytest.mark.parametrize("workers", ["2", "3"])
 def test_worker_that_autopilot_did_not_start_takes_a_worker_slot(world, capsys, workers):
     world.issues = [issue(1), issue(76, "workers/**"), issue(81, "docs/**")]
@@ -835,6 +862,18 @@ def test_worker_that_autopilot_did_not_start_takes_a_worker_slot(world, capsys, 
     assert [r for r in rows if r[0] != "queue"] == [
         ["pr#20", "review", "head checks passed"], ["issue#1", "skip", "open closing PR"],
         ["issue#76", "wait", "worker already running"], ["issue#81", *(LAUNCH if workers == "3" else AT_CAPACITY)]]
+
+
+def test_run_goes_on_while_no_slot_is_free_for_an_overlapping_issue(world):
+    """The worker of #76, which autopilot did not start, holds the only slot. #110 gets a skip row in each poll."""
+    overlapping_prs(world)
+    world.prs = []
+    world.issues = [dict(world.issues[0], labels=[]), world.issues[2]]
+    running_worker(world, 76)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.001", "--max-workers", "1"],
+                   start_job=lambda job, scratch: pytest.fail(f"started {job.item}")) == 0
+    rows = [r[1:4] for r in world.rows() if r[2] != "create-label"]
+    assert rows == [LAUNCH_OVERLAP] * 4 + [["queue", "stop", "time limit"]]
 
 
 def test_autopilots_own_worker_takes_one_slot_although_ps_shows_it_too(world):

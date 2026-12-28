@@ -71,6 +71,15 @@ def running_issues(repo, run=run):
     return numbers
 
 
+def issue_body(repo, number, run=run):
+    """The body of an issue that the open issues omit, or None if GitHub cannot show it."""
+    cmd = ["gh", "issue", "view", str(number), "--repo", repo, "--json", "body"]
+    try:
+        return json.loads(run(cmd, check=True).stdout)["body"]
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+        return None
+
+
 def active_work(repo, run=run):
     """Find the repo's active issues, which the worker launcher refuses to collide with.
 
@@ -83,19 +92,13 @@ def active_work(repo, run=run):
         cmd = ["gh", kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields]
         return json.loads(run(cmd, check=True).stdout)
 
-    def view(number):
-        cmd = ["gh", "issue", "view", str(number), "--repo", repo, "--json", "body"]
-        try:
-            return json.loads(run(cmd, check=True).stdout)["body"]
-        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
-            return None
-
     reasons = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
     for pr in listed("pr", "number,closingIssuesReferences"):
         for number in refs(pr, f"https://github.com/{repo}"):
             reasons.setdefault(number, f"open PR #{pr['number']}")
     bodies = {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}
-    return set(bodies), {n: (why, bodies[n] if n in bodies else view(n)) for n, why in reasons.items()}
+    return set(bodies), {n: (why, bodies[n] if n in bodies else issue_body(repo, n, run))
+                         for n, why in reasons.items()}
 
 
 def warn_overlaps(repo, body):

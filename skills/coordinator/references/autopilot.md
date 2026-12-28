@@ -14,7 +14,8 @@
    When the issue also has the `pstack` label, its worker and each fix round start in pstack's poteto-mode. The [issues reference](issues.md) says when to suggest that label.
    Preview the queue and read the reasons for skipped issues before dispatch.
    Autopilot launches an issue only when its Allowed paths overlap none of these: an issue with a running step, an issue that an open PR closes, and an issue with a launch worktree.
-   A running step keeps the paths it started with until it ends, also if its issue is closed or edited. The open PR counts also while it waits or is paused, and an issue without readable Allowed paths reserves every path. The `skip` row names the other issue.
+   A closed issue counts too, until its step ends, its PR closes and its worktree is gone. A running step keeps the paths it started with until it ends, also if its issue is edited. The open PR counts also while it waits or is paused.
+   An issue that cannot be read or has no readable Allowed paths reserves every path. The `skip` row names the other issue, also when no worker slot is free.
    An issue with a launch worktree and no open PR is not launched again. Unless its worker still runs, its `skip` row names the folder. `workers/cleanup_worktrees.py` removes the worktree if its PR closed. Otherwise, remove the worktree and its branch by hand.
    Autopilot's own running jobs and the workers that `workers/issue_check.py` finds count against `--max-workers`. A worktree without a running worker does not.
    Autopilot skips a PR from a fork and starts no step for it. The owner reviews and merges that PR by hand.
