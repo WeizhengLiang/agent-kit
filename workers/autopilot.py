@@ -91,6 +91,7 @@ class Queue:
         self.args, self.log, self.start = args, log, start
         self.running = {}
         self.approvals = {}  # PR number: approved head or "", issue number and issue body at the review
+        self.current = set()  # PR heads that an update found up to date with main since the last poll
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
@@ -102,6 +103,7 @@ class Queue:
 
     def collect(self):
         finished = False
+        self.current = set()
         for n, (job, proc, scratch) in list(self.running.items()):
             result = proc.poll()
             if result is not None:
@@ -114,6 +116,8 @@ class Queue:
                 opened = Path(scratch.name) / "opened"
                 if opened.is_file():
                     self.opened[n] = int(opened.read_text(encoding="utf-8"))
+                if (Path(scratch.name) / "current").is_file():
+                    self.current.add(job.pr["headRefOid"])
                 approval = Path(scratch.name) / "approval"
                 if approval.is_file():  # an item that ended before it reported leaves the PR's approval as it was
                     self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"), job.issue["number"],
@@ -404,7 +408,9 @@ class Queue:
             # The merge step updates a branch that main moved past. It merges without a second review
             # if the update brought only main's content.
             resume = job.approved and not pr["isDraft"]
-            behind = pr["mergeStateStatus"] == "BEHIND"
+            # GitHub can show BEHIND for a while after the head got main's tip. So the poll after an update that found
+            # nothing to merge goes by the head's checks. The poll after that one updates again: main can have moved.
+            behind = pr["mergeStateStatus"] == "BEHIND" and pr["headRefOid"] not in self.current
             if reviews_exhausted:
                 job.action, reason = "needs-owner", "two invalid reviews"
             elif any(paused):

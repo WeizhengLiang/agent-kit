@@ -8,8 +8,8 @@ import pytest
 import autopilot as ap
 from autopilot_ci import CiDidNotRun
 from new_hub import FIX_LABELS
-from test_autopilot import (BASE, CHECKS_PENDING, HEAD, REPO, REQUIRED, URL, check, labels, ready_worker_home,
-                            runner_hubs, two_ticks, world)
+from test_autopilot import (BASE, CHECKS_PENDING, HEAD, REPO, REQUIRED, URL, check, inline_job, labels,
+                            ready_worker_home, runner_hubs, two_ticks, world)
 
 # The annotation on every job GitHub refused to start from 2026-12-08 23:31 UTC.
 NOT_STARTED = ("The job was not started because recent account payments have failed or your spending limit "
@@ -47,6 +47,26 @@ def test_no_review_or_merge_starts_until_the_required_check_succeeded(world, ste
     assert started == ["review"] * (step == "merge")
     assert [r[2:4] for r in world.rows() if r[1] == "pr#20"][-1] == [
         "wait", f"{CHECKS_PENDING}{result}, merge state CLEAN"]
+
+
+@pytest.mark.parametrize(("conclusion", "step", "reason"), [
+    ("success", "review", "head checks passed"), ("failure", "fix", "failed checks on head"),
+    ("skipped", "wait", f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND")])
+def test_checks_decide_the_step_after_an_update_finds_a_head_that_github_shows_behind_up_to_date(
+        world, monkeypatch, conclusion, step, reason):
+    """Two ticks. Without this, the head gets an update each time until GitHub stops showing BEHIND."""
+    world.prs[0]["mergeStateStatus"] = "BEHIND"
+    world.checks = [check(name=REQUIRED, conclusion=conclusion)]
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "update-branch"]:
+            return subprocess.CompletedProcess(cmd, 0, "✓ PR branch already up-to-date", "")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    two_ticks(world, lambda job, scratch: inline_job(job, scratch) if job.action == "update" else
+              SimpleNamespace(poll=lambda: 0))
+    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"] == [
+        ["update", "behind or conflicting with main"], [step, reason]]
 
 
 @pytest.mark.parametrize(("state", "action"), [("PENDING", "wait"), ("FAILURE", "fix")])

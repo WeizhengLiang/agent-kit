@@ -796,6 +796,35 @@ def test_kept_approval_that_waits_for_a_skipped_check_keeps_no_pr_waiting(world)
                     REVIEW]
 
 
+def test_approval_that_github_shows_behind_after_an_update_without_effect_keeps_no_pr_waiting(world):
+    """Review of PR #182. Four ticks. PR #107's review approves it, then its required check ends as skipped, and GitHub
+    shows the head BEHIND although it has main's tip. Its update changes nothing, so in the third tick PR #107 waits
+    for the check and PR #108 takes its step. PR #108 merges, so PR #107 is behind again and gets its update."""
+    overlapping_prs(world)
+    world.prs[1]["headRefOid"] = SECOND_COMMIT
+    world.checks = [check(name=REQUIRED), check(head=SECOND_COMMIT, name=REQUIRED)]
+    started = []
+
+    def start(job, scratch):
+        started.append((job.item, job.action))
+        if job.action == "update":
+            return inline_job(job, scratch)
+        if job.item == "pr#107":  # what the review step reports to the queue
+            (scratch / "approval").write_text(SECOND_COMMIT)
+            world.checks[1]["conclusion"] = "skipped"
+            world.prs[1]["mergeStateStatus"] = "BEHIND"
+        else:
+            world.prs[0]["state"], world.issues[1]["state"] = "MERGED", "CLOSED"
+        return SimpleNamespace(poll=lambda: 0)
+    two_ticks(world, start, "--hours", "0.0009")  # four ticks
+    rows = [r[1:4] for r in world.rows() if r[1].startswith("pr#")]
+    update = ["pr#107", "update", "behind or conflicting with main"]
+    assert rows == [["pr#107", "review", "head checks passed"], SECOND, update, SECOND,
+                    ["pr#107", "wait", f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND"], REVIEW,
+                    update]
+    assert started == [("pr#107", "review"), ("pr#107", "update"), ("pr#108", "review"), ("pr#107", "update")]
+
+
 def test_later_pr_names_the_pr_whose_step_still_runs(world):
     """Two ticks. PR #107's review starts in the first one and still runs in the second. Review of PR #114: PR #111,
     which also closes #76, waited without a log row in the second tick."""

@@ -154,18 +154,20 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         return label
 
     def update_branch(self):
-        """Have GitHub merge main into the PR branch. Return False if they conflict."""
+        """Have GitHub merge main into the PR branch. Return "updated", "current" if the branch already contains main,
+        or "" if they conflict."""
         updated = run(["gh", "pr", "update-branch", str(self.pr["number"]), "--repo", self.remote],
                       cwd=self.repo, check=False)
         if not updated.returncode:
-            if "up-to-date" not in updated.stdout:  # gh's note when the branch already contains main
-                self.record("updated", "base merged by GitHub")
-            return True
+            if "up-to-date" in updated.stdout:  # gh's note when the branch already contains main
+                return "current"
+            self.record("updated", "base merged by GitHub")
+            return "updated"
         _, current = self.live()
         if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
                 "conflict" not in updated.stderr.lower()):
             raise RuntimeError(updated.stderr)
-        return False
+        return ""
 
     def perform(self, scratch):
         if self.action == "needs-owner":
@@ -177,7 +179,9 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             return
         details = ""
         if self.action == "update":
-            if self.update_branch():
+            if updated := self.update_branch():
+                if updated == "current":
+                    (scratch / "current").touch()  # the queue then decides by the head's checks
                 return
             details = ("Resolve the merge conflicts with origin/main. Stage each resolution "
                        "with git add or git rm and leave the merge uncommitted.")

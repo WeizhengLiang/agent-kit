@@ -427,17 +427,17 @@ def test_merge_refused_as_main_moves_is_not_a_failure(world, monkeypatch, shown)
 
 def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rerun(world, monkeypatch):
     """GitHub skipped the approved head's required check, so the merge stopped. GitHub showed the head BEHIND although
-    it had main's tip, and gh pr update-branch found it up to date. Only the owner's rerun lets the approval merge."""
+    it had main's tip, and gh pr update-branch found it up to date. Only the owner's rerun lets the approval merge, and
+    a row says so while GitHub still shows BEHIND (review of PR #182)."""
     pull = world.prs[0]
     def stale_behind():
         world.checks[0]["conclusion"] = "skipped"
         pull["mergeStateStatus"] = "BEHIND"
     world.after_review = stale_behind
     def run(cmd, **kw):
-        if world.clock >= 20:
-            pull["mergeStateStatus"] = "CLEAN"  # GitHub catches up
-        if world.clock >= 30:
-            world.checks[0]["conclusion"] = "success"  # the owner reruns the required check
+        if world.clock >= 30:  # GitHub catches up, and the owner reruns the required check
+            pull["mergeStateStatus"] = "CLEAN"
+            world.checks[0]["conclusion"] = "success"
         if cmd[:3] == ["gh", "pr", "update-branch"] and pull["mergeStateStatus"] == "BEHIND":
             world.calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "✓ PR branch already up-to-date", "")
@@ -447,7 +447,8 @@ def test_head_that_gh_finds_up_to_date_while_github_shows_behind_waits_for_a_rer
     rows = world.rows()
     # The merge try after the review, and the try after the rerun. No update or wait in between tries to merge.
     assert sum(c[-1] == "headRefOid,baseRefName" for c in world.calls) == 2
-    assert any(r[2] == "wait" and f"{REQUIRED} to succeed; it finished with skipped" in r[3] for r in rows)
+    assert any(r[2] == "wait" and r[3].endswith(
+        f"{REQUIRED} to succeed; it finished with skipped, merge state BEHIND") for r in rows)
     assert not any(r[2] in {"failure", "updated"} for r in rows)
     assert len(world.prompts) == 1 and pull["state"] == "MERGED" and pull["headRefOid"] == HEAD
 
