@@ -1,7 +1,6 @@
 """Install a coordinator hub or check its local and GitHub settings."""
 
 import argparse
-import base64
 import fcntl
 import json
 import os
@@ -12,7 +11,6 @@ import subprocess
 import sys
 import tomllib
 from contextlib import contextmanager
-from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -608,43 +606,22 @@ def protection(repo, check):
     try:
         data = json.loads(command("gh", "api", endpoint))
     except subprocess.CalledProcessError as exc:
-        if "branch not protected" not in exc.stderr.lower():
-            message = f"{detail(exc)}. Owner can verify with: gh api {endpoint}"
-            if "(HTTP 404)" in exc.stderr:
-                raise MissingRepoSetup(message) from exc
-            raise ValueError(message) from exc
-        data = None
+        if "branch not protected" in exc.stderr.lower():
+            create = shlex.join(protect_main(repo, check))
+            raise MissingRepoSetup(f"missing strict protection for {check!r}. Owner command: {create}") from exc
+        message = f"{detail(exc)}. Owner can verify with: gh api {endpoint}"
+        if "(HTTP 404)" in exc.stderr:
+            raise MissingRepoSetup(message) from exc
+        raise ValueError(message) from exc
 
-    status = (data or {}).get("required_status_checks") or {}
-    contexts = set(status.get("contexts", []))
-    contexts.update(entry["context"] for entry in status.get("checks", []))
-    strict = status.get("strict") is True
-    if check in contexts and strict:
-        return
-
-    # A repo or organization ruleset can also enforce the required check on main.
-    endpoint_rules = f"repos/{repo}/rules/branches/main"
-    pages = json.loads(command("gh", "api", endpoint_rules, "--paginate", "--slurp"))
-    effective = contexts.copy()
-    for rule in chain.from_iterable(pages):
-        if rule["type"] == "required_status_checks":
-            params = rule["parameters"]
-            effective.update(entry["context"] for entry in params["required_status_checks"])
-            strict = strict or params["strict_required_status_checks_policy"] is True
-    if check in effective and strict:
-        return
-
-    if data is None:
-        create = shlex.join(protect_main(repo, check))
-        raise MissingRepoSetup(f"missing strict protection for {check!r}. Owner command: {create}")
-    # Send all existing check bindings when adding one. PATCH leaves other branch settings intact.
-    checks = list(status.get("checks", []))
-    bound = {entry["context"] for entry in checks}
-    checks.extend({"context": name} for name in sorted((contexts | {check}) - bound))
-    payload = json.dumps({"strict": True, "checks": checks})
-    update = ["gh", "api", "--method", "PATCH", endpoint + "/required_status_checks", "--input", "-"]
-    raise MissingRepoSetup(f"require {check!r} and strict updates. Owner command: "
-                           f"printf '%s\\n' {shlex.quote(payload)} | {shlex.join(update)}")
+    status = data.get("required_status_checks") or {}
+    contexts = {*status.get("contexts", []), *(entry["context"] for entry in status.get("checks", []))}
+    missing = [] if check in contexts else [f"the required check {check!r}"]
+    if status.get("strict") is not True:
+        missing.append("strict updates (require branches to be up to date before merging)")
+    if missing:
+        raise MissingRepoSetup(f"main's protection lacks {' and '.join(missing)}. "
+                               "Owner: correct it in GitHub's settings, under Branches")
 
 
 def repo_labels(repo):
@@ -696,20 +673,6 @@ def check_repo(report, hub, repo, check, create_labels):
     return visibility
 
 
-def read_main(repo, name):
-    """The text of a file on the repo's main, or None when main has no such file."""
-    try:
-        data = json.loads(command("gh", "api", f"repos/{repo}/contents/{name}?ref=main"))
-    except subprocess.CalledProcessError as exc:
-        # GitHub also answers 404 for a repo that this login cannot see. That is a read error, not a missing file.
-        if "(HTTP 404)" in exc.stderr and repo_exists(repo):
-            return None
-        raise
-    if not isinstance(data, dict) or data.get("type") != "file":  # A folder is a list of its entries.
-        return None
-    return base64.b64decode(data["content"]).decode("utf-8", errors="replace")
-
-
 def is_kit(repo):
     try:
         return checkout_repo(KIT).casefold() == repo.casefold()
@@ -725,11 +688,10 @@ def check_agent_guide(repo):
 
     def problem(name):
         try:
-            text = read_main(repo, name)
+            text = command("gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+                           f"repos/{repo}/contents/{name}?ref=main")
         except ERRORS as exc:
-            return f"could not read {name}: {detail(exc)}"
-        if text is None:
-            return f"{name} is missing"
+            return f"{name} is missing" if "HTTP 404" in detail(exc) else f"could not read {name}: {detail(exc)}"
         lines = [line.strip() for line in text.splitlines()]
         if name == "AGENTS.md" and any(line.startswith("<!-- agent-kit template:") for line in lines):
             return "AGENTS.md still has its template line"

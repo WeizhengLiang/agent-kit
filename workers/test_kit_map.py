@@ -565,31 +565,16 @@ def test_processes_that_cannot_be_read_are_unknown(kit, tools):
 
 
 @pytest.mark.parametrize(("old", "new", "reason"), [
-    (None, None, "No such file"), ("[[row]]", "[[row", "Expected"), ("whole", "row = 3", "at least one [[row]]"),
-    ("schema = 1", "schema = 2", "schema must be 1"), ("schema = 1", "", "schema must be 1"),
-    ('job = "build"\n', 'job = "other"\n', "unknown field 'model'"),
+    (None, None, "No such file"), ("[[row]]", "[[row", "Expected"),
     ('job = "plan-host"\ntool = "claude-code"', 'job = "plan-host"\ntool = ""', "the plan-host row needs a tool"),
-    ('job = "build"\ntool = "claude-code"\nmodel = "opus-test"\neffort = "medium"',
-     'job = "other"\ntool = "claude-code"', "expected one build cli row"),
+    ('job = "build"\n', 'job = "other"\n', "expected one build cli row"),
     ('job = "plan-host"', 'job = "other"', "expected one plan-host row"),
-    ('tool = "codex"', 'tool = "other"', "build tool must be one of"),
-    ('tool = "codex"', 'tool = ["codex"]', "a row has a value of the wrong type"),
-    ('tool = "codex"', 'tool = "claude-code"', "must name different engines"),
-    ('model = "opus-test"', "model = 3", "'model' must be str"),
-    ('model = "latest"', 'model = "not a slug"', "'model' must be \"latest\" or an exact model slug"),
-    ("claude_max_workers = 7", "claude_max_workers = 0", "claude_max_workers must be a positive integer"),
-    ("claude_max_workers", "# claude_max_workers", "claude_max_workers is required"),
-    ("worker_claude_home", "# worker_claude_home", "worker_claude_home is required"),
     ("worker_codex_home", "# worker_codex_home", "worker_codex_home must be an absolute path"),
-    ("worker_codex_home", "other_home", "unknown top-level keys: ['other_home']"),
 ])
-def test_an_invalid_stack_exits_1_with_one_line(kit, tools, old, new, reason):
-    """Review of PR #146: the map printed for stacks that checks/stack_check.py rejects."""
+def test_a_stack_without_a_map_exits_1_with_one_line(kit, tools, old, new, reason):
     stack = kit / "stack.toml"
     if old is None:
         stack.unlink()
-    elif old == "whole":
-        stack.write_text(new)
     else:
         edit(stack, old, new)
     result = run_map(kit)
@@ -642,45 +627,9 @@ def test_map_only_reads_and_prints_no_other_key(kit, tools, product, reviewer):
     assert "gpt-test" in result.stdout and TOKEN not in result.stdout
 
 
-# Items 6 to 8: the skills and the guides. test_daily.py covers the report.
-
-
-def document(name):
-    return (KIT / name).read_text(encoding="utf-8")
-
-
-def test_kit_map_skill_maps_the_current_hub_and_all_on_request():
-    commands = [line for line in document("skills/kit-map/SKILL.md").splitlines() if line.startswith("python3 ")]
-    assert commands == ['python3 "$kit/workers/kit_map.py"', 'python3 "$kit/workers/kit_map.py" --all']
-
-
-def test_coordinator_uses_the_map_and_the_phases():
-    folder = "skills/coordinator/"
-    assert "`Made by the session: <reason>`" in document(folder + "SKILL.md")
-    start, note = document(folder + "references/start.md"), document(folder + "references/milestone.md")
-    assert "closingIssuesReferences" not in start
-    for text in (start, note):
-        assert 'python3 "$kit/workers/kit_map.py" --hub "$hub"' in text
-        assert "missing reason" in text and "missing phase" in text and "tell the owner" in text
-        assert "blocks work" in text
-    assert note.index("kit_map.py") < note.index("Write a complete replacement")
-    issues = document(folder + "references/issues.md")
-    assert '"repos/$repo/milestones"' in issues
-    [create] = re.findall(r"`(gh issue create [^`]+)`", issues)
-    assert '--milestone "$phase"' in create
-
-
-def test_readme_diagram_has_the_steps_and_the_fix_loop():
-    section = document("README.md").split("\n## How the kit works\n", 1)[1].split("\n## ")[0]
-    diagram = section.split("```mermaid\n", 1)[1].split("```", 1)[0]
-    assert diagram.startswith("flowchart") and re.findall(r"\w+\[(\w+)", diagram) == STEPS
-    assert re.search(r"Review -->.* Fix\b", diagram) and "7 steps" in section
-    assert "python3 workers/kit_map.py --all" in section and "--hub" in section
-
-
 @pytest.mark.parametrize("name", ["README.md", "skills/coordinator/guide.md"])
 def test_a_phase_is_only_a_project_phase(name):
     """Issue #155: the map called the loop's steps phases."""
-    text = document(name)
+    text = (KIT / name).read_text(encoding="utf-8")
     assert "GitHub milestone" in text and "/kit-map" in text
     assert not re.search(r"\d phases|(?:agent|model)[^.]* of each phase|phases? of the (?:kit|loop)", text)

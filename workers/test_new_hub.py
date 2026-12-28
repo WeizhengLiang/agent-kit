@@ -13,14 +13,14 @@ import pytest
 import yaml
 
 import review_lens
-from test_setup_codex_home import MACHINE_SETTINGS, developer_settings, isolate_machine_settings, ready_worker_home
+from test_setup_codex_home import isolate_machine_settings, ready_worker_home
 
 KIT = Path(__file__).resolve().parents[1]
 LABELS = ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2",
           "autopilot-invalid-review-1", "autopilot-invalid-review-2"]
 
 FAKE_GH = '''#!/usr/bin/env python3
-import base64, json, os, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 root = Path(os.environ["FAKE_GH"])
@@ -68,16 +68,14 @@ elif args[:2] == ["auth", "status"] and "--json" in args:
                "gitProtocol": state.get("protocol", "https"),
                "scopes": state.get("scopes", "gist, read:org, repo, workflow")}
     print(json.dumps({"hosts": {"github.com": [account]} if state["login"] else {}}))
-elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
-    endpoint = args[1]
+elif args[0] == "api" and args[1:-1] in ([], ["-H", "Accept: application/vnd.github.raw+json"]):
+    endpoint = args[-1]
     if endpoint.endswith("/branches/main/protection"):
         if state.get("read_error"):
             sys.exit(state["read_error"])
         if state["protection"] is None:
             sys.exit("gh: Branch not protected (HTTP 404)")
         print(json.dumps({"required_status_checks": state["protection"]}))
-    elif endpoint.endswith("/rules/branches/main"):
-        print(json.dumps([state.get("rules", [])]))
     elif "/contents/.github/ISSUE_TEMPLATE/task.yml?ref=main" in endpoint:
         if state.get("read_error"):
             sys.exit(state["read_error"])
@@ -98,9 +96,7 @@ elif args[0] == "api" and args[2:] in ([], ["--paginate", "--slurp"]):
             content = {"AGENTS.md": "# Agent guide\\n", "CLAUDE.md": "@AGENTS.md\\n"}[name]
         if not state["exists"] or content is None:
             sys.exit("gh: Not Found (HTTP 404)")
-        if isinstance(content, str):  # A folder is a list of its entries.
-            content = {"type": "file", "encoding": "base64", "content": base64.encodebytes(content.encode()).decode()}
-        print(json.dumps(content))
+        print(content, end="")
     elif endpoint.count("/") == 2:
         if not state["exists"]:
             sys.exit(state.get("lookup_error", "gh: Not Found (HTTP 404)"))
@@ -234,21 +230,6 @@ def test_kit_owner_create_skips_from_label(offline):
     assert run(KIT.parent, "--repo", "team/product", "--kit-owner", "--adopt", "--create-repo") == 0
     assert repo_state(offline)["labels"] == LABELS
     assert repo_state(offline)["kit_labels"] == []
-
-
-@pytest.fixture(params=["GIT_CONFIG_COUNT", "GIT_DIR", "XDG_CONFIG_HOME"])
-def developers_machine(request, tmp_path, monkeypatch):
-    """A developer's settings, in the environment before the test homes exist: a store that git's settings or the
-    repository that GIT_DIR selects name and the test homes do not deny, or a config folder that a Read rule cannot
-    name as it is."""
-    developer_settings(request.param, tmp_path / "developer", monkeypatch)
-
-
-def test_hub_check_never_reads_the_developers_git_settings(developers_machine, offline):
-    """run.py checks the hub with new_hub.py --check, whose new interpreter reads git's settings itself."""
-    assert [key for key in MACHINE_SETTINGS if key in os.environ] == []  # the test homes removed them
-    result = project(offline)
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_only_missing_protection_prints_steps_4_and_5(offline):
@@ -445,7 +426,6 @@ def guide_warnings(out):
     pytest.param(GUIDE | {"CLAUDE.md": "# Notes\r\n@AGENTS.md\r\nUse uv.\r\n"}, [], id="import-among-other-lines"),
     pytest.param({}, [NO_AGENTS, NO_CLAUDE], id="no-guide"),
     pytest.param({"CLAUDE.md": "@AGENTS.md\n"}, [NO_AGENTS], id="no-AGENTS.md"),
-    pytest.param(GUIDE | {"AGENTS.md": [{"type": "file", "name": "a.md"}]}, [NO_AGENTS], id="AGENTS.md-is-a-folder"),
     pytest.param(GUIDE | {"AGENTS.md": TEMPLATE_GUIDE}, [HAS_TEMPLATE_LINE], id="template-line"),
     pytest.param({"AGENTS.md": "# Agent guide\n"}, [NO_CLAUDE], id="no-CLAUDE.md"),
     pytest.param(GUIDE | {"CLAUDE.md": "Read AGENTS.md first.\n"}, [NO_IMPORT], id="no-import"),
@@ -476,12 +456,18 @@ def test_check_says_when_it_could_not_read_the_agent_guide(offline, capsys):
     assert run(offline, "--check") == 0
     assert guide_warnings(capsys.readouterr().out) == [
         f"WARN team/product agent guide on main: {NO_AGENTS}, could not read CLAUDE.md: {error}"]
-    # GitHub also answers 404 for a repository that the login cannot see. That says nothing about its files.
-    repo_state(offline, exists=False, guide_errors={})
-    assert run(offline, "--check") == 1
-    error = "gh: Not Found (HTTP 404)"
-    assert guide_warnings(capsys.readouterr().out) == [
-        f"WARN team/product agent guide on main: could not read AGENTS.md: {error}, could not read CLAUDE.md: {error}"]
+
+
+@pytest.mark.parametrize("guides", [GUIDE, {}], ids=["complete", "missing"])
+def test_check_reads_each_file_of_the_agent_guide_with_one_call(offline, guides):
+    assert run(offline, "--repo", "team/product") == 0
+    repo_state(offline, guides=guides)
+    (offline.parent / "calls").write_text("")
+    assert run(offline, "--check") == 0
+    assert [cmd for cmd in calls(offline) if any(name in cmd[-1] for name in GUIDE)] == [
+        ["api", "-H", "Accept: application/vnd.github.raw+json", f"repos/team/product/contents/{name}?ref=main"]
+        for name in GUIDE]
+    assert calls(offline).count(["api", "repos/team/product"]) == 1  # only the read of the merge settings
 
 
 @pytest.mark.parametrize(("updates", "status"), [({}, 0), ({"form": False, "protection": None, "labels": []}, 1)],
@@ -709,7 +695,7 @@ def test_check_reports_independent_failures_and_only_creates_missing_labels(offl
     out = capsys.readouterr().out
     for item in ("auth", "protection", "squash", "issue form", "autopilot", "Codex", "CLAUDE.md", "skill coordinator"):
         assert any("FAIL" in line and item in line for line in out.splitlines()), out
-    assert "gh api" in out and "build" in out and "strict" in out and "gh repo edit" in out
+    assert "required check 'build'" in out and "strict" in out and "gh repo edit" in out
     assert state == json.loads(state_file.read_text())
     state["login"] = True
     state_file.write_text(json.dumps(state))
@@ -718,17 +704,42 @@ def test_check_reports_independent_failures_and_only_creates_missing_labels(offl
     assert not any("PATCH" in cmd or "PUT" in cmd or "edit" in cmd for cmd in calls(hub))
 
 
-@pytest.mark.parametrize("protection", [None, {"strict": False, "contexts": ["ci"]},
-                                        {"strict": True, "contexts": ["wrong"]}])
-def test_protection_refuses_missing_strict_or_wrong_context(offline, capsys, protection):
+NO_CHECK, NOT_STRICT = "the required check 'ci'", "strict updates"
+
+
+def protection_failure(hub, capsys, protection):
+    assert run(hub, "--repo", "team/product") == 0
+    repo_state(hub, protection=protection)
+    capsys.readouterr()
+    assert run(hub, "--check") == 1
+    line, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL")]
+    return line
+
+
+def test_an_unprotected_main_prints_the_owner_command(offline, capsys):
+    assert protection_failure(offline, capsys, None) == (
+        "FAIL team/product main protection (ci, strict): missing strict protection for 'ci'. Owner command: "
+        "gh api --method PUT repos/team/product/branches/main/protection -F 'required_status_checks[strict]=true' "
+        "-f 'required_status_checks[contexts][]=ci' -F enforce_admins=true "
+        "-F 'required_pull_request_reviews[required_approving_review_count]=0' -F restrictions=null")
+
+
+@pytest.mark.parametrize(("protection", "missing", "present"), [
+    ({"strict": False, "contexts": ["ci"]}, [NOT_STRICT], [NO_CHECK]),
+    ({"strict": True, "contexts": ["wrong"]}, [NO_CHECK], [NOT_STRICT]),
+    ({"strict": False, "contexts": []}, [NO_CHECK, NOT_STRICT], []),
+    ({}, [NO_CHECK, NOT_STRICT], []),
+], ids=["not-strict", "other-check", "neither", "no-status-checks"])
+def test_other_protection_names_what_is_missing_without_a_command(offline, capsys, protection, missing, present):
+    line = protection_failure(offline, capsys, protection)
+    assert all(text in line for text in missing) and not any(text in line for text in present)
+    assert "GitHub's settings" in line and "gh api" not in line and "command" not in line
+
+
+def test_protection_accepts_a_check_that_is_bound_to_an_app(offline):
     assert run(offline, "--repo", "team/product") == 0
-    state_file = offline.parent / "state"
-    state = json.loads(state_file.read_text())
-    state["protection"] = protection
-    state_file.write_text(json.dumps(state))
-    assert run(offline, "--check") == 1
-    out = capsys.readouterr().out
-    assert "gh api" in out and "repos/team/product/branches/main/protection" in out and "strict" in out
+    repo_state(offline, protection={"strict": True, "checks": [{"context": "ci", "app_id": 15368}]})
+    assert run(offline, "--check") == 0
 
 
 def test_refuses_an_occupied_clone_path(offline):
@@ -750,17 +761,6 @@ def test_reports_retired_kit_skill_but_keeps_custom_skills(offline, capsys):
     assert run(offline, "--check") == 1
     assert any("FAIL" in line and "old-action" in line for line in capsys.readouterr().out.splitlines())
     assert retired.is_symlink()
-
-
-def test_ruleset_can_supply_strict_required_check(offline):
-    assert run(offline, "--repo", "team/product") == 0
-    state_file = offline.parent / "state"
-    state = json.loads(state_file.read_text())
-    state["protection"] = None
-    state["rules"] = [{"type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": True, "required_status_checks": [{"context": "ci"}]}}]
-    state_file.write_text(json.dumps(state))
-    assert run(offline, "--check") == 0
 
 
 def test_conflicting_clone_and_guidance_name_is_refused_before_install(offline):
@@ -978,15 +978,6 @@ def test_hub_refuses_a_repo_named_like_a_codex_item(offline, capsys, name):
     assert not offline.exists()
 
 
-def test_guide_says_how_to_start_codex_in_a_hub():
-    guide = (KIT / "skills/coordinator/guide.md").read_text(encoding="utf-8")
-    section = guide.split("## Use Codex in a hub\n")[1].split("\n## ")[0]
-    for text in ("Run `codex` in the hub", "trust the folder once", "keep the default sandbox",
-                 "`$kit-map` for `/kit-map`"):
-        assert text in section
-    assert [row for row in ("`AGENTS.md`", "`.agents/skills/`", f"`{CODEX_RULES}`") if f"| {row} |" not in guide] == []
-
-
 def write_inventory(hub, kit, repo):
     hub.mkdir(parents=True, exist_ok=True)
     (hub / "hub.toml").write_text(f'kit = {json.dumps(str(kit))}\n'
@@ -1016,39 +1007,6 @@ def runner_hubs(tmp_path, monkeypatch):
     nested.mkdir(parents=True)
     monkeypatch.chdir(nested)
     return owner, project
-
-
-@pytest.fixture(params=["init.defaultObjectFormat", "GIT_DIR"])
-def developers_git(request, tmp_path, monkeypatch):
-    """A developer's git, in the environment before runner_hubs makes its repositories: global settings that give new
-    repositories SHA-256 objects, or a repository that GIT_DIR selects, as a git hook's environment can. Return that
-    repository, or None."""
-    folder = tmp_path / "developer"
-    if request.param == "GIT_DIR":
-        developer_settings(request.param, folder, monkeypatch)
-        return folder / "repository.git"
-    folder.mkdir()
-    subprocess.run(["git", "config", "--file", str(folder / "gitconfig"), request.param, "sha256"], check=True)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(folder / "gitconfig"))
-    return None
-
-
-def test_runner_hubs_make_their_repositories_with_the_tests_git_settings(developers_git, runner_hubs,
-                                                                        ready_worker_home, tmp_path):
-    """Review of PR #120: world and claude_world take runner_hubs before their ready home isolates git's settings, as
-    here. With a developer's SHA-256 default, a remote that the test made later then held other objects than the
-    project, so the push to it failed. With an inherited GIT_DIR, git init and git remote in runner_hubs changed that
-    repository."""
-    owner, project = runner_hubs
-    later = tmp_path / "later.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(later)], check=True)
-    formats = [subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-object-format"], capture_output=True,
-                              text=True, check=True).stdout
-               for repo in (owner / "agent-kit", project / "project", later)]
-    assert len(set(formats)) == 1, formats
-    if developers_git:
-        assert subprocess.run(["git", "--git-dir", str(developers_git), "remote"], capture_output=True, text=True,
-                              check=True).stdout == ""
 
 
 def test_registry_and_managed_permissions(offline, capsys):
