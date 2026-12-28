@@ -1,6 +1,6 @@
 # Plan and file issues
 
-Plan with the owner in the repo responsible for each change. For engineering design use pstack's architect skill. When filing, draft the body from `$kit/templates/github/ISSUE_TEMPLATE/task.yml`, with each form label as a level-three heading. Include the done check and its proof.
+Plan with the owner in the repo responsible for each change. For engineering design, ask the owner to type `/pstack:architect`, because an agent cannot start that skill. When filing, draft the body from `$kit/templates/github/ISSUE_TEMPLATE/task.yml`, with each form label as a level-three heading. Include the done check and its proof.
 
 ## Agree the phases
 
@@ -29,6 +29,25 @@ python3 "$kit/workers/issue_check.py" --repo "$repo" "$draft"
 ```
 
 Correct errors. Resolve warnings about active work by narrowing paths or sequencing issues. File the validated body with `gh issue create --repo "$repo" --title "$title" --body-file "$draft" --milestone "$phase"` and record the issue number.
+
+## Suggest pstack for an issue
+
+The `pstack` label makes autopilot start the issue's worker and fix rounds in pstack's poteto-mode.
+Suggest the label, with your reason, when you show the owner the draft issue. The owner approves it with the issue.
+
+- **Yes:** a bug with an unknown cause, a new design, or a change across many parts.
+- **No:** text, media, settings, or a small change with clear steps.
+
+After the owner approves the label, create it if the repo does not have it, and add it to the issue.
+Do this before you add the `autopilot` label, because a queue that runs can start the worker at once.
+
+```sh
+gh label list --repo "$repo" --limit 1000000 --json name --jq '.[].name' | grep -qx pstack ||
+  gh label create pstack --repo "$repo" --description "Autopilot starts workers in pstack poteto-mode"
+gh issue edit "$n" --repo "$repo" --add-label pstack
+```
+
+Only autopilot reads the label. When you start the worker with `run_workers.py`, add `--pstack "$n"`.
 
 ## Test the context with a fresh agent
 

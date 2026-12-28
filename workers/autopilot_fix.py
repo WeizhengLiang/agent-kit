@@ -9,6 +9,11 @@ import run_workers as launcher
 
 
 class FixSteps:
+    @property
+    def pstack(self):
+        """Whether the owner chose pstack for the issue. Its worker and fix rounds then start in poteto-mode."""
+        return "pstack" in tags(self.issue)
+
     def require_unblocked(self):
         for dep in blockers(self.issue["body"]):
             if gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"] != "CLOSED":
@@ -28,7 +33,7 @@ class FixSteps:
             return run(cmd, **kw)
 
         try:
-            report = launcher.work(self.issue["number"], Path(self.repo), False, False, guarded,
+            report = launcher.work(self.issue["number"], Path(self.repo), self.pstack, False, guarded,
                                    start_point=self.start, engine=self.engine, issue=self.issue)
         except launcher.IssueChanged as exc:
             raise Stale(str(exc)) from exc
@@ -78,7 +83,8 @@ class FixSteps:
                 baseline = run(["git", "write-tree"], cwd=wt).stdout.strip()
 
         engine = launcher.ENGINES[self.engine]
-        prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], False, self.engine)
+        prompt = launcher.brief(self.issue["number"], self.issue["title"], self.issue["body"], self.pstack,
+                                self.engine)
         prompt += f"\nFix PR #{self.pr['number']} at {head}.\n{details}\n"
         cmd = engine.command(wt, scratch / "fix.md", run(["uv", "cache", "dir"]).stdout.strip())
         # A fix round resolves its own model, which can be newer than the first build's.

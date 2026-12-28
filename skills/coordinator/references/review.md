@@ -1,6 +1,6 @@
 # Review a worker PR
 
-Use the shipping playbook in pstack's poteto-mode skill for the verdict. It counts only when an independent agent runs the change as a user would.
+The verdict counts only when an independent agent runs the change as a user would.
 
 1. Read the linked issue, its Allowed paths, and the worker report in the PR body.
    Record the base and head with `gh pr view "$pr" --repo "$repo" --json body,baseRefOid,headRefOid,closingIssuesReferences`.
