@@ -127,21 +127,24 @@ The run loads the repository's own `CLAUDE.md`. It excludes the hub's `CLAUDE.md
 The run carries `--name <worktree>`, so `workers/issue_check.py` sees it as active work.
 
 The Codex home must not set `service_tier`, so a launch without `--fast` never uses fast mode. Setup removes the key.
-Each Codex run also passes `-c service_tier="default"`, or `"fast"` with `--fast`, which outranks a trusted checkout's `.codex/config.toml`.
+Each Codex run also passes `-c service_tier="default"`, or `"fast"` with `--fast`.
 
 Setup writes two permission profiles to the Codex home and selects `agent-kit-worker` with `default_permissions`.
-Each Codex worker run, a launch or an autopilot fix round, also passes `-c default_permissions="agent-kit-worker"`, which outranks a trusted checkout's `.codex/config.toml`.
+Each Codex worker run, a launch or an autopilot fix round, also passes `-c default_permissions="agent-kit-worker"`.
 That profile extends Codex's `:workspace` profile. It writes to the worktree, the uv cache (`--add-dir`) and the temp folders, keeps `.git`, `.agents`, `.codex` and `.aws` read-only in them, and has network.
 Each Codex review passes `-c default_permissions="agent-kit-reviewer"`. That profile extends `:read-only` without network: the reviewer reads the PR checkout and writes nothing.
 A review reads PR content that workers wrote. If it could read a credential, it could quote it in the review that autopilot posts on the PR.
 Both profiles deny reads of the same credential stores as the Claude settings, with the worker Claude home in place of the worker Codex home.
 They also deny the Codex home's `auth.json`. Runs keep reading the rest of that home, which holds pstack.
 No Codex run passes `-s`/`--sandbox`. That flag, or `sandbox_mode` in any loaded config, makes Codex ignore every permission profile and use its older sandbox, which reads every file.
+So no Codex launch, fix round or review starts in a project with its own `.codex/config.toml`. The error names the file. Remove it from the project.
+The check looks in the run folder and in each folder above it, up to the nearest folder that holds `.git`. It does not open the file, and the home's trust settings make no difference.
+Setup removes `project_root_markers` from the home, because with it Codex could look above that folder.
 A `--dry-run` line shows the profile as `-c 'default_permissions="agent-kit-worker"'`.
 Setup removes `sandbox_mode` from the home. It keeps `[sandbox_workspace_write]`, which only the older sandbox reads.
 Setup also removes `developer_instructions`, where an earlier setup wrote a warning while workers ran in the older sandbox. Workers take their instructions from the brief.
 Setup ends with the readiness check that each launch runs, so it fails on a home that a launch would refuse, for example before the worker login.
-The readiness check refuses `sandbox_mode`, `developer_instructions`, a missing profile, a profile with a missing deny and a profile that setup does not write.
+The readiness check refuses `sandbox_mode`, `developer_instructions`, `project_root_markers`, a missing profile, a profile with a missing deny and a profile that setup does not write.
 
 The live probe measures each read in a real `codex exec` run: one with the launcher's command and one under the profile that the review command selects.
 A review reviews a diff, so the probe runs `codex exec` under the review profile instead of the review command itself.
