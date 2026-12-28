@@ -429,6 +429,47 @@ def test_claude_fix_round_uses_the_same_engine(claude_world):
     assert claude_world.has("git", "push") and claude_world.has("gh", "pr", "merge")
 
 
+POTETO_MODE = {"claude": "/pstack:poteto-mode\n\n", "codex": "$pstack:poteto-mode\n\n"}
+
+
+def world_with_issue_labels(request, engine, *names):
+    """The world that builds with this engine, whose issue has these labels besides autopilot. Return the brief that
+    its worker gets without the pstack label too."""
+    w = request.getfixturevalue("world" if engine == "codex" else "claude_world")
+    w.issues = [make_issue(1, tags=("autopilot", *names))]
+    return w, run_workers.HEADER.format(n=1, title="Task 1", body=w.issues[0]["body"])
+
+
+@pytest.mark.parametrize("pstack", [True, False], ids=["pstack", "no-label"])
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_pstack_label_starts_the_worker_in_poteto_mode_and_its_pr_says_so(request, monkeypatch, engine, pstack):
+    w, brief = world_with_issue_labels(request, engine, *["pstack"] * pstack)
+    w.prs = []
+    bodies = []
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "create"]:
+            bodies.append(cmd[cmd.index("--body") + 1] if "--body" in cmd else kw["input"])
+        return w.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert w.execute() == 0
+    assert w.prompts[0] == (POTETO_MODE[engine] if pstack else "") + brief
+    label = run_workers.ENGINES[engine].label
+    assert [line for body in bodies for line in body.splitlines() if line.startswith("Worker: ")] == [
+        f"Worker: {label}, pstack poteto-mode." if pstack else f"Worker: {label}."]
+
+
+@pytest.mark.parametrize("pstack", [True, False], ids=["pstack", "no-label"])
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_pstack_label_starts_each_fix_round_in_poteto_mode(request, engine, pstack):
+    w, brief = world_with_issue_labels(request, engine, *["pstack"] * pstack)
+    w.verdict = {"verdict": "changes", "findings": ["fix parser"]}  # until both fix rounds are used
+    assert w.execute() == 0
+    start = (POTETO_MODE[engine] if pstack else "") + brief
+    assert [p for p in w.prompts if "\nFix PR #20 at " in p] == [
+        f'{start}\nFix PR #20 at {head}.\nReview requested changes:\n["fix parser"]\n' for head in (HEAD, COMMIT)]
+
+
 def test_failed_claude_launch_is_a_failure(claude_world):
     claude_world.prs = []
     claude_world.worker_exit = 1
