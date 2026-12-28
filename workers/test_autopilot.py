@@ -771,6 +771,31 @@ def test_running_launch_keeps_its_paths_from_other_launches(world):
         ["issue#1", *LAUNCH], overlap, ["issue#1", "wait", "worker already running"], overlap]
 
 
+@pytest.mark.parametrize(("change", "launched"), [
+    ({"state": "CLOSED"}, [("issue#1", 0), ("issue#3", 1), ("issue#2", 2), ("issue#3", 2)]),
+    ({"body": issue(1, "docs/**")["body"]}, [("issue#1", 0), ("issue#1", 2), ("issue#2", 2)]),
+], ids=["closed", "edited"])
+def test_running_launch_keeps_the_paths_it_started_with_until_it_ends(world, change, launched):
+    """Review of PR #187. Three ticks. The owner closes #1 or edits its paths while its worker runs, which ends before
+    the third tick. An edited issue keeps its current paths too."""
+    world.prs = []
+    world.issues = [issue(1), issue(2, "src/file.py")]
+    started = []
+
+    def start(job, scratch):
+        started.append((job.item, world.clock))
+        if world.clock:
+            return SimpleNamespace(poll=lambda: 0)
+        world.issues[0].update(change)
+        world.issues.append(issue(3, "docs/file.md"))
+        return still_running()
+    two_ticks(world, start, "--hours", "0.0007")  # three ticks
+    assert started == launched
+    rows = [r[1:4] for r in world.rows()]
+    assert rows.count(["issue#2", "skip", "allowed path src/file.py overlaps #1's src/**"]) == 2
+    assert rows.count(["issue#3", "skip", "allowed path docs/file.md overlaps #1's docs/**"]) == 2 * ("body" in change)
+
+
 @pytest.mark.parametrize("first", ["not-opened", "unlinked", "closed", "issue-not-approved"])
 def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_stops_a_second_launch(world, capsys, first):
     """After #76's launch, GitHub shows no PR from its branch yet, or does not link PR #107 to #76 yet, or shows PR #107

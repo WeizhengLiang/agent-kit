@@ -131,8 +131,10 @@ class Queue:
                    re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)}
         busy = self.running.keys() | issue_check.running_issues(remote)  # the issues that take a worker slot
         # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree.
-        taken = [path for n in sorted(busy | linked | folders.keys()) if n in issues
-                 for path in reserved(n, issues[n]["body"])]
+        # A running step also keeps the paths it started with if the owner closes or edits its issue meanwhile.
+        scopes = {(n, issues[n]["body"]) for n in busy | linked | folders.keys() if n in issues}
+        scopes |= {(n, job.issue["body"]) for n, (job, _, _) in self.running.items()}
+        taken = [path for n, body in sorted(scopes) for path in reserved(n, body)]
         active = bool(self.running)
         start_point = ""
 
