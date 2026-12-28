@@ -110,25 +110,19 @@ def review_diff(wt):
 
 
 def lens_prompt(lens):
-    """The review instructions that a lens with checks adds before the issue.
-
-    With the blocking bar "all", the default, they are the instructions of a lens before the bar, byte for byte.
-    """
-    first = {level: next((c.id for c in lens.checks if c.level == level), None) for level in review_lens.LEVELS}
-    contract = lens.blocking == "contract"
-    bar = ", and its blocking bar is contract" if contract else ""
-    lines = [f"Apply this review lens from main. Its mode is {lens.mode}{bar}.", f"Judge: {lens.judge}", "Checks:",
-             *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
+    """The review instructions that a lens with checks adds before the issue."""
+    lines = [f"Apply this review lens from main. Its mode is {lens.mode}, and its blocking bar is {lens.blocking}.",
+             f"Judge: {lens.judge}", "Checks:", *(f"- {c.id} [{c.level}] {c.text}" for c in lens.checks)]
     if lens.ignore:
         lines += ["Ignore:", *(f"- {item}" for item in lens.ignore)]
-    lines += ["Rules:", *(contract_rules if contract else all_rules)(lens, first),
+    lines += ["Rules:", *contract_rules(lens),
               "- An item under Ignore is never a finding or a note.",
               "- Each finding and each note is a plain string. Any finding requests changes. "
               "Notes never change the verdict."]
     return "\n".join(lines) + "\n\n"
 
 
-def contract_rules(lens, first):
+def contract_rules(lens):
     """The rules of the contract bar: only an unmet Done check item, or a failed [required] check in block mode, is a
     finding. They change only what the reviewer is asked: apply_lens still makes any finding request changes, and no
     code reads the "Done <n>:" that they ask for.
@@ -136,6 +130,7 @@ def contract_rules(lens, first):
     A Done check item holds as its words and its named tests read. On PR #139, each finding stretched an item to a
     case that it did not name, such as a second origin URL where the item said "the URL".
     """
+    first = {level: next((c.id for c in lens.checks if c.level == level), None) for level in review_lens.LEVELS}
     required = lens.mode == "block" and first["required"]
     lines = ["- The blocking bar is contract. A finding is only an unmet Done check item" +
              (", or a [required] check that the change fails." if required else "."),
@@ -156,23 +151,6 @@ def contract_rules(lens, first):
     lines.append(f"- Every other problem is a note, never a finding: {', '.join(kinds[:-1])}, and {kinds[-1]}. "
                  "Put each note only in the notes list, with a short reason. A note about a lens check starts with "
                  f'the check id and a colon, for example "{example}: ...".')
-    return lines
-
-
-def all_rules(lens, first):
-    """The rules of the bar "all", the rules of a lens before the bar: any problem can be a finding."""
-    lines = ["- An unmet Done check item is always a finding, as without the lens. Write it without a lens "
-             "check id, also when it repeats a lens check. The rules below cover the other lens problems."]
-    if lens.mode == "shadow":
-        lines.append("- The mode is shadow, so a lens problem is a note that starts with the check id and a colon, "
-                     f'for example "{lens.checks[0].id}: ...".')
-    else:
-        if first["required"]:
-            lines.append("- A [required] check that the change fails is a finding that starts with the check id and "
-                         f'a colon, for example "{first["required"]}: ...".')
-        if first["advice"]:
-            lines.append("- A problem with an [advice] check is a note that starts with the check id and a colon, "
-                         f'for example "{first["advice"]}: ...".')
     return lines
 
 
