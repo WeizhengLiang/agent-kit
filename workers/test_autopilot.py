@@ -191,6 +191,10 @@ class World:
                 pending = self.clock < self.ci_done
                 out = [{"check_runs": [dict(c, status="in_progress", conclusion=None) if pending else c
                                        for c in self.checks]}]
+            elif cmd[1] == "api" and "/compare/" in cmd[2]:  # GitHub's comparison of main with a head
+                base, head = cmd[2].removeprefix(f"repos/{REPO}/compare/").split("...")
+                assert base == "main" and cmd[3:] == ["--jq", ".behind_by"]
+                out = str(len(self.mains) - 1 - self.mains.index(self.merged.get(head, BASE)))
             elif cmd[1:3] == ["pr", "create"]:
                 self.prs.append(pr())
                 out = self.prs[-1]["url"]
@@ -796,33 +800,38 @@ def test_kept_approval_that_waits_for_a_skipped_check_keeps_no_pr_waiting(world)
                     REVIEW]
 
 
-def test_approval_that_github_shows_behind_after_an_update_without_effect_keeps_no_pr_waiting(world):
-    """Review of PR #182. Four ticks. PR #107's review approves it, then its required check ends as skipped, and GitHub
-    shows the head BEHIND although it has main's tip. Its update changes nothing, so in the third tick PR #107 waits
-    for the check and PR #108 takes its step. PR #108 merges, so PR #107 is behind again and gets its update."""
+def test_approvals_that_github_shows_behind_though_they_have_mains_tip_keep_no_pr_waiting(world):
+    """Review of PR #182. Four ticks. The reviews of PR #106 and PR #107 approve them, then their required checks end as
+    skipped, and GitHub shows both heads BEHIND although they have main's tip. They took turns at updates that changed
+    nothing, and PR #108 never got its step. Once PR #108 merged, both are behind, so the lower number gets its
+    update."""
     overlapping_prs(world)
-    world.prs[1]["headRefOid"] = SECOND_COMMIT
-    world.checks = [check(name=REQUIRED), check(head=SECOND_COMMIT, name=REQUIRED)]
+    world.issues.append(issue(77, "workers/run_workers.py"))
+    world.prs.append(pr(106, 77))
+    heads = {106: COMMIT, 107: SECOND_COMMIT, 108: HEAD}
+    for pull in world.prs:
+        pull["headRefOid"] = heads[pull["number"]]
+    world.checks = [check(head=head, name=REQUIRED) for head in heads.values()]
     started = []
 
     def start(job, scratch):
         started.append((job.item, job.action))
-        if job.action == "update":
-            return inline_job(job, scratch)
-        if job.item == "pr#107":  # what the review step reports to the queue
-            (scratch / "approval").write_text(SECOND_COMMIT)
-            world.checks[1]["conclusion"] = "skipped"
-            world.prs[1]["mergeStateStatus"] = "BEHIND"
-        else:
+        if job.item == "pr#108":
             world.prs[0]["state"], world.issues[1]["state"] = "MERGED", "CLOSED"
+            world.mains.append(MAIN)
+        elif job.action == "review":  # what the review step reports to the queue
+            (scratch / "approval").write_text(job.pr["headRefOid"])
+            next(c for c in world.checks if c["head_sha"] == job.pr["headRefOid"])["conclusion"] = "skipped"
+            next(p for p in world.prs if p["number"] == job.pr["number"])["mergeStateStatus"] = "BEHIND"
         return SimpleNamespace(poll=lambda: 0)
     two_ticks(world, start, "--hours", "0.0009")  # four ticks
-    rows = [r[1:4] for r in world.rows() if r[1].startswith("pr#")]
-    update = ["pr#107", "update", "behind or conflicting with main"]
-    assert rows == [["pr#107", "review", "head checks passed"], SECOND, update, SECOND,
-                    ["pr#107", "wait", f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND"], REVIEW,
-                    update]
-    assert started == [("pr#107", "review"), ("pr#107", "update"), ("pr#108", "review"), ("pr#107", "update")]
+    assert started == [("pr#106", "review"), ("pr#107", "review"), ("pr#108", "review"), ("pr#106", "update")]
+    waits = f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND"
+    assert [r[1:4] for r in world.rows() if r[1].startswith("pr#")][-5:] == [
+        ["pr#106", "wait", waits], ["pr#107", "wait", waits], REVIEW,
+        ["pr#106", "update", "behind or conflicting with main"],
+        ["pr#107", "wait", "PR #106 goes first: allowed path workers/run_workers.py overlaps #77's "
+                           "workers/run_workers.py"]]
 
 
 def test_later_pr_names_the_pr_whose_step_still_runs(world):

@@ -91,7 +91,6 @@ class Queue:
         self.args, self.log, self.start = args, log, start
         self.running = {}
         self.approvals = {}  # PR number: approved head or "", issue number and issue body at the review
-        self.current = set()  # PR heads that an update found up to date with main since the last poll
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
@@ -103,7 +102,6 @@ class Queue:
 
     def collect(self):
         finished = False
-        self.current = set()
         for n, (job, proc, scratch) in list(self.running.items()):
             result = proc.poll()
             if result is not None:
@@ -116,8 +114,6 @@ class Queue:
                 opened = Path(scratch.name) / "opened"
                 if opened.is_file():
                     self.opened[n] = int(opened.read_text(encoding="utf-8"))
-                if (Path(scratch.name) / "current").is_file():
-                    self.current.add(job.pr["headRefOid"])
                 approval = Path(scratch.name) / "approval"
                 if approval.is_file():  # an item that ended before it reported leaves the PR's approval as it was
                     self.approvals[job.pr["number"]] = (approval.read_text(encoding="utf-8"), job.issue["number"],
@@ -408,9 +404,7 @@ class Queue:
             # The merge step updates a branch that main moved past. It merges without a second review
             # if the update brought only main's content.
             resume = job.approved and not pr["isDraft"]
-            # GitHub can show BEHIND for a while after the head got main's tip. So the poll after an update that found
-            # nothing to merge goes by the head's checks. The poll after that one updates again: main can have moved.
-            behind = pr["mergeStateStatus"] == "BEHIND" and pr["headRefOid"] not in self.current
+            behind = pr["mergeStateStatus"] == "BEHIND"
             if reviews_exhausted:
                 job.action, reason = "needs-owner", "two invalid reviews"
             elif any(paused):
@@ -420,10 +414,21 @@ class Queue:
             else:
                 job.checks = job.head_checks(pr)
                 job.action, reason = ci_state(job.checks, job.required_check)
+                # An update of an approved head that is behind runs its checks again. GitHub can show BEHIND for a
+                # while after the head got main's tip, so ask GitHub's comparison of the branches, as gh pr
+                # update-branch does. The owner's checkout can lack the head, or have a shallow history.
+                if behind and job.action != "review":
+                    try:
+                        behind = gh(self.repo, "api", f"repos/{remote}/compare/main...{pr['headRefOid']}",
+                                    "--jq", ".behind_by") != 0
+                    except ERRORS as exc:  # a later poll asks again, and the other items go on
+                        job.record("wait", f"reading whether {pr['headRefOid']} has main's tip failed: {detail(exc)}")
+                        active = True
+                        continue
                 if resume and job.action == "review":
                     job.action, reason = "merge", f"kept approval of {job.approved}; " + (
                         "behind main" if behind else reason)
-                elif behind:  # an approved head whose checks did not pass. The update runs them again.
+                elif behind:
                     job.action, reason = "update", "behind or conflicting with main"
                 elif job.action == "fix" and fixes_exhausted:
                     job.action, reason = "needs-owner", "two fix rounds used"

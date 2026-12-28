@@ -8,8 +8,8 @@ import pytest
 import autopilot as ap
 from autopilot_ci import CiDidNotRun
 from new_hub import FIX_LABELS
-from test_autopilot import (BASE, CHECKS_PENDING, HEAD, REPO, REQUIRED, URL, check, inline_job, labels,
-                            ready_worker_home, runner_hubs, two_ticks, world)
+from test_autopilot import (BASE, CHECKS_PENDING, HEAD, REPO, REQUIRED, URL, check, labels, ready_worker_home,
+                            runner_hubs, two_ticks, world)
 
 # The annotation on every job GitHub refused to start from 2026-12-08 23:31 UTC.
 NOT_STARTED = ("The job was not started because recent account payments have failed or your spending limit "
@@ -49,24 +49,28 @@ def test_no_review_or_merge_starts_until_the_required_check_succeeded(world, ste
         "wait", f"{CHECKS_PENDING}{result}, merge state CLEAN"]
 
 
-@pytest.mark.parametrize(("conclusion", "step", "reason"), [
-    ("success", "review", "head checks passed"), ("failure", "fix", "failed checks on head"),
-    ("skipped", "wait", f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND")])
-def test_checks_decide_the_step_after_an_update_finds_a_head_that_github_shows_behind_up_to_date(
-        world, monkeypatch, conclusion, step, reason):
-    """Two ticks. Without this, the head gets an update each time until GitHub stops showing BEHIND."""
-    world.prs[0]["mergeStateStatus"] = "BEHIND"
-    world.checks = [check(name=REQUIRED, conclusion=conclusion)]
-
-    def run(cmd, **kw):
-        if cmd[:3] == ["gh", "pr", "update-branch"]:
-            return subprocess.CompletedProcess(cmd, 0, "✓ PR branch already up-to-date", "")
-        return world.run(cmd, **kw)
-    monkeypatch.setattr(subprocess, "run", run)
-    two_ticks(world, lambda job, scratch: inline_job(job, scratch) if job.action == "update" else
-              SimpleNamespace(poll=lambda: 0))
-    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"] == [
-        ["update", "behind or conflicting with main"], [step, reason]]
+@pytest.mark.parametrize("main_moved", [False, True])
+@pytest.mark.parametrize(("checks", "step", "reason"), [
+    ([check(name=REQUIRED, conclusion="failure")], "fix", "failed checks on head"),
+    ([check(name=REQUIRED), check(conclusion="failure")], "fix", "failed checks on head"),
+    ([check(name=REQUIRED, conclusion="skipped")], "wait",
+     f"{CHECKS_PENDING}; it finished with skipped, merge state BEHIND"),
+    ([check(name=REQUIRED), check(status="in_progress", conclusion=None)], "wait",
+     f"{CHECKS_PENDING}, merge state BEHIND"),
+], ids=["required-failed", "other-failed", "skipped", "other-running"])
+def test_approved_head_that_github_shows_behind_gets_an_update_only_if_main_moved(world, checks, step, reason,
+                                                                                main_moved):
+    """Two ticks. The first tick's review approves the head, and then its checks run again. GitHub shows it BEHIND,
+    also if it has main's tip. An update would then change nothing, so the checks decide the step."""
+    def start(job, scratch):
+        (scratch / "approval").write_text(HEAD)  # what the review step reports to the queue
+        world.prs[0]["mergeStateStatus"], world.checks = "BEHIND", checks
+        if main_moved:
+            world.move_main()
+        return SimpleNamespace(poll=lambda: 0)
+    two_ticks(world, start)
+    assert [r[2:4] for r in world.rows() if r[1] == "pr#20"] == [["review", "head checks passed"], (
+        ["update", "behind or conflicting with main"] if main_moved else [step, reason])]
 
 
 @pytest.mark.parametrize(("state", "action"), [("PENDING", "wait"), ("FAILURE", "fix")])
