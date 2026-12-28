@@ -38,7 +38,8 @@ for repo, data in github.items():
         "milestones": ["api", f"repos/{repo}/milestones?state=all&per_page=100", "--paginate", "--slurp"],
         "issues": ["issue", "list", "--repo", repo, "--state", "all", "--limit", "1000000", "--json",
                    "state,milestone"],
-        "prs": ["pr", "list", "--repo", repo, "--state", "merged", "--limit", "20", "--json", "number,body"]}
+        "prs": ["pr", "list", "--repo", repo, "--state", "merged", "--limit", "1000000", "--json",
+                "number,body,mergedAt"]}
     for name, command in commands.items():
         if args == command:
             if name in data.get("down", ()):
@@ -221,6 +222,12 @@ def milestone(number, title, state="open"):
 
 def issues(number, *states):
     return [{"state": state, "milestone": number and {"number": number, "title": "x"}} for state in states]
+
+
+def merged(*prs):
+    """PRs as gh lists them, the newest number first. They are given as (number, body), in the order of their merges."""
+    return sorted(({"number": number, "body": body, "mergedAt": f"2026-12-{day:02}T08:00:00Z"}
+                   for day, (number, body) in enumerate(prs, 1)), key=lambda pr: pr["number"], reverse=True)
 
 
 # Item 1: which hubs the map shows
@@ -501,13 +508,22 @@ def test_work_counts_the_last_merged_prs(kit, tools, product):
     bodies = [worker.format("claude -p"), worker.format("codex exec, pstack poteto-mode").replace("\n", "\r\n"),
               "Closes #5.\n\nMade by the session: the owner asked for it here.", "Closes #6.",
               "The line `Made by the session: <reason>` is missing.\nA Worker: did not do this.", ""]
-    tools.github({"octo/site": {"prs": [{"number": 90 - i, "body": body} for i, body in enumerate(bodies)]},
-                  "octo/api": {"prs": [{"number": 7, "body": bodies[2]}]}})
+    tools.github({"octo/site": {"prs": merged(*enumerate(reversed(bodies), 85))},
+                  "octo/api": {"prs": merged((7, bodies[2]))}})
     assert read_map(kit, cwd=product)[str(product), "Who did the work"] == [
         ["Repo", "By a worker", "By the session", "No reason given"],
         ["octo/site", "2", "4", "3: #87, #86, #85"],
         ["octo/api", "0", "1", "0"],
     ]
+
+
+def test_the_last_merged_prs_are_the_last_by_merge_time(kit, tools, product):
+    """Review of PR #158: gh lists PRs by creation, so its first 20 can miss an old PR that merged today."""
+    # 25 PRs. The two newest merged first and the oldest merged last, so #5 to #23 and #1 are the last 20.
+    order, session = [25, 24, *range(2, 24), 1], {25, 24, 4, 5, 1}
+    tools.github({"octo/site": {"prs": merged(*((n, "Closes #40." if n in session else "Worker: claude -p.")
+                                               for n in order))}, "octo/api": {}})
+    assert read_map(kit, cwd=product)[str(product), "Who did the work"][1] == ["octo/site", "18", "2", "2: #1, #5"]
 
 
 def test_the_launcher_writes_the_line_that_the_map_counts():
@@ -519,7 +535,7 @@ def test_the_launcher_writes_the_line_that_the_map_counts():
 
 @pytest.mark.parametrize("down", [["milestones"], ["issues"], ["prs"], ["milestones", "issues", "prs"]])
 def test_a_section_says_that_github_cannot_be_read(kit, tools, product, down):
-    prs = [{"number": 9, "body": "Worker: claude -p."}]
+    prs = merged((9, "Worker: claude -p."))
     tools.github({"octo/site": {"down": down, "prs": prs}, "octo/api": {"prs": prs}})
     tools.run(work_item(kit, product / "site", "pr#90", "review"))
     found = read_map(kit, cwd=product)

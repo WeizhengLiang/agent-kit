@@ -38,7 +38,7 @@ HOMES = {
     "codex": ("worker_codex_home", "config.toml", tomllib.loads, setup_codex_home.MODEL_KEYS),
     "claude-code": ("worker_claude_home", "settings.json", json.loads, ("model",)),
 }
-MERGED_PRS = "20"  # the last merged PRs of each repo that show who did the work
+MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
 # A kit script in a Python process, and its arguments.
 SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr)\.py (.+)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
@@ -266,7 +266,10 @@ def phases(repo):
 
 def merged_work(repo):
     """The row that counts who made the repo's last merged PRs. The launcher writes a "Worker:" line into its PRs."""
-    prs = gh(None, "pr", "list", "--repo", repo, "--state", "merged", "--limit", MERGED_PRS, "--json", "number,body")
+    # gh lists PRs by creation and cannot sort them by merge, so its own limit could drop an old PR that merged today.
+    prs = gh(None, "pr", "list", "--repo", repo, "--state", "merged", "--limit", LIST_LIMIT,
+             "--json", "number,body,mergedAt")
+    prs = sorted(prs, key=lambda pr: pr["mergedAt"], reverse=True)[:MERGED_PRS]
     session = [pr for pr in prs if not re.search(r"(?m)^Worker: ", pr["body"])]
     unexplained = [f"#{pr['number']}" for pr in session if not re.search(r"(?m)^Made by the session:", pr["body"])]
     return [(repo, len(prs) - len(session), len(session),
