@@ -193,20 +193,29 @@ def test_fix_round_that_stops_as_stale_gives_its_label_back(world, round_):
 
 
 @pytest.mark.parametrize("why", ["origin refuses it", "the author pushes first", "origin takes it, and Git fails"])
-def test_fix_round_whose_push_fails_is_a_failure_and_keeps_its_label(world, monkeypatch, why):
+@pytest.mark.parametrize("kind", ["changes", "ci"])
+def test_last_fix_round_whose_push_fails_keeps_its_label_and_hands_an_unchanged_head_to_the_owner(world, monkeypatch,
+                                                                                                  kind, why):
     """Git can publish the last round's commit and still fail, as when it runs out of time before it reads origin's
-    reply. So a failed push costs the round, whatever origin did. The next poll finds the PR with or without the commit:
-    it asks for the owner if the checks still fail, or reviews the author's head."""
+    reply. So a failed push costs the round, whatever origin did. Review of PR #182: after a refused push for review
+    findings, the next poll reviewed the unchanged head again, and an approval merged it without the fixes. So the round
+    asks for the owner, as any failed last round does. A head that changed goes on: the next poll reviews it, or asks
+    for the owner if its checks fail."""
     pull = world.prs[0]
     pull["labels"] = labels(ap.FIX_LABELS[0])
-    world.checks = [check(conclusion="failure")]
+    if kind == "changes":
+        world.verdict = {"verdict": "changes", "findings": ["handle the empty list"]}
+        world.after_fix = lambda: setattr(world, "verdict", {"verdict": "approve", "findings": []})
+    else:
+        world.checks = [check(conclusion="failure")]
 
     def run(cmd, **kw):
         if cmd[:2] != ["git", "push"]:
             return world.run(cmd, **kw)
         if why == "origin takes it, and Git fails":
             world.run(cmd, **kw)
-            world.checks = [check(head=COMMIT, conclusion="failure")]  # the fix does not pass its check
+            if kind == "ci":
+                world.checks = [check(head=COMMIT, conclusion="failure")]  # the fix does not pass its check
             raise subprocess.TimeoutExpired(cmd, 60)
         world.calls.append(list(cmd))
         if why == "the author pushes first":
@@ -215,16 +224,23 @@ def test_fix_round_whose_push_fails_is_a_failure_and_keeps_its_label(world, monk
     monkeypatch.setattr(subprocess, "run", run)
     world.execute()
     rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
-    assert rows[:2] == [["fix", "failed checks on head"], ["label", f"pr#20 {ap.FIX_LABELS[-1]}"]], rows
-    assert rows[2][0] == "failure" and "'git', 'push'" in rows[2][1] and not any(r[0] == "unlabel" for r in rows), rows
+    rows = rows[rows.index(["label", f"pr#20 {ap.FIX_LABELS[-1]}"]) + 1:]
+    handoff = [["label", "pr#20 needs-owner"], ["label", "issue#1 needs-owner"]]
+    if why == "origin refuses it":
+        assert rows[:2] == handoff, rows
+        rows = rows[2:]
+    assert rows[0][0] == "failure" and "'git', 'push'" in rows[0][1] and not any(r[0] == "unlabel" for r in rows), rows
     assert sum(c[:2] == ["git", "push"] for c in world.calls) == 1
-    if why == "the author pushes first":
-        assert len(world.prompts) == 2 and SECOND_COMMIT in world.prompts[1]
-        assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS)
+    runs = 1 + (kind == "changes")  # the fix round, after the review that asked for it
+    if why == "origin refuses it" or (why == "origin takes it, and Git fails" and kind == "ci"):
+        if why != "origin refuses it":
+            assert rows[1:4] == [["needs-owner", "two fix rounds used"], *handoff], rows
+        assert len(world.prompts) == runs and pull["state"] == "OPEN" and not world.has("gh", "pr", "merge")
+        assert ap.tags(pull) == {*ap.FIX_LABELS, "needs-owner"} and "needs-owner" in ap.tags(world.issues[0])
     else:
-        assert rows[3:6] == [["needs-owner", "two fix rounds used"], ["label", "pr#20 needs-owner"],
-                             ["label", "issue#1 needs-owner"]], rows
-        assert len(world.prompts) == 1 and pull["state"] == "OPEN"
+        assert len(world.prompts) == runs + 1 and pull["headRefOid"] in world.prompts[-1]
+        assert pull["headRefOid"] == (SECOND_COMMIT if why == "the author pushes first" else COMMIT)
+        assert pull["state"] == "MERGED" and ap.tags(pull) == set(ap.FIX_LABELS)
 
 
 @pytest.mark.parametrize("last_verdict", ["approve", "changes"])

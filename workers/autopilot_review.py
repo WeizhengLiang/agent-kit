@@ -5,6 +5,7 @@ import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 
+from autopilot_ci import ci_state
 from autopilot_github import Stale, run, tags
 from new_hub import INVALID_REVIEW_LABELS
 import review_grade
@@ -260,10 +261,14 @@ class ReviewStep:
         lens = main_lens(wt, lambda why: self.record("lens", why))
 
         def ready():
-            # The PR can change while the review waits for a slot.
+            # The PR and its checks can change while the review waits for a slot.
             _, current = self.live()
             if INVALID_REVIEW_LABELS[-1] in tags(current):
                 raise Stale("two invalid reviews already recorded")
+            self.checks = self.head_checks(current)
+            state, reason = ci_state(self.checks, self.required_check)
+            if state != "review":
+                raise Stale(reason)
 
         def invalid():
             if self.record_attempt(INVALID_REVIEW_LABELS) == INVALID_REVIEW_LABELS[-1]:

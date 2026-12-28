@@ -48,7 +48,7 @@ class CiSteps:
                                "status": "completed" if done else "in_progress",
                                "conclusion": "failure" if done else None})
         if self.action:
-            # A running job rereads checks only to guard its merge, which any failed check refuses.
+            # A running job rereads checks only to guard its review and its merge, which any failed check refuses.
             # The queue's next read then reports a job GitHub never started, once.
             return checks
         unread = []

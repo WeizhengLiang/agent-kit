@@ -1,6 +1,6 @@
 """Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
 import subprocess
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from autopilot_github import Stale, blockers, gh, remaining, run, tags
@@ -129,6 +129,12 @@ class FixSteps:
                 launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
                 self.live()
         # After the round, whose stop as stale gives the label back: Git can publish the commit and still fail.
-        run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+        try:
+            run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+        except Exception:
+            if label == FIX_LABELS[-1]:
+                with suppress(Stale):  # the PR changed, so the next poll takes it from there
+                    self.escalate(FIX_LABELS)
+            raise
         self.pr["headRefOid"] = commit
         self.record("push", f"{label} {commit}, {model}")

@@ -5,6 +5,7 @@ import math
 import os
 import re
 import subprocess
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -230,6 +231,41 @@ def test_kept_approval_reviews_an_uncovered_head_only_once_its_required_check_pa
     assert len(reviews) == 2 and reviews[1] >= 30
     assert any(r[2] == "skip" and "src/extra" in r[3] for r in rows) and not any(r[2] == "failure" for r in rows)
     assert pull["state"] == "MERGED" and pull["headRefOid"] == SECOND_COMMIT
+
+
+@pytest.mark.parametrize("head", [HEAD, SECOND_COMMIT], ids=["first", "second"])
+def test_each_review_reads_the_checks_again_once_it_has_a_reviewer_slot(world, monkeypatch, head):
+    """The required check had passed when the queue chose the review. The owner reran it while the review waited for a
+    reviewer slot. The second review reads a push beyond the approved head."""
+    pull = world.prs[0]
+    def push():
+        if pull["headRefOid"] != head:
+            world.advance_head(head)
+            world.unreviewed = [b"src/extra"]
+    world.after_review = push
+    reruns, reviews = [], []
+    @contextmanager
+    def slot():
+        if pull["headRefOid"] == head and not reruns:
+            reruns.append(world.clock)
+            world.checks[0].update(status="in_progress", conclusion=None)
+        yield ()
+    monkeypatch.setitem(launcher.ENGINES, "codex", dataclasses.replace(launcher.ENGINES["codex"], slot=slot))
+    def run(cmd, **kw):
+        if reruns and world.clock >= reruns[0] + 30:
+            world.checks[0].update(status="completed", conclusion="success")
+        if cmd[0] == "codex":
+            reviews.append((pull["headRefOid"], world.checks[0]["conclusion"]))
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert reruns and reviews == [(sha, "success") for sha in dict.fromkeys([HEAD, head])]
+    rows = [r[2:4] for r in world.rows() if r[1] == "pr#20"]
+    waiting = f"waiting for all head checks to end and {REQUIRED} to succeed"
+    stop = rows.index(["skip", waiting])
+    assert rows[stop - 1] == ["review", "head checks passed"] and rows[stop + 1][0] == "wait", rows
+    assert rows[stop + 1][1].startswith(waiting) and not any(r[0] == "failure" for r in rows), rows
+    assert pull["state"] == "MERGED" and pull["headRefOid"] == head
 
 
 def test_process_that_ends_before_its_item_keeps_the_approval(world, monkeypatch):
