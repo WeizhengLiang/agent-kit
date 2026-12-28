@@ -24,7 +24,8 @@ class Moved(RuntimeError):
 
 
 class Unreviewed(RuntimeError):
-    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base."""
+    """The PR head has changes that neither the reviewed head nor the base branch accounts for, or an older base,
+    or cannot be compared with the reviewed head."""
 
 
 class RulesRefused(RuntimeError):
@@ -164,13 +165,24 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = 
         return json.loads(result.stdout)
 
     view = ["pr", "view", str(pr), "--repo", repo, "--json"]
-    # A reviewed head needs the base too, read in the same response as the head.
-    pull = read(*view, "headRefOid" if expect_head is None else "headRefOid,baseRefName,baseRefOid")
+    pull = read(*view, "headRefOid,baseRefName")
     head = pull["headRefOid"]
     if not head:
         raise RuntimeError("GitHub returned an empty PR head")
     if expect_head is not None and head != expect_head:
-        extra = unreviewed_files(checkout, expect_head, head, pull["baseRefOid"], remaining)
+        # GitHub can show an older base, so read the base branch's tip from origin, after the head that can contain it.
+        ref = f"refs/heads/{pull['baseRefName']}"
+        listed = subprocess.run(["git", "ls-remote", "--exit-code", "origin", ref], cwd=checkout, check=True,
+                                stdout=subprocess.PIPE, text=True, timeout=remaining()).stdout
+        # Git also lists longer names that end in ref.
+        tip = {name: sha for sha, name in map(str.split, listed.splitlines())}[ref]
+        try:
+            extra = unreviewed_files(checkout, expect_head, head, tip, remaining)
+        except RuntimeError as exc:
+            if isinstance(exc.__cause__, TimeoutError):
+                raise TimeoutError(str(exc)) from exc
+            # Also a failed comparison: for example, a force push removed the reviewed commit.
+            raise Unreviewed(str(exc)) from exc
         if extra:
             raise Unreviewed(f"head moved from reviewed {expect_head} to {head} with changes beyond "
                              f"the review and {pull['baseRefName']}: {', '.join(map(shown, extra))}")

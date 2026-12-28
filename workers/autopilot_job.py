@@ -52,7 +52,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     approved: str = ""  # the approved head. Its approval covers a later head that adds only main's content.
     rereview: bool = False  # an approval did not cover the head, so its review waits for the required check to pass
     main: str = ""  # main's tip, read from origin before the job prepared its checkout. It must stay there.
-    pinned: str = ""  # the only head that a merge publishes while GitHub shows an older base than main
     kept: str = ""  # the file that the review row named, which the review fills with a valid verdict
 
     @property
@@ -106,9 +105,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
             for key in fields:
                 if current[key] != self.pr[key]:
                     raise Stale(f"PR {key} changed")
-            if self.pinned and current["headRefOid"] != self.pinned:
-                raise Stale(f"PR head moved from {self.pinned} to {current['headRefOid']} while GitHub shows an "
-                            "older base than main; the next poll compares it with main's tip")
             if check_revisions and check_main and self.main and (tip := self.origin_main()) != self.main:
                 raise Stale(f"main moved from {self.main} to {tip}")
             if "needs-owner" in tags(current) and not escalating:
@@ -144,7 +140,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
     def origin_main(self):
         """Read main's tip from origin. If that runs out of time, the next poll reads it again."""
         try:
-            return self.main_tip()
+            return self.branch_tip("main")
         except subprocess.TimeoutExpired as exc:
             raise Stale(f"reading main's tip ran out of time: {detail(exc)}") from exc
 
@@ -163,31 +159,6 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         if (tip := self.origin_main()) != main:
             raise Stale(f"main moved from {main} to {tip} during checkout")
         run(["git", "checkout", "--quiet", "-b", branch, head], cwd=wt)
-
-    def merge(self, wt):
-        """Merge the PR head, which is the approved head or one that perform() found the approval covers."""
-        shown, head, approved = self.pr["baseRefOid"], self.pr["headRefOid"], self.approved
-        # The merge step's rules gate also reads the table at the PR's base. GitHub can show a base from before main
-        # added a table that the PR deletes, and that deletion would merge without the owner. So the gate reads the
-        # main that the checkout verified.
-        self.pr["baseRefOid"] = self.main
-        if shown != self.main:
-            # merge_pr compares a head other than the one it expects with the base that GitHub shows. Against an older
-            # base, main's changes look unreviewed, and a head that drops one of them can look reviewed. So merge_pr
-            # expects the head that this job checked against main's tip, and live() stops the job if the head moves.
-            self.pinned = head
-            if head != approved:
-                self.record("covered", f"approval of {approved} covers {head} against main's tip {self.main}; "
-                                       f"GitHub shows the older base {shown}")
-                self.approved = head
-        try:
-            super().merge(wt)
-        finally:
-            self.pinned = ""
-            # The queue keeps the review's approval, unless the merge step dropped it. Coverage is not transitive:
-            # a covered head can match main in a file that the review changed, and so cover main's revert of it.
-            if self.approved:
-                self.approved = approved
 
     def escalate(self, rounds, *, check_main=True):
         issue, pr = self.live(escalating=True, check_revisions=rounds == FIX_LABELS, check_main=check_main)
@@ -249,17 +220,9 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         wt = scratch / "worktree"
         self.checkout(wt)
         (scratch / "gh").mkdir()
-        if self.action == "merge":  # the queue kept an approval of an earlier head
-            if self.approval_covers(wt, self.pr["headRefOid"]):
-                self.merge(wt)
-                return
-            # Without the approval, the queue updates the branch and waits for its required check before a review.
-            # live() reads the checks again: they can start again during the checkout and comparison.
-            self.approved, self.rereview, self.action = "", True, "review"
-            _, current = self.live()
-            if current["mergeStateStatus"] == "BEHIND":
-                raise Stale("the next poll updates the head and reviews the update once its checks pass")
-            self.record("review", "the kept approval does not cover the head")  # the queue's row named a merge
+        if self.action == "merge":  # the queue kept an approval of this head or an earlier one
+            self.merge(wt)
+            return
         if self.action == "review":
             verdict = self.review(wt, scratch)
             self.rereview = False
