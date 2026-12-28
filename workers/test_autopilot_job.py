@@ -791,3 +791,56 @@ def test_a_review_row_names_its_verdict_where_audit_would_change_the_path(world,
     else:
         [failure] = [r for r in rows if r[2] == "failure"]
         assert failure[4] == review[4] and (logs / failure[4]).read_bytes() == b""
+
+
+LOST = "fatal: unable to access 'https://github.com/octo/project.git/': Recv failure: Operation timed out"
+
+
+def lose(world, monkeypatch, command, times):
+    """Let the network fail the first calls of a command. Return the calls of it."""
+    calls = []
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "ls-remote"] and cmd[-1] == "refs/heads/topic-20":  # read after a failed push
+            return subprocess.CompletedProcess(cmd, 0, f"{world.prs[0]['headRefOid']}\t{cmd[-1]}\n", "")
+        if cmd[:len(command)] == command:
+            calls.append(cmd)
+            if len(calls) <= times:
+                raise subprocess.CalledProcessError(128, cmd, stderr=LOST)
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+def test_step_that_the_network_ends_logs_network_and_the_next_poll_tries_again(world, monkeypatch):
+    """Four steps in a row end on the network, which as failures would stop the run after the third."""
+    calls = lose(world, monkeypatch, ["git", "ls-remote"], 16)
+    assert world.execute() == 0
+    lost = [r for r in world.rows() if r[2] == "network"]
+    assert len(lost) == 4 and all(r[1] == "pr#20" and "Operation timed out" in r[3] for r in lost)
+    assert len(calls) > 16 and world.prs[0]["state"] == "MERGED"
+    assert not any(r[2] == "failure" for r in world.rows())
+
+
+def test_push_that_the_network_fails_is_not_repeated(world, monkeypatch):
+    world.checks = [check(conclusion="failure")]
+    pushed = lose(world, monkeypatch, ["git", "push"], 1)
+    assert world.execute() == 0
+    rows = [r[2] for r in world.rows() if r[1] == "pr#20" and r[2] in {"fix", "network", "failure", "push", "merge"}]
+    # The step ends after its one push. The push after it is the next fix round's.
+    assert rows == ["fix", "network", "fix", "push", "merge"] and len(pushed) == 2
+
+
+def test_branch_update_that_the_network_fails_logs_network(world, monkeypatch):
+    world.prs[0]["mergeStateStatus"] = "BEHIND"
+    calls = []
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "update-branch"]:
+            calls.append(cmd)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "error connecting to api.github.com")
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    rows = [r for r in world.rows() if r[2] in {"update", "network", "failure", "updated"}]
+    assert [r[2] for r in rows] == ["update", "network", "update", "updated"]
+    assert "error connecting to api.github.com" in rows[1][3] and world.prs[0]["state"] == "MERGED"

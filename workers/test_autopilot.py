@@ -317,7 +317,7 @@ def make_world(hub, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "owner")
     for module in (ap, autopilot_github, autopilot_merge, merge_pr):
         monkeypatch.setattr(module, "monotonic", lambda: w.clock)
-    for module in (ap, autopilot_merge, merge_pr):
+    for module in (ap, autopilot_github, autopilot_merge, merge_pr):
         monkeypatch.setattr(module, "sleep", lambda s: setattr(w, "clock", w.clock + s))
     # test_merge_pr.py compares real histories. Here the world decides what a moved head adds.
     monkeypatch.setattr(merge_pr, "unreviewed_files", w.unreviewed_files)
@@ -408,6 +408,81 @@ def test_three_consecutive_failures_stop(world, monkeypatch):
     monkeypatch.setattr(subprocess, "run", offline)
     assert world.execute() == 1
     assert sum(c[:3] == ["gh", "pr", "list"] for c in world.calls) == 3
+
+
+def failing_polls(world, monkeypatch, *errors):
+    """Fail each poll's read of the issues, repeats included, with the next of errors, or not where that is None. Polls
+    after the last one work."""
+    polls, real = [], ap.Queue.tick
+    def tick(queue):
+        polls.append(errors[len(polls)] if len(polls) < len(errors) else None)
+        return real(queue)
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "issue", "list"] and polls[-1]:
+            world.calls.append(cmd)
+            raise subprocess.CalledProcessError(1, cmd, stderr=polls[-1])
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(ap.Queue, "tick", tick)
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+NETWORK, FORBIDDEN = "net/http: TLS handshake timeout", "HTTP 403: Resource not accessible (https://api.github.com/)"
+
+
+def outcomes(world):
+    return [r[2:4] if r[2] == "stop" else r[2] for r in world.rows() if r[2] in {"network", "failure", "stop"}]
+
+
+def test_ten_network_failures_without_a_successful_poll_stop(world, monkeypatch):
+    failing_polls(world, monkeypatch, *[NETWORK] * 99)
+    assert world.execute() == 1
+    assert outcomes(world) == ["network"] * 10 + [
+        ["stop", "10 network failures without a successful poll or step between them"]]
+    assert sum(c[:3] == ["gh", "issue", "list"] for c in world.calls) == 40  # each poll repeats its read three times
+    assert all(NETWORK in r[3] for r in world.rows() if r[2] == "network")
+
+
+def test_successful_poll_between_network_failures_keeps_the_run_going(world, monkeypatch):
+    world.checks = [check(status="in_progress", conclusion=None)]
+    failing_polls(world, monkeypatch, *[NETWORK] * 9, None, *[NETWORK] * 9)
+    assert world.execute("--hours", "0.5") == 0
+    assert outcomes(world) == ["network"] * 18 + [["stop", "time limit"]]
+
+
+def test_network_failures_neither_count_as_consecutive_failures_nor_end_their_count(world, monkeypatch):
+    failing_polls(world, monkeypatch, FORBIDDEN, *[NETWORK] * 3, FORBIDDEN, NETWORK, FORBIDDEN)
+    assert world.execute() == 1
+    assert outcomes(world) == ["failure", *["network"] * 3, "failure", "network", "failure",
+                               ["stop", "three consecutive failures"]]
+
+
+def test_http_403_is_not_repeated_and_counts(world, monkeypatch):
+    failing_polls(world, monkeypatch, *[FORBIDDEN] * 99)
+    assert world.execute() == 1
+    assert outcomes(world) == ["failure"] * 3 + [["stop", "three consecutive failures"]]
+    assert sum(c[:3] == ["gh", "issue", "list"] for c in world.calls) == 3
+
+
+def test_dry_run_that_the_network_fails_reports_it(world, monkeypatch, capsys):
+    failing_polls(world, monkeypatch, NETWORK)
+    assert world.dry() == 1
+    assert "\tnetwork\t" in capsys.readouterr().out
+
+
+def test_steps_that_the_network_fails_count_apart_from_failures(world):
+    """Several steps can end between two polls, so they alone can reach either limit."""
+    queue = ap.Queue(SimpleNamespace(repo=world.repo), "", None)
+    def collect(*codes):
+        for n, code in enumerate(codes):
+            scratch = SimpleNamespace(name=str(world.repo / "none"), cleanup=lambda: None)
+            job = SimpleNamespace(action="review", pr=None)
+            queue.running[n] = job, SimpleNamespace(poll=lambda code=code: code), scratch
+        queue.collect()
+        return queue.failures, queue.network
+    lost = ap.autopilot_job.NETWORK_EXIT
+    assert collect(1, lost, 1) == (2, 1) and not queue.exhausted()
+    assert collect(lost, 0, lost) == (0, 1)
+    assert collect(*[lost] * 9) == (0, 10) and "network" in queue.exhausted()
 
 
 def test_deadline_while_waiting_for_ci(world):

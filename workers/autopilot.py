@@ -19,8 +19,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
-                              remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh,
+                              network_failure, refs, remaining, require_homes, run, tags)
 import autopilot_job
 from autopilot_job import Job
 from autopilot_merge import MERGE_WAIT_S, succeeded, unsuccessful
@@ -30,6 +30,7 @@ from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub,
 import run_workers as launcher
 
 DEFAULT_REVIEWER = "codex"  # kit_map.py shows it too
+NETWORK_LIMIT = 10  # network failures, without a successful poll or step between them, that end the run
 HANDOFFS = ("needs-owner", "fork-owner")  # steps that hand a PR to its owner: they label it and change no paths
 
 
@@ -95,11 +96,20 @@ class Queue:
         self.opened = {}  # issue number: PR number, for a launch's PR that GitHub has not linked to the issue yet
         self.failed_launches = set()
         self.failures = 0
+        self.network = 0  # network failures since the last successful poll or step
         self.identity = None
         self.labels_ready = False
 
     def record(self, action, reason):
         audit(self.log, "queue", action, reason, self.log or self.repo)
+
+    def exhausted(self):
+        """Why the run must stop, or "" if it can go on."""
+        if self.failures >= 3:
+            return "three consecutive failures"
+        if self.network >= NETWORK_LIMIT:
+            return f"{NETWORK_LIMIT} network failures without a successful poll or step between them"
+        return ""
 
     def collect(self):
         finished = False
@@ -133,8 +143,13 @@ class Queue:
                         self.rereviews.discard(job.pr["number"])
                 scratch.cleanup()
                 del self.running[n]
-                self.failures = self.failures + 1 if result else 0
-                if self.failures >= 3:
+                if not result:
+                    self.failures = self.network = 0
+                elif result == autopilot_job.NETWORK_EXIT:
+                    self.network += 1
+                else:
+                    self.failures += 1
+                if self.exhausted():
                     break
         return finished
 
@@ -567,22 +582,27 @@ def main(argv=None, *, start_job=start_job):
                 queue.record("stop", str(exc))
                 print(exc, file=sys.stderr)
                 return 1
-            if queue.failures < 3:
+            if not queue.exhausted():
                 try:
                     active = queue.tick()
                 except ERRORS as exc:
-                    queue.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
-                    queue.failures += 1
+                    lost = network_failure(exc)
+                    queue.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+                    if lost:
+                        queue.network += 1
+                    else:
+                        queue.failures += 1
                     active = True
                 else:
+                    queue.network = 0
                     if not finished and not queue.running:
                         queue.failures = 0
                 empty = 0 if active else empty + 1
-            if queue.failures >= 3:
-                queue.record("stop", "three consecutive failures")
+            if reason := queue.exhausted():
+                queue.record("stop", reason)
                 return 1
             if args.dry_run:
-                return int(bool(queue.failures))
+                return int(bool(queue.failures or queue.network))
             if empty == 2:
                 queue.record("stop", "two empty ticks")
                 return 0

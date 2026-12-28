@@ -5,7 +5,7 @@ import re
 import subprocess
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from time import monotonic
+from time import monotonic, sleep
 
 import run_workers as launcher
 
@@ -17,6 +17,21 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyErro
 
 
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
+
+RETRY_WAITS_S = (5, 15, 30)  # before each repeat of a read that the network failed
+READS = {("gh", "issue", "view"), ("gh", "issue", "list"), ("gh", "pr", "view"), ("gh", "pr", "list"),
+         ("gh", "label", "list"), ("git", "fetch"), ("git", "ls-remote"), ("git", "clone")}
+REMOTE = {"fetch", "ls-remote", "clone", "push"}  # git's commands that use the network
+# GitHub answered: an HTTP status or a refused login.
+ANSWERED = re.compile(r"\bHTTP(/[\d.]+)? \d{3}\b|returned error: \d{3}\b|status code:? \d{3}\b|gh auth login"
+                      r"|authentication failed|permission denied|bad credentials"
+                      r"|could not read (username|password)", re.I)
+# What gh, git's curl and ssh print for a timeout, a failed name lookup and a reset connection. gh prints "error
+# connecting to" for a failed lookup, and curl can print only "failed to connect to" for a connect timeout.
+NETWORK = re.compile(r"TLS handshake timeout|SSL connection timeout|i/o timeout|timeout awaiting response"
+                     r"|(connection|operation|resolving)\b.* timed out|operation too slow|failed to connect to"
+                     r"|no such host|could not resolve host|error connecting to|failure in name resolution"
+                     r"|connection reset|SSL_ERROR_SYSCALL", re.I)
 
 
 def require_homes(*engines):
@@ -39,11 +54,32 @@ class Stale(RuntimeError):
     """Owner, scope or revision changed while an item was in flight."""
 
 
+def network_failure(exc):
+    """Whether exc, or the error that it wraps, is a gh or git command whose error output names a network failure."""
+    failed = exc if isinstance(exc, subprocess.CalledProcessError) else exc.__cause__
+    if not isinstance(failed, subprocess.CalledProcessError):
+        return False
+    tool, *words = failed.cmd
+    stderr = str(failed.stderr)
+    return (tool == "gh" or tool == "git" and not REMOTE.isdisjoint(words)) and (
+        not ANSWERED.search(stderr) and bool(NETWORK.search(stderr)))
+
+
 def run(cmd, **kw):
+    """Run a command within the run's deadline. If the network fails one of READS, wait and run it again, unless the
+    wait would reach the deadline."""
     kw.setdefault("text", True)
     kw.setdefault("check", True)
-    kw["timeout"] = min(kw.get("timeout", 60), remaining())
-    return subprocess.run(cmd, capture_output=True, **kw)
+    limit = kw.pop("timeout", 60)
+    waits = iter(RETRY_WAITS_S if {tuple(cmd[:2]), tuple(cmd[:3])} & READS else ())
+    while True:
+        try:
+            return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw)
+        except subprocess.CalledProcessError as exc:
+            wait = next(waits, None) if network_failure(exc) else None
+            if wait is None or wait >= DEADLINE.get() - monotonic():
+                raise
+        sleep(wait)
 
 
 def gh(repo, *args):

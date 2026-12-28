@@ -8,12 +8,15 @@ from pathlib import Path
 
 from autopilot_ci import CiSteps, ci_state
 from autopilot_fix import FixSteps
-from autopilot_github import ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, refs, require_homes, run, tags
+from autopilot_github import (ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, audit, gh, network_failure, refs,
+                              require_homes, run, tags)
 from autopilot_merge import MERGE_WAIT_S, MergeStep, succeeded
 from autopilot_review import ReviewStep
 from new_hub import FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, detail
 import review_grade
 import run_workers as launcher
+
+NETWORK_EXIT = 75  # the exit status of an item that the network ended, sysexits.h's EX_TEMPFAIL
 
 
 def clone_main(repo, wt, engines, git=("git",), *, origin=None):
@@ -225,7 +228,7 @@ class Job(CiSteps, ReviewStep, MergeStep, FixSteps):
         _, current = self.live()
         if current["mergeable"] != "CONFLICTING" and current["mergeStateStatus"] != "DIRTY" and (
                 "conflict" not in updated.stderr.lower()):
-            raise RuntimeError(updated.stderr)
+            updated.check_returncode()  # which raises the error with its output
         return False
 
     def perform(self, scratch):
@@ -293,8 +296,9 @@ def worker(job, scratch):
     except Stale as exc:
         job.record("skip", str(exc))
     except ERRORS as exc:
-        job.record("failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
-        return 1
+        lost = network_failure(exc)
+        job.record("network" if lost else "failure", f"{exc} {getattr(exc, 'stderr', '') or ''}")
+        return NETWORK_EXIT if lost else 1
     finally:
         if job.approved:  # the queue keeps it for the PR's next item
             (scratch / "approval").write_text(job.approved, encoding="utf-8")
