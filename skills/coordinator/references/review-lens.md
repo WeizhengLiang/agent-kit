@@ -50,16 +50,14 @@ Then ask the owner to approve the switch to `block` mode. In `block` mode, a fai
 
 ## Set the blocking bar
 
-`## Blocking`, directly after `## Mode`, says which problems block a merge. It holds one line: `all` or `contract`. A lens without it works as `all`.
+`## Blocking`, directly after `## Mode`, says which problems block a merge. It holds one line: `contract`. Any other text is an error. A lens without the section works as `contract`.
 
-- With `all`, the reviewer works as before the bar. A problem outside the checks, such as an edge case outside the Done check, can be a finding, and any finding requests changes. The checks keep the mode rules above: in `shadow` mode, a failed check is a note. In `block` mode, a failed `[required]` check is a finding, and a failed `[advice]` check is a note.
-- With `contract`, a finding is only an unmet Done check item or, in `block` mode, a failed `[required]` check. Every other problem is a note: other bugs, style, edge cases and failed `[advice]` checks. In `shadow` mode, only the Done check blocks.
+With `contract`, a finding is only an unmet Done check item or, in `block` mode, a failed `[required]` check. Every other problem is a note: other bugs, style, edge cases and failed `[advice]` checks. In `shadow` mode, only the Done check blocks.
+Late findings on edge cases outside the Done check cost fix rounds and owner hand-offs.
 
-The template sets `contract`. Late findings on edge cases outside the Done check cost fix rounds and owner hand-offs.
-
-With `contract`, nothing outside the Done check and the `[required]` checks blocks a merge. So when you plan an issue, put every must-have into its Done check, or into a `[required]` check of the lens.
+So when you plan an issue, put every must-have into its Done check, or into a `[required]` check of the lens.
 The reviewer judges each Done item by its own words and the tests it names. An input, setup or format that the item does not name is an edge case, so it is a note. For example, an item about "the URL" does not cover a second URL.
-So with `contract`, write each must-have case into a Done item or its named test, because the reviewer does not block on cases that the items do not name.
+So write each must-have case into a Done item or its named test, because the reviewer does not block on cases that the items do not name.
 Read the notes with `python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs" list`. File a follow-up issue for each note that matters. Then grade the notes as "Measure the reviewer" describes, so `list` shows only the new ones.
 
 ## Measure the reviewer
@@ -139,8 +137,8 @@ A false alarm shows a check that makes noise. Sharpen or drop it.
 - With a valid lens, the reviewer returns notes beside its findings. The log gets a `notes` row for the PR.
 - An unmet Done item is always a finding, also when it repeats a lens check.
 - In `block` mode, a failed `[required]` check is a finding that starts with the check id and a colon, such as `L3:`.
-- With the bar `contract`, the reviewer is asked to write every other problem as a note. A note about a lens check starts with its id and a colon.
-- With the bar `contract`, the reviewer is asked to judge a Done item by its own words and the tests it names. A finding about a Done item starts with `Done <n>:` and quotes the words of the item that the change fails. No code reads this prefix.
+- The reviewer is asked to write every other problem as a note. A note about a lens check starts with its id and a colon.
+- The reviewer is asked to judge a Done item by its own words and the tests it names. A finding about a Done item starts with `Done <n>:` and quotes the words of the item that the change fails. No code reads this prefix.
 - The bar changes only what the reviewer is asked. A finding that the bar would make a note still requests changes.
 - The code only makes a verdict stricter. It never moves a finding to the notes.
 - With a lens, any finding requests changes, in both modes. This rule reads no check id, so no format gets around it.

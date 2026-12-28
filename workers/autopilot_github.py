@@ -5,7 +5,7 @@ import re
 import subprocess
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from time import monotonic
+from time import monotonic, sleep
 
 import run_workers as launcher
 
@@ -14,6 +14,14 @@ ISSUE_FIELDS = "number,title,body,state,labels,url"
 PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,baseRefOid,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
+# A read that fails with one of these errors runs again after each of these waits, in seconds.
+NETWORK_ERROR = re.compile(r"(?i)handshake timeout|i/o timeout|timed out|connection reset|no such host"
+                           r"|could not resolve host")
+RETRY_WAITS = (5, 15, 30)
+READS = {("gh", "issue", "view"), ("gh", "issue", "list"), ("gh", "pr", "view"), ("gh", "pr", "list"),
+         ("gh", "label", "list"), ("gh", "repo", "view"), ("git", "fetch"), ("git", "ls-remote"), ("git", "clone")}
+# The gh api options that set a method, a field or an input. A value can be attached, and -i can come first: -iXPOST.
+API_WRITE = re.compile(r"-i*[XfF]|--(method|field|raw-field|input)(=|$)")
 
 
 DEADLINE = ContextVar("autopilot_deadline", default=math.inf)
@@ -39,11 +47,26 @@ class Stale(RuntimeError):
     """Owner, scope or revision changed while an item was in flight."""
 
 
+def is_read(cmd):
+    if cmd[:2] == ["gh", "api"]:
+        return not any(API_WRITE.match(arg) for arg in cmd[2:])
+    return tuple(cmd[:2]) in READS or tuple(cmd[:3]) in READS
+
+
 def run(cmd, **kw):
+    """Run cmd by the run's deadline. A read runs again after a short network failure."""
     kw.setdefault("text", True)
     kw.setdefault("check", True)
-    kw["timeout"] = min(kw.get("timeout", 60), remaining())
-    return subprocess.run(cmd, capture_output=True, **kw)
+    limit = kw.pop("timeout", 60)
+    for wait in (*(RETRY_WAITS if is_read(cmd) else ()), math.inf):
+        try:
+            return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw)
+        except subprocess.CalledProcessError as exc:
+            # The error can be bytes. A wait that takes all the time left would leave none for the read, and the last
+            # wait, inf, always does.
+            if not NETWORK_ERROR.search(str(exc.stderr)) or DEADLINE.get() - monotonic() <= wait:
+                raise
+        sleep(wait)
 
 
 def gh(repo, *args):
