@@ -21,6 +21,7 @@ An issue in another hub's repo, such as a kit request, gets its phase from that 
 Read the [review lens](review-lens.md) on `main`, when the repo has one. Turn its relevant `[required]` checks into Done items.
 
 Give repo-relative globs under **Allowed paths**. Separate them with spaces or commas. Put globs containing either in backticks. Under **Blocked by**, give issue numbers such as `#12 #15`, or `none`.
+A kit issue for a new script also needs `workers/kit_map.py` in its Allowed paths, because the table there gives each script its place.
 
 In a kit issue, add the section `### Used by`. The kit starts no worker without it.
 For a new feature, give two lines: `- Started by: <path>`, the kit file that starts it (never a `.md` guide), and `- First use: <project>`.

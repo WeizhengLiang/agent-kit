@@ -133,7 +133,7 @@ os.execlp("git", "git", "receive-pack", root / "remote.git")
 @pytest.fixture
 def kit(tmp_path):
     kit = tmp_path / "production/agent-kit"
-    for name in ("workers", "templates", "skills", "hooks"):
+    for name in ("workers", "checks", "templates", "skills", "hooks"):
         shutil.copytree(KIT / name, kit / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
     return kit
 
@@ -1027,7 +1027,8 @@ def test_registry_and_managed_permissions(offline, capsys):
                  for root in (owner, KIT, other)}
     data = json.loads(settings.read_text())
     assert data == custom | {"permissions": {"allow": ["Read"], "deny": data["permissions"]["deny"]},
-                             "hooks": {"UserPromptSubmit": [open_items_entry(project)]}}
+                             "hooks": {"UserPromptSubmit": [open_items_entry(project)]},
+                             "statusLine": small_map_line(project)}
     assert set(data["permissions"]["deny"]) == generated | set(custom["permissions"]["deny"])
     owner_rules = json.loads((owner / ".claude/settings.json").read_text())["permissions"]["deny"]
     assert set(owner_rules) == {f"{tool}(/{root}/**)" for root in (project, other)
@@ -1051,6 +1052,15 @@ def open_items_entry(hub):
     return {"hooks": [{"type": "command", "command": command}]}
 
 
+def small_map_line(hub):
+    return {"type": "command", "refreshInterval": 60,
+            "command": f"python3 {KIT}/workers/kit_map.py --tail --status-line --hub '{hub}' || true"}
+
+
+def map_warnings(out):
+    return [line for line in out.splitlines() if line.startswith("WARN small kit map")]
+
+
 def hook_warnings(out):
     return [line for line in out.splitlines() if line.startswith("WARN") and "open items" in line]
 
@@ -1070,7 +1080,8 @@ def test_install_adds_one_open_items_hook_and_keeps_the_owners_settings(offline,
     data = json.loads(settings.read_text())
     own = (hooks or {}).get("UserPromptSubmit", [])
     assert data == {"theme": "dark", "permissions": data["permissions"],
-                    "hooks": {**(hooks or {}), "UserPromptSubmit": [*own, open_items_entry(offline)]}}
+                    "hooks": {**(hooks or {}), "UserPromptSubmit": [*own, open_items_entry(offline)]},
+                    "statusLine": small_map_line(offline)}
     before = settings.read_bytes(), settings.stat().st_mtime_ns
     for options in ([], ["--adopt"]):
         assert run(offline, *options, "--repo", "team/product") == 0
@@ -1140,12 +1151,90 @@ def test_check_warns_about_a_missing_open_items_hook_without_failing(offline, ca
     assert settings.read_bytes() == before
 
 
+@pytest.mark.parametrize("own", [{"type": "command", "command": "date"}, {"type": "command"}, "date", None])
+def test_the_owners_own_status_line_stays_with_a_warning(offline, capsys, own):
+    settings = offline / ".claude/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"statusLine": own}))
+    for options in (["--adopt"], []):
+        assert run(offline, *options, "--repo", "team/product") == 0
+        assert json.loads(settings.read_text())["statusLine"] == own
+    before = settings.read_bytes()
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    warning, = map_warnings(capsys.readouterr().out)
+    assert "the owner's own statusLine" in warning and str(settings) in warning
+    assert settings.read_bytes() == before
+
+
+def test_check_warns_about_a_missing_status_line_without_failing(offline, capsys):
+    assert run(offline, "--repo", "team/product") == 0
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    assert map_warnings(capsys.readouterr().out) == []
+    settings = offline / ".claude/settings.json"
+    data = json.loads(settings.read_text())
+    del data["statusLine"]
+    settings.write_text(json.dumps(data))
+    before = settings.read_bytes()
+    assert run(offline, "--check") == 0
+    out = capsys.readouterr().out
+    warning, = map_warnings(out)
+    assert "missing statusLine" in warning and "new_hub.py" in warning and "FAIL" not in out
+    assert hook_warnings(out) == [] and settings.read_bytes() == before
+    assert run(offline, "--repo", "team/product") == 0
+    assert json.loads(settings.read_text())["statusLine"] == small_map_line(offline)
+
+
+@pytest.mark.parametrize("content", ["[]", "3", "{", None])
+def test_check_names_settings_that_it_cannot_read(offline, capsys, content):
+    assert run(offline, "--repo", "team/product") == 0
+    settings = offline / ".claude/settings.json"
+    settings.unlink() if content is None else settings.write_text(content)
+    capsys.readouterr()
+    assert run(offline, "--check") == 1  # the item for the permissions fails
+    out = capsys.readouterr().out
+    assert len(map_warnings(out)) == len(hook_warnings(out)) == 1
+
+
+def test_the_status_line_runs_in_a_shell_below_the_owners_rows(offline):
+    """Claude Code runs the command in a shell and shows its rows only for status 0."""
+    assert run(offline, "--repo", "team/product") == 0
+    fake_ps(offline)
+    own = Path.home() / ".claude/settings.json"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text(json.dumps({"statusLine": {"type": "command", "command": "cat"}}))
+    command = json.loads((offline / ".claude/settings.json").read_text())["statusLine"]["command"]
+
+    def shown():
+        result = subprocess.run(["sh", "-c", command], cwd=offline, input="mine", capture_output=True, text=True)
+        assert result.returncode == 0
+        return result.stdout.splitlines()
+
+    logs = offline / "product-wt/logs"
+    logs.mkdir(parents=True)
+    (logs / "kit-map.lock").write_text("A refresh began.")  # so none starts here
+    mine, steps, _, last = shown()
+    assert mine == "mine" and steps.startswith("Plan ") and last == "Waiting 0? · For you 0? · Problems ?"
+    (offline / "hub.toml").unlink()
+    mine, problem = shown()
+    assert mine == "mine" and problem.startswith("kit_map: ") and "hub.toml is missing" in problem
+
+
+def fake_ps(hub):
+    """List no process. A sandbox can refuse the real ps."""
+    ps = hub.parent / "ps"  # on PATH
+    ps.write_text("#!/bin/sh\n")
+    ps.chmod(0o755)
+
+
 def test_the_open_items_hook_runs_in_a_shell_and_never_stops_the_message(offline):
     """Claude Code runs the command with sh -c. Status 2 would stop the owner's message."""
     assert run(offline, "--repo", "team/product") == 0
     logs = offline / "product-wt/logs"
     logs.mkdir(parents=True)
     opened(logs, 20, REPORT, days_ago=(NOW - datetime.now(timezone.utc)) / timedelta(days=1))
+    fake_ps(offline)
     entry, = json.loads((offline / ".claude/settings.json").read_text())["hooks"]["UserPromptSubmit"]
     hook, = entry["hooks"]
 
@@ -1155,6 +1244,7 @@ def test_the_open_items_hook_runs_in_a_shell_and_never_stops_the_message(offline
     shown = submit()
     assert (shown.returncode, shown.stderr) == (0, "")
     assert "\nteam/product\npr20#c1\t**Tabs.**" in shown.stdout
+    assert "\nWaiting 0? · For you 2? · Problems ?\n" in shown.stdout and not (logs / "kit-map.lock").exists()
     assert not any("pull" in cmd or "issue" in cmd for cmd in calls(offline))
     (KIT / "workers/open_items.py").unlink()  # python3 ends with status 2 for a missing script
     gone = submit()

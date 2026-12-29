@@ -1,14 +1,25 @@
 """The map runs as the owner runs it, from a copy of the kit's scripts beside fixture settings, homes and hubs, with a
 fake gh and a fake ps."""
 
+import ast
+import fcntl
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 
 import pytest
+
+import kit_map
+from stack_check import CODE_SUFFIXES  # kit_map.py puts checks/ on the path
+from test_review_grade import deadline  # noqa: F401 (a fixture)
 
 KIT = Path(__file__).resolve().parents[1]
 STEPS = ["Plan", "Build", "Check", "Review", "Fix", "Merge", "Report"]
@@ -26,12 +37,15 @@ source = "https://example.org/tool"
 why = "Synthetic."
 conflicts = []
 '''
-# The only commands that the map may give gh, for one repo. The fake refuses any other.
-GH = '''import json, sys
+# The only commands that the map may give gh, for one repo. The fake refuses any other. It answers once no file named
+# "wait" is beside it.
+GH = '''import json, sys, time
 from pathlib import Path
 here, args = Path(__file__).parent, sys.argv[1:]
 with (here / "calls").open("a") as calls:
     calls.write(json.dumps(args) + "\\n")
+while (here / "wait").exists():
+    time.sleep(0.02)
 github = json.loads((here / "github.json").read_text())
 for repo, data in github.items():
     commands = {
@@ -39,7 +53,13 @@ for repo, data in github.items():
         "issues": ["issue", "list", "--repo", repo, "--state", "all", "--limit", "1000000", "--json",
                    "state,milestone"],
         "prs": ["pr", "list", "--repo", repo, "--state", "merged", "--limit", "1000000", "--json",
-                "number,body,mergedAt"]}
+                "number,body,mergedAt"],
+        # The reads of the small map's refresh
+        "open_issues": ["issue", "list", "--repo", repo, "--state", "open", "--limit", "1000000", "--json",
+                        "number,state,labels"],
+        "open_prs": ["pr", "list", "--repo", repo, "--state", "open", "--limit", "1000000", "--json",
+                     "number,labels,closingIssuesReferences,statusCheckRollup"],
+        "main": ["api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp"]}
     for name, command in commands.items():
         if args == command:
             if name in data.get("down", ()):
@@ -210,7 +230,7 @@ def work_item(kit, repo, item, *actions, name="ab12_cd3", run="autopilot-2026-12
     logs.mkdir(parents=True, exist_ok=True)
     (logs / f"{run}-{item}-item-{name}.log").touch()
     with (logs / f"{run}.tsv").open("a") as rows:
-        rows.writelines(f"2026-12-27T08:00:00+00:00\t{row}\treason\tevidence\n"
+        rows.writelines(f"{ago(minutes=5)}\t{row}\treason\tevidence\n"
                         for row in (f"{item}\t{action}" if "\t" not in action else action for action in actions))
     return python(kit / "workers/autopilot.py", "--work-item", logs / f"item-{name}")
 
@@ -633,3 +653,536 @@ def test_a_phase_is_only_a_project_phase(name):
     text = (KIT / name).read_text(encoding="utf-8")
     assert "GitHub milestone" in text and "/kit-map" in text
     assert not re.search(r"\d phases|(?:agent|model)[^.]* of each phase|phases? of the (?:kit|loop)", text)
+
+
+# Issue #186, items 1 and 2: the place of each script
+
+TABLE = "the table PLACES in workers/kit_map.py"
+
+
+def scripts(kit):
+    """The scripts in workers/ and checks/ by name, without the test files."""
+    return {path.name: path for folder in ("workers", "checks") for path in sorted((kit / folder).iterdir())
+            if path.suffix in CODE_SUFFIXES and not path.name.startswith("test_")}
+
+
+def misplaced(kit, places):
+    """What is wrong with the places of a kit's scripts, in words that say what to do."""
+    found, placed = scripts(kit), Counter(chain.from_iterable(places.values()))
+    return ([f"{name} has no place: add it to {TABLE}" for name in found if name not in placed]
+            + [f"{name} has {n} places: keep one in {TABLE}" for name, n in placed.items() if n > 1]
+            + [f"{name} does not exist: remove it from {TABLE}" for name in placed if name not in found])
+
+
+def unused(kit, places, loop):
+    """The scripts under the loop's steps that no other script imports or names. A comment or a docstring does not use
+    a script, and neither does kit_map.py, whose table names them all."""
+    used = set()
+    for name, path in scripts(kit).items():
+        if name == "kit_map.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        named = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                named |= {f"{alias.name}.py" for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                named |= {f"{module}.py" for module in (node.module, *(alias.name for alias in node.names))}
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                named |= set(re.findall(r"[\w-]+\.py\b", node.value))
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                node.value.value = None  # a docstring, which ast.walk() visits after its statement
+        used |= named - {name}
+    return [f"no other script uses {name}, which {TABLE} puts under {step}"
+            for step in loop for name in places[step] if name not in used]
+
+
+def test_each_script_has_one_place():
+    problems = misplaced(KIT, kit_map.PLACES)
+    assert not problems, "\n".join(problems)
+
+
+def test_each_script_of_a_step_is_used():
+    problems = unused(KIT, kit_map.PLACES, kit_map.LOOP)
+    assert not problems, "\n".join(problems)
+
+
+def test_the_loop_of_the_table_is_the_loop_of_the_map():
+    assert list(kit_map.LOOP) == STEPS and set(STEPS) < set(kit_map.PLACES)
+
+
+def test_a_wrong_place_is_named_with_what_to_do(tmp_path):
+    for name in ("workers/one.py", "workers/new.py", "workers/test_one.py", "checks/two.py", "checks/notes.txt"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).touch()
+    assert misplaced(tmp_path, {"Plan": ("one.py",), "Setup": ("two.py", "one.py", "gone.py")}) == [
+        "new.py has no place: add it to the table PLACES in workers/kit_map.py",
+        "one.py has 2 places: keep one in the table PLACES in workers/kit_map.py",
+        "gone.py does not exist: remove it from the table PLACES in workers/kit_map.py"]
+    assert misplaced(tmp_path, {"Plan": ("one.py", "new.py"), "Setup": ("two.py",)}) == []
+
+
+@pytest.mark.parametrize(("user", "is_used"), [
+    ("import step", True), ("from step import work", True), ("from . import step", True),
+    ("def later():\n    import step as s", True), ('command = ["python3", "workers/step.py"]', True),
+    ("import steps", False), ('"""It works like step.py."""', False), ("# step.py is old", False),
+    ('def work():\n    """See step.py."""\n    return 1', False),
+])
+def test_a_script_of_a_step_needs_a_user(tmp_path, user, is_used):
+    for folder in ("workers", "checks"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "workers/step.py").write_text('NAME = "step.py"\n')  # its own name is no use
+    (tmp_path / "workers/kit_map.py").write_text('import step\nPLACES = {"Plan": ("step.py",)}\n')
+    (tmp_path / "workers/test_step.py").write_text("import step\n")
+    (tmp_path / "checks/user.py").write_text(user + "\n")
+    problems = unused(tmp_path, {"Plan": ("step.py",), "Setup": ("user.py",)}, ["Plan"])
+    assert problems == ([] if is_used else [
+        "no other script uses step.py, which the table PLACES in workers/kit_map.py puts under Plan"])
+
+
+def test_the_issue_guide_allows_the_table_for_a_new_script():
+    guide = (KIT / "skills/coordinator/references/issues.md").read_text(encoding="utf-8")
+    line, = [line for line in guide.splitlines() if "workers/kit_map.py" in line]
+    assert "new script" in line and "Allowed paths" in line
+
+
+# Items 3 and 4: the small map
+
+LOOP_ROWS = [
+    "Plan        → Build       → Check        → Review           → Fix           → Merge    → Report",
+    "issue_check   run_workers   autopilot_ci   autopilot_review   autopilot_fix   merge_pr   daily"]
+QUIET = "Waiting 0 · For you 0 · Problems none"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def hidden_width():
+    """Start with a width that os.environ does not show but a child process gets, as on GitHub's runner."""
+    os.putenv("COLUMNS", "80")
+
+
+@pytest.fixture(autouse=True)
+def no_width(monkeypatch):
+    monkeypatch.delenv("COLUMNS", raising=False)
+    os.unsetenv("COLUMNS")  # delenv() does nothing for a hidden width
+
+
+def ago(**time):
+    return (datetime.now(timezone.utc) - timedelta(**time)).isoformat(timespec="seconds")
+
+
+def logs_of(repo):
+    logs = repo.with_name(f"{repo.name}-wt") / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    return logs
+
+
+def store(repo, minutes=0, waiting=(), checking=(), needs_owner=(), main_failed=False):
+    """Write the facts that a refresh stored so many minutes ago. Fresh facts start no other refresh."""
+    path = logs_of(repo) / "kit-map.json"
+    path.write_text(json.dumps({"read_at": time.time() - 60 * minutes, "waiting": waiting, "checking": checking,
+                                "needs_owner": needs_owner, "main_failed": main_failed}))
+    return path
+
+
+def tail(kit, hub, *args):
+    result = run_map(kit, "--tail", "--hub", hub, *args)
+    assert (result.returncode, result.stderr) == (0, "")
+    return result.stdout.splitlines()
+
+
+@pytest.fixture
+def quiet(product):
+    """The product hub, with fresh facts that hold nothing."""
+    for name in ("site", "api"):
+        store(product / name)
+    return product
+
+
+def test_the_small_map_shows_the_loop_and_its_main_scripts(kit, tools, quiet):
+    assert tail(kit, quiet) == [*LOOP_ROWS, QUIET]
+    assert [name.strip() for name in LOOP_ROWS[0].split("→")] == STEPS
+    assert LOOP_ROWS[1].split() == [kit_map.PLACES[step][0].removesuffix(".py") for step in STEPS]
+    assert run_map(kit, "--tail", cwd=quiet).stdout.splitlines() == [*LOOP_ROWS, QUIET]  # the current hub
+    assert tools.calls() == []
+
+
+def build(repo, issue):
+    """The command of a worker that builds an issue."""
+    return f"claude -p --verbose --name {repo}-wt/{issue}-add-users"
+
+
+def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
+    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"), work_item(kit, quiet / "api", "pr#7", "merge"),
+              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"),
+              build(quiet / "api", 4), build(quiet / "api", 123456))
+    steps, names, numbers, last = tail(kit, quiet)
+    assert last == QUIET
+    # The numbers are wider than their step here, so the column grows.
+    assert steps.index("Check") - steps.index("Build") == len("#10 #4 #123456") + 3
+    for step, shown in (("Build", "#10 #4 #123456"), ("Review", "#90"), ("Merge", "#7")):
+        assert numbers[steps.index(step):].startswith(shown)
+        assert names[steps.index(step):].startswith(kit_map.PLACES[step][0].removesuffix(".py"))
+    assert numbers.split() == ["#10", "#4", "#123456", "#90", "#7"]
+
+
+def test_waiting_counts_the_approved_issues_that_nothing_works_on(kit, tools, quiet):
+    store(quiet / "site", waiting=[10, 11, 12])
+    store(quiet / "api", waiting=[10])
+    assert tail(kit, quiet)[-1] == "Waiting 4 · For you 0 · Problems none"
+    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"))  # the api's issue of that number still waits
+    assert tail(kit, quiet)[-1] == "Waiting 3 · For you 0 · Problems none"
+
+
+def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, quiet):
+    """Review of PR #193: a launcher names all its issues until its last worker ends."""
+    store(quiet / "api", waiting=[4, 5])
+    launcher = python(kit / "workers/run_workers.py", "--repo", quiet / "api", "4", "5")
+    tools.run(launcher, build(quiet / "api", 4), build(quiet / "api", 5))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#4", "#5"] and last == QUIET
+    tools.listed.pop()
+    tools.run()
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#4"] and last == "Waiting 1 · For you 0 · Problems none"
+    assert now(kit, cwd=quiet) == {"Build": "octo/api issue #4, octo/api issue #5"}  # the full map names the launch
+
+
+def test_the_prs_whose_checks_run_stand_under_check(kit, tools, quiet):
+    """Review of PR #193: GitHub runs the checks, so no process shows them."""
+    store(quiet / "site", checking=[31, 90])
+    store(quiet / "api", checking=[90])
+    steps, _, numbers, last = tail(kit, quiet)
+    assert numbers[steps.index("Check"):].split() == ["#31", "#90", "#90"] and last == QUIET
+    # A review starts only after the checks end, so the stored number of the site's PR is old. A merge waits for them.
+    tools.run(work_item(kit, quiet / "site", "pr#90", "review"), work_item(kit, quiet / "site", "pr#31", "merge", name="m"))
+    steps, _, numbers, _ = tail(kit, quiet)
+    shown = [numbers[steps.index(a):steps.index(b)].split() for a, b in (("Check", "Review"), ("Review", "Fix"))]
+    assert shown == [["#31", "#90"], ["#90"]] and numbers[steps.index("Merge"):].split() == ["#31"]
+
+
+def test_for_you_adds_the_open_items_and_needs_owner(kit, tools, quiet):
+    logs = logs_of(quiet / "site")
+    (logs / "autopilot-2026-12-27.tsv").write_text(
+        f"{ago(hours=1)}\tissue#10\topened\t#10: https://github.com/octo/site/pull/20\t{logs}/10.log\n")
+    (logs / "10.result.md").write_text(f"## Choices\n\n1. {TOKEN}\n2. Dots.\n")
+    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 2 · Problems none"
+    store(quiet / "site", needs_owner=[8, 20])
+    store(quiet / "api", needs_owner=[5])
+    shown = tail(kit, quiet)
+    assert shown[-1] == "Waiting 0 · For you 5 · Problems needs-owner #8 #20 #5"
+    assert TOKEN not in "".join(shown)
+
+
+def test_a_failed_main_is_a_problem(kit, tools, quiet):
+    store(quiet / "api", main_failed=True, needs_owner=[5])
+    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 1 · Problems main check failed, needs-owner #5"
+
+
+@pytest.mark.parametrize(("action", "step"), [("launch", "Build"), ("review", "Review"), ("merge", "Merge")])
+def test_a_step_without_a_run_for_30_days_is_a_problem(kit, tools, quiet, action, step):
+    def log(name, repo, **time):
+        (logs_of(quiet / repo) / f"autopilot-{name}.tsv").write_text(
+            f"{ago(**time)}\titem#1\t{action}\treason\tevidence\n"
+            f"{ago(minutes=1)}\titem#1\tskip\t{action}\tevidence\n")  # not a run of the step
+    log("2026-01-01", "site", days=30, hours=1)
+    assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {step} idle"
+    log("2026-01-02", "api", days=29, hours=23)  # the hub's newest run counts, in any repo
+    assert tail(kit, quiet)[-1] == QUIET
+
+
+def test_an_old_daily_report_of_the_owner_hub_is_a_problem(kit, tools, quiet):
+    notes = kit.parent / "notes"
+    notes.mkdir()
+    (notes / "daily-owner.md").touch()  # no report
+    assert tail(kit, quiet)[-1] == QUIET
+    for hours, problems in ((1, "Report idle"), (-1, "none")):
+        report = notes / f"daily-{date.today() - timedelta(days=30, hours=hours)}.md"
+        report.touch()
+        os.utime(report, (time.time() - 30 * 86400 - 3600 * hours,) * 2)
+        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {problems}"
+
+
+def test_the_small_map_has_at_most_six_rows_with_everything_in_it(kit, tools, quiet):
+    store(quiet / "site", minutes=120, waiting=[1], needs_owner=[2], main_failed=True)
+    tried_just_now(quiet / "site")
+    tools.run(work_item(kit, quiet / "site", "pr#90", "review"))
+    assert len(tail(kit, quiet)) == 4
+
+
+# Item 5: the stored facts
+
+
+def lock_of(repo):
+    return logs_of(repo) / "kit-map.lock"
+
+
+def tried_just_now(repo):
+    """Leave the lock file of a refresh that began just now, so no other one starts."""
+    lock_of(repo).write_text("tried\n")
+
+
+def wait_for_refresh(repo):
+    """Wait until no refresh runs. It holds the lock until it ends."""
+    with lock_of(repo).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def label(*names):
+    return [{"name": name} for name in names]
+
+
+def closes(*issues, repo="octo/site"):
+    return [{"number": n, "url": f"https://github.com/{repo}/issues/{n}"} for n in issues]
+
+
+def rollup(*states):
+    """The checks of a PR's head as gh lists them. A commit status, such as another service sets, has only a state."""
+    return [{"__typename": "StatusContext", "context": "x", "state": state} if state in ("PENDING", "SUCCESS") else
+            {"__typename": "CheckRun", "name": "x", "status": state, "conclusion": "SUCCESS" * (state == "COMPLETED")}
+            for state in states]
+
+
+SITE = {
+    "open_issues": [
+        {"number": 1, "state": "OPEN", "labels": label("autopilot")},
+        {"number": 2, "state": "OPEN", "labels": label("autopilot", "needs-owner")},
+        {"number": 3, "state": "OPEN", "labels": label("autopilot")},  # PR 30 closes it
+        {"number": 4, "state": "OPEN", "labels": []},
+        {"number": 5, "state": "OPEN", "labels": label("autopilot")}],  # only another repo's issue 5 has a PR
+    "open_prs": [
+        {"number": 30, "labels": label("needs-owner"), "closingIssuesReferences": closes(3),
+         "statusCheckRollup": rollup("COMPLETED", "SUCCESS")},
+        {"number": 31, "labels": [], "closingIssuesReferences": closes(5, repo="octo/other"),
+         "statusCheckRollup": rollup("COMPLETED", "IN_PROGRESS")},
+        {"number": 32, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": rollup("SUCCESS", "PENDING")},
+        {"number": 33, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": rollup("QUEUED")},
+        {"number": 34, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": None}],  # no check yet
+    "main": [{"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}]}
+
+
+@pytest.fixture
+def site(kit, tools):
+    """A hub with the one repo octo/site."""
+    hub = kit.parent.parent / "site hub"
+    write_hub(hub, kit, {"octo/site": "ci"})
+    tools.github({"octo/site": SITE})
+    return hub
+
+
+def test_the_small_map_starts_one_refresh_and_does_not_wait_for_it(kit, tools, site, deadline):  # noqa: F811
+    (tools.folder / "wait").touch()  # GitHub does not answer yet
+    unread = [*LOOP_ROWS, "Waiting 0? · For you 0? · Problems ?"]
+    assert tail(kit, site) == tail(kit, site) == unread
+    sessions = [subprocess.Popen([sys.executable, str(kit / "workers/kit_map.py"), "--tail", "--hub", str(site)],
+                                 stdout=subprocess.PIPE, text=True) for _ in range(4)]
+    assert [session.communicate()[0].splitlines() for session in sessions] == [unread] * 4
+    (tools.folder / "wait").unlink()
+    wait_for_refresh(site / "site")
+    assert len(tools.calls()) == 3 and len({tuple(call) for call in tools.calls()}) == 3
+    assert tail(kit, site)[-2:] == [" " * LOOP_ROWS[0].index("Check") + "#31 #32 #33",
+                                    "Waiting 2 · For you 2 · Problems main check failed, needs-owner #2 #30"]
+    assert len(tools.calls()) == 3  # fresh facts
+
+
+def test_the_stored_facts_hold_only_numbers_and_a_time(kit, tools, site):
+    tail(kit, site)
+    wait_for_refresh(site / "site")
+    facts = json.loads((logs_of(site / "site") / "kit-map.json").read_text())
+    assert 0 <= time.time() - facts.pop("read_at") < 60
+    assert facts == {"waiting": [1, 5], "checking": [31, 32, 33], "needs_owner": [2, 30], "main_failed": True}
+
+
+@pytest.mark.parametrize(("runs", "is_failed"), [
+    ([], False), ([("ci", "completed", "success")], False), ([("ci", "in_progress", None)], False),
+    ([("lint", "completed", "failure")], False), ([("ci", "completed", "timed_out")], True)])
+def test_only_the_required_check_of_main_counts(kit, tools, site, runs, is_failed):
+    tools.github({"octo/site": {"main": [{"check_runs": [
+        dict(zip(("name", "status", "conclusion"), run))]} for run in runs]}})
+    tail(kit, site)
+    wait_for_refresh(site / "site")
+    assert tail(kit, site)[-1].endswith("Problems main check failed" if is_failed else "Problems none")
+
+
+def test_facts_older_than_ten_minutes_are_refreshed(kit, tools, site):
+    store(site / "site", minutes=9, waiting=[7])
+    assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"
+    assert not lock_of(site / "site").exists()
+    store(site / "site", minutes=11, waiting=[7])
+    assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"  # the old facts until the new ones are there
+    wait_for_refresh(site / "site")
+    assert tail(kit, site)[-1].startswith("Waiting 2 ·")
+
+
+def test_a_failed_refresh_is_tried_again_after_ten_minutes(kit, tools, site):
+    tools.github({"octo/site": SITE | {"down": ["open_issues"]}})
+    store(site / "site", minutes=50, waiting=[7])
+    for _ in range(2):
+        assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"
+        wait_for_refresh(site / "site")
+    assert len(tools.calls()) == 1
+    lock = lock_of(site / "site")
+    for minutes, calls in ((9, 1), (11, 2)):
+        os.utime(lock, (time.time() - 60 * minutes,) * 2)
+        tail(kit, site)
+        wait_for_refresh(site / "site")
+        assert len(tools.calls()) == calls
+
+
+@pytest.mark.parametrize(("minutes", "is_shown"), [(59, False), (61, True)])
+def test_facts_older_than_one_hour_show_their_time(kit, tools, quiet, minutes, is_shown):
+    facts = store(quiet / "api", minutes=minutes)  # the oldest facts of the hub count
+    tried_just_now(quiet / "api")
+    read_at = datetime.fromtimestamp(json.loads(facts.read_text())["read_at"])
+    shown = f" · GitHub at {read_at:%m-%d %H:%M}" if is_shown else ""
+    assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0{shown} · Problems none"
+
+
+def test_an_unreadable_facts_file_is_refreshed(kit, tools, site):
+    store(site / "site").write_text("{")
+    assert tail(kit, site)[-1] == "Waiting 0? · For you 0? · Problems ?"
+    wait_for_refresh(site / "site")
+    assert tail(kit, site)[-1].startswith("Waiting 2 ·")
+
+
+# Item 7: the status line
+
+
+def own_status_line(command):
+    settings = Path.home() / ".claude/settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"env": {"API_TOKEN": TOKEN}, "statusLine": {"type": "command", "command": command}}))
+    return settings
+
+
+def status_line(kit, hub, stdin="{}"):
+    """What Claude Code shows: the output, when the command ends with status 0."""
+    result = subprocess.run(["sh", "-c", f"python3 '{kit}/workers/kit_map.py' --tail --hub '{hub}' --status-line || true"],
+                            input=stdin, capture_output=True, text=True)
+    assert result.returncode == 0
+    return result.stdout.splitlines()
+
+
+MAP = [*LOOP_ROWS, QUIET]
+
+
+def test_the_status_line_prints_the_owners_rows_above_the_map(kit, tools, quiet):
+    settings = own_status_line("cat; printf ' end\\n\\033[31mred\\033[0m'")  # no newline at the end
+    before = settings.read_bytes()
+    assert status_line(kit, quiet, '{"model": "x"}') == ['{"model": "x"} end', "\033[31mred\033[0m", *MAP]
+    assert settings.read_bytes() == before and [p.name for p in settings.parent.iterdir()] == ["settings.json"]
+    assert tail(kit, quiet) == MAP  # only the status line adds the owner's rows
+
+
+@pytest.mark.parametrize("content", [None, "{", "[]", "{}", '{"statusLine": null}', '{"statusLine": {"command": 3}}'])
+def test_without_a_status_line_of_the_owner_the_map_stands_alone(kit, tools, quiet, content):
+    settings = own_status_line("")
+    settings.unlink() if content is None else settings.write_text(content)
+    assert status_line(kit, quiet) == MAP
+
+
+@pytest.mark.parametrize(("command", "rows"), [("exit 3", []), ("no-such-command", []), ("echo half; exit 1", ["half"]),
+                                               ("printf '\\377\\n'", ["\ufffd"])])
+def test_the_map_stays_when_the_owners_command_fails(kit, tools, quiet, command, rows):
+    own_status_line(command)
+    assert status_line(kit, quiet) == [*rows, *MAP]
+
+
+def test_the_kits_own_command_in_the_owners_settings_does_not_start_itself(kit, tools, quiet):
+    own_status_line(f"echo again; python3 '{kit}/workers/kit_map.py' --tail --status-line --hub '{quiet}'")
+    assert status_line(kit, quiet) == MAP
+
+
+@pytest.mark.parametrize("end", ["; true", " & true"])
+def test_the_map_stays_when_the_owners_command_hangs(kit, tools, quiet, tmp_path, end):
+    """The shell starts a program that would outlive it. A shell that gets a single command can become that program."""
+    edit(kit / "workers/kit_map.py", "timeout=5", "timeout=1")
+    pid = tmp_path / "pid"
+    own_status_line(f"sh -c 'echo $$ > \"{pid}\"; exec sleep 30'{end}")
+    start = time.monotonic()
+    assert status_line(kit, quiet) == MAP
+    assert time.monotonic() - start < 20  # the program would hold the error output open
+    with pytest.raises(ProcessLookupError):
+        for _ in range(100):  # its new parent takes a moment to collect it
+            os.kill(int(pid.read_text()), 0)
+            time.sleep(0.05)
+
+
+def break_hub(kit, hub, tools):
+    (hub / "hub.toml").write_text("[repos\n")
+
+
+def break_ps(kit, hub, tools):
+    (tools.folder / "processes").unlink()
+
+
+def break_import(kit, hub, tools):
+    (kit / "workers/review_grade.py").write_text("raise RuntimeError('first\\nsecond')\n")
+
+
+def crash(kit, hub, tools):
+    (kit / "workers/open_items.py").write_text("def open_items(hub):\n    raise KeyError('synthetic')\n")
+
+
+@pytest.mark.parametrize(("spoil", "problem"), [
+    (break_hub, "Expected"), (break_ps, "['ps', "), (break_import, "RuntimeError: first second"),
+    (crash, "KeyError: 'synthetic'")])
+def test_the_owners_rows_stay_when_the_map_fails(kit, tools, quiet, monkeypatch, spoil, problem):
+    own_status_line("echo mine")
+    spoil(kit, quiet, tools)
+    mine, row = status_line(kit, quiet)
+    assert mine == "mine" and row.startswith("kit_map: ") and problem in row
+    monkeypatch.setenv("COLUMNS", "24")
+    assert status_line(kit, quiet) == [mine, row[:20]]
+
+
+# Item 9: the diagram
+
+
+def test_the_map_ends_with_the_diagram_of_every_script(kit, tools, product):
+    for args in ((), ("--all",)):
+        result = run_map(kit, *args, cwd=product)
+        assert (result.returncode, result.stderr) == (0, "")
+        body, _, diagram = result.stdout.partition("\n### The scripts\n\n```text\n")
+        assert "### The loop\n" in body and diagram.endswith("\n```\n")
+        loop, groups = diagram.removesuffix("\n```\n").split("\n\n")
+        assert [line.split()[0] for line in loop.splitlines()] == list(chain.from_iterable((s, "↓") for s in STEPS))[:-1]
+        rows = [line for line in [*loop.splitlines(), *groups.splitlines()] if line.strip() != "↓"]
+        assert [re.split(r"  +", row)[0] for row in rows] == list(kit_map.PLACES)
+        assert [re.split(r"  +", row)[1].split(", ") for row in rows] == list(map(list, kit_map.PLACES.values()))
+        assert set(re.findall(r"\w+\.py", diagram)) == set(scripts(kit))
+
+
+# Item 10: the width
+
+
+@pytest.mark.parametrize("columns", [120, 60, 24])
+def test_a_row_is_cut_at_the_width_of_claude_code(kit, tools, quiet, monkeypatch, columns):
+    """Claude Code itself cuts a line that is not four columns narrower than COLUMNS, and marks it with an ellipsis."""
+    store(quiet / "site", needs_owner=list(range(100, 140)))
+    full = tail(kit, quiet)
+    assert len(full[-1]) > 120
+    monkeypatch.setenv("COLUMNS", str(columns))
+    assert tail(kit, quiet) == [row[:columns - 4] for row in full]
+
+
+@pytest.mark.parametrize("columns", [None, "", "0", "wide"])
+def test_without_a_width_in_columns_a_row_stays_whole(monkeypatch, columns):
+    """Only COLUMNS holds the width of Claude Code. The size that Python finds for a terminal does not count."""
+    monkeypatch.setattr(os, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    if columns is not None:
+        monkeypatch.setenv("COLUMNS", columns)
+    assert kit_map.fit("x" * 200) == "x" * 200
+
+
+def test_the_owners_rows_are_not_cut(kit, tools, quiet, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "24")
+    own_status_line("echo $COLUMNS a row of the owner that is longer")
+    assert status_line(kit, quiet)[0] == "24 a row of the owner that is longer"
+
+
+def test_an_error_of_the_small_map_is_one_row(kit, tools, tmp_path):
+    for args, problem in ((("--hub", tmp_path), "hub.toml is missing"), (("--hub", tmp_path / "no"), "hub folder")):
+        result = run_map(kit, "--tail", *args)
+        assert (result.returncode, result.stderr) == (1, "")
+        row, = result.stdout.splitlines()
+        assert row.startswith("kit_map: ") and problem in row
