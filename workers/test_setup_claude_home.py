@@ -102,6 +102,14 @@ def ready_claude_home(tmp_path_factory, monkeypatch):
     return directory / "claude worker home"
 
 
+def limit_claude_runs(count):
+    """Set claude_max_workers in the test stack, whatever number it holds."""
+    stack = setup_codex_home.STACK_PATH
+    text, changed = re.subn(r"(?m)^claude_max_workers = .*$", f"claude_max_workers = {count}", stack.read_text())
+    assert changed == 1
+    stack.write_text(text)
+
+
 def break_claude_home(home, fault, monkeypatch):
     path = home / "settings.json"
     settings = json.loads(path.read_text())
@@ -172,7 +180,7 @@ def test_shipped_stack_makes_claude_the_default_worker(tmp_path, monkeypatch):
     stack = setup_codex_home.load_stack()
     assert stack["worker_claude_home"] == "~/.claude-workers"
     assert setup.worker_home() == tmp_path / ".claude-workers"
-    assert setup.max_workers(stack) == 2
+    assert setup.max_workers(stack) == 12
     build = setup_codex_home.pinned_row(stack, job="build")
     assert (build["tool"], build["model"], build["effort"]) == ("claude-code", "opus", "xhigh")
 
@@ -885,7 +893,7 @@ def test_setup_removes_only_the_exact_skill_folder_names(tmp_path, monkeypatch):
 
 def test_slot_cap_spans_processes_and_waits_instead_of_failing(ready_claude_home):
     stack = setup_codex_home.STACK_PATH
-    stack.write_text(stack.read_text().replace("claude_max_workers = 2", "claude_max_workers = 1"))
+    limit_claude_runs(1)
     holder = subprocess.Popen([sys.executable, "-c", f'''
 import sys
 from pathlib import Path
