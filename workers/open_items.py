@@ -9,9 +9,9 @@ import signal
 from pathlib import Path
 
 SECONDS = 5
+GaveUp = type("GaveUp", (BaseException,), {})  # no handler for an Exception on the way can swallow the time limit
 MAP = """The small kit map, which code draws. The owner sees it in the status line, so do not repeat it.
-- Name each problem that stands after `Problems` in your reply.
-- When `Problems` is `none`, or `?` before GitHub's first answer, ask nothing about the map."""
+- Name each of its `Problems` in your reply. When they are `none`, or `?` before GitHub's first answer, ask nothing."""
 # The items come last, so nothing in their text can pose as a line of the kit after them.
 INSTRUCTION = """Open items for the owner on {}: {}
 - Show the list in plain words at the end of your first reply of each day, with at most five choices.
@@ -39,7 +39,7 @@ def open_items(hub):
 
 def main(argv=None):
     def fail(message):
-        raise ValueError(message)
+        raise GaveUp(message)
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hub", type=Path, required=True)
@@ -52,7 +52,7 @@ def main(argv=None):
         total, items = open_items(hub)
         from kit_map import small_map
         print(MAP, "", *small_map(hub, refresh=False), sep="\n")  # the status line refreshes the GitHub numbers
-    except Exception as exc:
+    except (Exception, GaveUp) as exc:
         print("open_items:", *f"{type(exc).__name__}: {exc}".split())
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

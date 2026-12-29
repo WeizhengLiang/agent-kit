@@ -18,8 +18,7 @@ from test_review_grade import REPORT, TESTS, cli, logs, opened, sort_into  # noq
 
 KIT = Path(__file__).resolve().parents[1]
 MAP = """The small kit map, which code draws. The owner sees it in the status line, so do not repeat it.
-- Name each problem that stands after `Problems` in your reply.
-- When `Problems` is `none`, or `?` before GitHub's first answer, ask nothing about the map.
+- Name each of its `Problems` in your reply. When they are `none`, or `?` before GitHub's first answer, ask nothing.
 
 Plan → Build
 Waiting 1 · For you 2 · Problems none
@@ -119,6 +118,7 @@ def test_reads_only(hub, logs, capsys, monkeypatch, real_map):  # noqa: F811
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr(kit_map, "run", ps)
     monkeypatch.setattr(kit_map, "small_map", real_map)
+    monkeypatch.setattr(kit_map, "KIT", hub / "agent-kit")  # the real kit can have old daily reports beside it
 
     def files():
         return {path: (path.stat().st_mtime_ns, path.is_file() and path.read_bytes()) for path in hub.rglob("*")}
@@ -139,7 +139,25 @@ def test_the_items_stay_when_the_map_fails_or_hangs(hub, logs, capsys, monkeypat
     assert show(capsys, "--hub", hub) == "open_items: RuntimeError: first second\n" + items
     monkeypatch.setattr(kit_map, "small_map", lambda hub, refresh: time.sleep(30))
     monkeypatch.setattr(open_items, "SECONDS", 0.2)
-    assert show(capsys, "--hub", hub) == "open_items: ValueError: no result after 0.2 seconds\n" + items
+    assert show(capsys, "--hub", hub) == "open_items: GaveUp: no result after 0.2 seconds\n" + items
+
+
+def test_no_handler_on_the_way_catches_the_time_limit(hub, logs, capsys, monkeypatch, real_map):  # noqa: F811
+    """Review of PR #193: the handler for an unreadable cache took the time limit for its own error, and the timer fires
+    only once. So a hook with three slow reads ran for eight seconds."""
+    reads = []
+
+    class Slow(type(hub)):
+        def read_text(self, **kw):
+            reads.append(self)
+            time.sleep(1)
+            raise FileNotFoundError(self)
+    monkeypatch.setattr(kit_map, "small_map", real_map)
+    monkeypatch.setattr(kit_map, "running", lambda repos, **kw: (dict.fromkeys(kit_map.LOOP, ()), {}))
+    monkeypatch.setattr(kit_map, "facts_file", lambda hub, repo: Slow(hub / "kit-map.json"))
+    monkeypatch.setattr(open_items, "SECONDS", 0.5)
+    assert show(capsys, "--hub", hub) == "open_items: GaveUp: no result after 0.5 seconds\n"
+    assert len(reads) == 1
 
 
 def broken_inventory(hub, logs):  # noqa: F811

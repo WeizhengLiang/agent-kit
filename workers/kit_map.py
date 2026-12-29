@@ -8,8 +8,7 @@ the process list and the autopilot's logs.
 The map only reads, and it stores nothing. It prints no other key of a worker home's file, and no process's command
 line: both can hold a credential. What GitHub or ps cannot show, the map names in its place.
 
---tail prints the small map that a hub's Claude session always shows. A refresh in the background stores its numbers
-from GitHub in kit-map.json beside each repo's autopilot logs, so the small map never waits for GitHub.
+--tail prints the small map of a hub's Claude session. It stores its GitHub numbers beside each repo's autopilot logs.
 """
 
 import argparse
@@ -48,8 +47,7 @@ if __name__ == "__main__" and "--tail" in sys.argv:
                     except subprocess.TimeoutExpired:  # setpgrp keeps the terminal, which a new session would lose
                         os.killpg(proc.pid, signal.SIGKILL)  # the shell alone would leave its programs running
 
-import tomllib
-
+import tomllib  # an old python3 lacks it
 from autopilot import DEFAULT_REVIEWER
 from autopilot_ci import failed
 from autopilot_github import approved, gh, refs, run, tags
@@ -67,23 +65,20 @@ from stack_check import ENGINE_KEYS  # noqa: E402
 
 LOOP = ("Plan", "Build", "Check", "Review", "Fix", "Merge", "Report")
 # The one place of each script in workers/ and checks/: a step of the loop, with its main script first, or a group.
-PLACES = {
-    "Plan": ("issue_check.py",),
-    "Build": ("run_workers.py",),
-    "Check": ("autopilot_ci.py",),
-    "Review": ("autopilot_review.py", "review_lens.py"),
-    "Fix": ("autopilot_fix.py",),
-    "Merge": ("merge_pr.py", "autopilot_merge.py", "cleanup_worktrees.py"),
-    "Report": ("daily.py",),
-    "Autopilot": ("autopilot.py", "autopilot_job.py", "autopilot_github.py"),
-    "Review quality": ("review_grade.py", "review_eval.py", "open_items.py"),
-    "Setup": ("new_hub.py", "setup_claude_home.py", "setup_codex_home.py"),
-    "Kit checks": ("stack_check.py", "rules_check.py", "memory_check.py"),
-    "Map and help": ("kit_map.py", "kit_help.py"),
-}
+PLACES = {"Plan": ("issue_check.py",),
+          "Build": ("run_workers.py",),
+          "Check": ("autopilot_ci.py",),
+          "Review": ("autopilot_review.py", "review_lens.py"),
+          "Fix": ("autopilot_fix.py",),
+          "Merge": ("merge_pr.py", "autopilot_merge.py", "cleanup_worktrees.py"),
+          "Report": ("daily.py",),
+          "Autopilot": ("autopilot.py", "autopilot_job.py", "autopilot_github.py"),
+          "Review quality": ("review_grade.py", "review_eval.py", "open_items.py"),
+          "Setup": ("new_hub.py", "setup_claude_home.py", "setup_codex_home.py"),
+          "Kit checks": ("stack_check.py", "rules_check.py", "memory_check.py"),
+          "Map and help": ("kit_map.py", "kit_help.py")}
 RUNS = {"launch": "Build", "review": "Review", "merge": "Merge"}  # the audit log's action for a run of a step
 REFRESH_S, OLD_S, IDLE_S = 600, 3600, 30 * 86400  # ages of the stored facts, and of a step's last run
-
 NO_MODEL = "no model"  # the step only runs scripts
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.
 HOMES = {
@@ -222,7 +217,7 @@ def work_item(folder):
     return None, folder.name
 
 
-def running(repos):
+def running(repos, launches=True):
     """What runs for these repos, given with their hubs: the items that each step works on, with None for an unknown
     step, and the options of each repo's autopilot."""
     scripts, worktrees = kit_processes()
@@ -248,7 +243,7 @@ def running(repos):
                     coordinators.add(parent)
                     step, name = work_item(folder)
                     add(step, repo, name)
-            elif script == "run_workers" and target.search(args) and not preview:
+            elif script == "run_workers" and launches and target.search(args) and not preview:
                 # The other numbers are the values of options.
                 numbers = re.findall(r"(?<!\S)(?<!--pstack )(?<!--base )\d+(?!\S)", target.sub("", args))
                 add("Build", repo, *(f"issue #{n}" for n in numbers))
@@ -388,9 +383,8 @@ def one_hub(stack, folder):
 
 def diagram():
     """The lines of the section that draws PLACES: the loop, then the groups."""
-    rows = {place: f"{place:{max(map(len, PLACES))}}  {', '.join(scripts)}" for place, scripts in PLACES.items()}
-    return ["", "### The scripts", "", "```text", "\n  ↓\n".join(rows[step] for step in LOOP), "",
-            *(row for place, row in rows.items() if place not in LOOP), "```"]
+    rows = [f"{place:{max(map(len, PLACES))}}  {', '.join(scripts)}" for place, scripts in PLACES.items()]
+    return ["", "### The scripts", "", "```text", "\n  ↓\n".join(rows[:len(LOOP)]), "", *rows[len(LOOP):], "```"]
 
 
 def facts_file(hub, repo):
@@ -400,13 +394,16 @@ def facts_file(hub, repo):
 def store_facts(hub, repo):
     """Read from GitHub what the small map shows of a repo, and store only its numbers."""
     check = read_hub(hub / "hub.toml")["repos"][repo]
-    issues, prs = (gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", keys)
-                   for kind, keys in (("issue", "number,state,labels"), ("pr", "number,labels,closingIssuesReferences")))
+    listed = "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json"
+    issues = gh(None, "issue", *listed, "number,state,labels")
+    prs = gh(None, "pr", *listed, "number,labels,closingIssuesReferences,statusCheckRollup")
     pages = gh(None, "api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp")
     linked = {n for pr in prs for n in refs(pr, f"https://github.com/{repo}")}
     write_changed(facts_file(hub, repo), json.dumps({
         "read_at": time(),
         "waiting": [item["number"] for item in issues if approved(item) and item["number"] not in linked],
+        "checking": [p["number"] for p in prs if {c.get("status") or c["state"] for c in p["statusCheckRollup"] or ()}
+                     - {"COMPLETED", "SUCCESS", "FAILURE", "ERROR"}],  # the ends of a check run and of a commit status
         "needs_owner": sorted(item["number"] for item in issues + prs if "needs-owner" in tags(item)),
         "main_failed": any(run["name"] == check for page in pages for run in failed(page["check_runs"]))}).encode())
 
@@ -440,12 +437,14 @@ def idle(hub, repos):
 def small_map(hub, refresh=True):
     """The rows of the small map: names, numbers and times only. An item of an unknown step is only on the full map."""
     repos = hub_repos(hub)
-    now, _ = running(dict.fromkeys(repos, hub))
+    now, _ = running(dict.fromkeys(repos, hub), launches=False)  # a launch also names issues whose worker ended
+    facts = {repo: found for repo in repos if (found := stored_facts(hub, repo, refresh))}
     items = {step: re.findall(r"(\S+) (?:issue|PR) #(\d+)", "\n".join(now[step])) for step in LOOP}
+    items["Check"] = [(repo, n) for repo, found in facts.items() for n in map(str, found["checking"])
+                      if (repo, n) not in items["Review"]]  # a review starts only after the checks end
     columns = [(step, PLACES[step][0].removesuffix(".py"), " ".join(f"#{n}" for _, n in items[step])) for step in LOOP]
     widths = [max(map(len, column)) for column in columns]
     rows = [gap.join(map(str.ljust, row, widths)).rstrip() for gap, row in zip((" → ", *["   "] * 2), zip(*columns))]
-    facts = {repo: found for repo in repos if (found := stored_facts(hub, repo, refresh))}
     unread = "?" if len(facts) < len(repos) else ""
     waiting = sum((repo, str(n)) not in items["Build"] for repo, found in facts.items() for n in found["waiting"])
     paused = [f"#{n}" for found in facts.values() for n in found["needs_owner"]]
@@ -466,12 +465,9 @@ def main(argv=None):
     parser.add_argument("--status-line", action="store_true", help="with --tail: first print the owner's own rows")
     parser.add_argument("--refresh", metavar="REPO", help="for --tail itself: store a repo's numbers from GitHub")
     args = parser.parse_args(argv)
-    if args.refresh:
-        store_facts(args.hub, args.refresh)
-        return 0
-    if args.tail:
+    if args.refresh or args.tail:
         hub = args.hub.expanduser().resolve() if args.hub else current_hub() or Path.cwd()
-        print(*map(fit, small_map(hub)), sep="\n")
+        store_facts(hub, args.refresh) if args.refresh else print(*map(fit, small_map(hub)), sep="\n")
         return 0
     try:
         stack = load_stack()

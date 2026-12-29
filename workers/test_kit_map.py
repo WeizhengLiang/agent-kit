@@ -58,7 +58,7 @@ for repo, data in github.items():
         "open_issues": ["issue", "list", "--repo", repo, "--state", "open", "--limit", "1000000", "--json",
                         "number,state,labels"],
         "open_prs": ["pr", "list", "--repo", repo, "--state", "open", "--limit", "1000000", "--json",
-                     "number,labels,closingIssuesReferences"],
+                     "number,labels,closingIssuesReferences,statusCheckRollup"],
         "main": ["api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp"]}
     for name, command in commands.items():
         if args == command:
@@ -230,7 +230,7 @@ def work_item(kit, repo, item, *actions, name="ab12_cd3", run="autopilot-2026-12
     logs.mkdir(parents=True, exist_ok=True)
     (logs / f"{run}-{item}-item-{name}.log").touch()
     with (logs / f"{run}.tsv").open("a") as rows:
-        rows.writelines(f"2026-12-27T08:00:00+00:00\t{row}\treason\tevidence\n"
+        rows.writelines(f"{ago(minutes=5)}\t{row}\treason\tevidence\n"
                         for row in (f"{item}\t{action}" if "\t" not in action else action for action in actions))
     return python(kit / "workers/autopilot.py", "--work-item", logs / f"item-{name}")
 
@@ -776,11 +776,11 @@ def logs_of(repo):
     return logs
 
 
-def store(repo, minutes=0, waiting=(), needs_owner=(), main_failed=False):
+def store(repo, minutes=0, waiting=(), checking=(), needs_owner=(), main_failed=False):
     """Write the facts that a refresh stored so many minutes ago. Fresh facts start no other refresh."""
     path = logs_of(repo) / "kit-map.json"
-    path.write_text(json.dumps({"read_at": time.time() - 60 * minutes, "waiting": waiting, "needs_owner": needs_owner,
-                                "main_failed": main_failed}))
+    path.write_text(json.dumps({"read_at": time.time() - 60 * minutes, "waiting": waiting, "checking": checking,
+                                "needs_owner": needs_owner, "main_failed": main_failed}))
     return path
 
 
@@ -806,10 +806,15 @@ def test_the_small_map_shows_the_loop_and_its_main_scripts(kit, tools, quiet):
     assert tools.calls() == []
 
 
+def build(repo, issue):
+    """The command of a worker that builds an issue."""
+    return f"claude -p --verbose --name {repo}-wt/{issue}-add-users"
+
+
 def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
     tools.run(work_item(kit, quiet / "site", "issue#10", "launch"), work_item(kit, quiet / "api", "pr#7", "merge"),
               work_item(kit, quiet / "site", "pr#90", "review", name="ef45"),
-              python(kit / "workers/run_workers.py", "--repo", quiet / "api", "4", "123456"))
+              build(quiet / "api", 4), build(quiet / "api", 123456))
     steps, names, numbers, last = tail(kit, quiet)
     assert last == QUIET
     # The numbers are wider than their step here, so the column grows.
@@ -826,6 +831,33 @@ def test_waiting_counts_the_approved_issues_that_nothing_works_on(kit, tools, qu
     assert tail(kit, quiet)[-1] == "Waiting 4 · For you 0 · Problems none"
     tools.run(work_item(kit, quiet / "site", "issue#10", "launch"))  # the api's issue of that number still waits
     assert tail(kit, quiet)[-1] == "Waiting 3 · For you 0 · Problems none"
+
+
+def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, quiet):
+    """Review of PR #193: a launcher names all its issues until its last worker ends."""
+    store(quiet / "api", waiting=[4, 5])
+    launcher = python(kit / "workers/run_workers.py", "--repo", quiet / "api", "4", "5")
+    tools.run(launcher, build(quiet / "api", 4), build(quiet / "api", 5))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#4", "#5"] and last == QUIET
+    tools.listed.pop()
+    tools.run()
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#4"] and last == "Waiting 1 · For you 0 · Problems none"
+    assert now(kit, cwd=quiet) == {"Build": "octo/api issue #4, octo/api issue #5"}  # the full map names the launch
+
+
+def test_the_prs_whose_checks_run_stand_under_check(kit, tools, quiet):
+    """Review of PR #193: GitHub runs the checks, so no process shows them."""
+    store(quiet / "site", checking=[31, 90])
+    store(quiet / "api", checking=[90])
+    steps, _, numbers, last = tail(kit, quiet)
+    assert numbers[steps.index("Check"):].split() == ["#31", "#90", "#90"] and last == QUIET
+    # A review starts only after the checks end, so the stored number of the site's PR is old. A merge waits for them.
+    tools.run(work_item(kit, quiet / "site", "pr#90", "review"), work_item(kit, quiet / "site", "pr#31", "merge", name="m"))
+    steps, _, numbers, _ = tail(kit, quiet)
+    shown = [numbers[steps.index(a):steps.index(b)].split() for a, b in (("Check", "Review"), ("Review", "Fix"))]
+    assert shown == [["#31", "#90"], ["#90"]] and numbers[steps.index("Merge"):].split() == ["#31"]
 
 
 def test_for_you_adds_the_open_items_and_needs_owner(kit, tools, quiet):
@@ -903,6 +935,13 @@ def closes(*issues, repo="octo/site"):
     return [{"number": n, "url": f"https://github.com/{repo}/issues/{n}"} for n in issues]
 
 
+def rollup(*states):
+    """The checks of a PR's head as gh lists them. A commit status, such as another service sets, has only a state."""
+    return [{"__typename": "StatusContext", "context": "x", "state": state} if state in ("PENDING", "SUCCESS") else
+            {"__typename": "CheckRun", "name": "x", "status": state, "conclusion": "SUCCESS" * (state == "COMPLETED")}
+            for state in states]
+
+
 SITE = {
     "open_issues": [
         {"number": 1, "state": "OPEN", "labels": label("autopilot")},
@@ -911,8 +950,13 @@ SITE = {
         {"number": 4, "state": "OPEN", "labels": []},
         {"number": 5, "state": "OPEN", "labels": label("autopilot")}],  # only another repo's issue 5 has a PR
     "open_prs": [
-        {"number": 30, "labels": label("needs-owner"), "closingIssuesReferences": closes(3)},
-        {"number": 31, "labels": [], "closingIssuesReferences": closes(5, repo="octo/other")}],
+        {"number": 30, "labels": label("needs-owner"), "closingIssuesReferences": closes(3),
+         "statusCheckRollup": rollup("COMPLETED", "SUCCESS")},
+        {"number": 31, "labels": [], "closingIssuesReferences": closes(5, repo="octo/other"),
+         "statusCheckRollup": rollup("COMPLETED", "IN_PROGRESS")},
+        {"number": 32, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": rollup("SUCCESS", "PENDING")},
+        {"number": 33, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": rollup("QUEUED")},
+        {"number": 34, "labels": [], "closingIssuesReferences": [], "statusCheckRollup": None}],  # no check yet
     "main": [{"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}]}
 
 
@@ -935,7 +979,8 @@ def test_the_small_map_starts_one_refresh_and_does_not_wait_for_it(kit, tools, s
     (tools.folder / "wait").unlink()
     wait_for_refresh(site / "site")
     assert len(tools.calls()) == 3 and len({tuple(call) for call in tools.calls()}) == 3
-    assert tail(kit, site)[-1] == "Waiting 2 · For you 2 · Problems main check failed, needs-owner #2 #30"
+    assert tail(kit, site)[-2:] == [" " * LOOP_ROWS[0].index("Check") + "#31 #32 #33",
+                                    "Waiting 2 · For you 2 · Problems main check failed, needs-owner #2 #30"]
     assert len(tools.calls()) == 3  # fresh facts
 
 
@@ -944,7 +989,7 @@ def test_the_stored_facts_hold_only_numbers_and_a_time(kit, tools, site):
     wait_for_refresh(site / "site")
     facts = json.loads((logs_of(site / "site") / "kit-map.json").read_text())
     assert 0 <= time.time() - facts.pop("read_at") < 60
-    assert facts == {"waiting": [1, 5], "needs_owner": [2, 30], "main_failed": True}
+    assert facts == {"waiting": [1, 5], "checking": [31, 32, 33], "needs_owner": [2, 30], "main_failed": True}
 
 
 @pytest.mark.parametrize(("runs", "is_failed"), [
