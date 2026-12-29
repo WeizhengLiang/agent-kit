@@ -1,0 +1,55 @@
+diff --git a/workers/run_workers.py b/workers/run_workers.py
+index 4fb0c12..29939eb 100644
+--- a/workers/run_workers.py
++++ b/workers/run_workers.py
+@@ -530,6 +530,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
+         with (log.open("w", encoding="utf-8") as out,
+               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
+             out.write(f"Worker model: {model}{tier}\n")
++            out.writelines(f"{key}={value}\n" for key, value in sorted(env.items()))
+             out.flush()  # before the engine writes to the same file
+             started = monotonic()
+             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
+diff --git a/workers/test_run_workers.py b/workers/test_run_workers.py
+index e789752..fa72230 100644
+--- a/workers/test_run_workers.py
++++ b/workers/test_run_workers.py
+@@ -238,7 +238,7 @@ def test_fast_codex_run_says_so_in_its_log_and_pr(tmp_path, monkeypatch):
+     assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--fast", "1"]) == 0
+     assert codex_config(next(c for c in calls if c[:2] == ["codex", "exec"]))["service_tier"] == "fast"
+     log = (tmp_path / "repo-wt/logs/1.log").read_text()
+-    assert log == "Worker model: test-model, fast mode\ncodex output\n"
++    assert log.startswith("Worker model: test-model, fast mode\n") and log.endswith("\ncodex output\n")
+     assert [line for line in body_of(run).splitlines() if line.startswith("Worker usage:")] == [
+         "Worker usage: 12.5 min, model test-model, fast mode."]
+ 
+@@ -284,7 +284,7 @@ def test_codex_log_and_pr_name_the_model_of_the_run(tmp_path, monkeypatch):
+     assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 0
+     assert codex_config(next(c for c in calls if c[:2] == ["codex", "exec"]))["model"] == "test-model"
+     log = (tmp_path / "repo-wt/logs/1.log").read_text()
+-    assert log == "Worker model: test-model\ncodex output\n"
++    assert log.startswith("Worker model: test-model\n") and log.endswith("\ncodex output\n")
+     assert [line for line in body_of(run).splitlines() if line.startswith("Worker usage:")] == [
+         "Worker usage: 12.5 min, model test-model."]
+ 
+@@ -993,6 +993,20 @@ def test_lone_worker_rejects_real_staged_file(tmp_path, monkeypatch):
+                for c in calls)
+ 
+ 
++@pytest.mark.parametrize("key", ["PATH", "HOME", "GH_CONFIG_DIR"])
++def test_the_log_shows_the_search_path_and_folders_of_the_run(tmp_path, monkeypatch, key):
++    run, _ = fake()
++    seen = {}
++
++    def codex(cmd, **kw):
++        if cmd[:2] == ["codex", "exec"]:
++            seen.update(kw["env"])
++        return run(cmd, **kw)
++    monkeypatch.setattr(subprocess, "run", codex)
++    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 0
++    assert f"{key}={seen[key]}\n" in (tmp_path / "repo-wt/logs/1.log").read_text(encoding="utf-8")
++
++
+ def test_commit_hook_cannot_publish_an_extra_file(tmp_path, monkeypatch, capsys):
+     run, calls = fake(bodies={1: "Allowed paths: workers/**"})
+ 

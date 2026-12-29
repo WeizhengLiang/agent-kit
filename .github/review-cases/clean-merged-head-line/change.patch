@@ -1,0 +1,63 @@
+diff --git a/workers/merge_pr.py b/workers/merge_pr.py
+index 4535a25..4f637ba 100755
+--- a/workers/merge_pr.py
++++ b/workers/merge_pr.py
+@@ -148,8 +148,8 @@ def shown(path: bytes) -> str:
+ 
+ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
+              *, checkout: Path, history: Path | None = None, run_gh=None, expect_head: str | None = None,
+-             expect_base: str | None = None, rules_if_present: Path | None = None) -> None:
+-    """Merge pr. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
++             expect_base: str | None = None, rules_if_present: Path | None = None) -> str:
++    """Merge pr and return the merged head. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
+     compare with and merge into."""
+     deadline = monotonic() + timeout
+     if run_gh is None:
+@@ -229,6 +229,7 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None =
+                 clean_merged(checkout, repo, merged)
+     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+         print(f"merged {repo}#{pr}; local cleanup failed: {detail(exc)}", file=sys.stderr)
++    return head
+ 
+ 
+ def commit_sha(value: str) -> str:
+@@ -260,8 +261,8 @@ def main(argv: list[str] | None = None) -> int:
+         for flag, path in (("--rules", args.rules), ("--rules-if-present", args.rules_if_present)):
+             if path and not path.resolve().is_relative_to(checkout):
+                 raise ValueError(f"{flag} must be in {checkout}")
+-        merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout,
+-                 expect_head=args.expect_head, rules_if_present=args.rules_if_present)
++        head = merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout,
++                        expect_head=args.expect_head, rules_if_present=args.rules_if_present)
+     except (TimeoutError, subprocess.TimeoutExpired):
+         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
+               file=sys.stderr)
+@@ -269,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
+     except (OSError, subprocess.CalledProcessError, KeyError, ValueError, RuntimeError) as exc:
+         print(f"{args.repo}#{args.pr}: {exc}", file=sys.stderr)
+         return 1
++    print(f"merged {slug}#{args.pr} at {head}")
+     return 0
+ 
+ 
+diff --git a/workers/test_merge_pr.py b/workers/test_merge_pr.py
+index 74fd97e..074f55f 100644
+--- a/workers/test_merge_pr.py
++++ b/workers/test_merge_pr.py
+@@ -136,6 +136,16 @@ def test_waits_for_clean_merge_state(exercise):
+     assert result == 0 and merges == [2]
+ 
+ 
++def test_a_merge_prints_the_merged_head(exercise, capsys):
++    assert exercise(Poll([]), Poll([run_info()]))[0] == 0
++    assert capsys.readouterr().out == f"merged {REPO}#9 at {HEAD}\n"
++
++
++def test_a_refused_merge_prints_no_merged_head(exercise, capsys):
++    assert exercise(Poll([run_info()], "BEHIND"))[0] == 1
++    assert "merged" not in capsys.readouterr().out
++
++
+ @pytest.mark.parametrize("stuck", [Poll([]), Poll([run_info()], state="UNKNOWN")])
+ def test_timeout_in_either_wait_refuses_merge(exercise, capsys, stuck):
+     result, merges, elapsed = exercise(stuck, timeout=12)

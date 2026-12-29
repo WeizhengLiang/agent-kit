@@ -1,0 +1,74 @@
+diff --git a/workers/run_workers.py b/workers/run_workers.py
+index 4fb0c12..ac34ef0 100644
+--- a/workers/run_workers.py
++++ b/workers/run_workers.py
+@@ -492,7 +492,8 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
+ 
+ 
+ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
+-         *, start_point: str, engine: str, issue: dict[str, str] | None = None, fast: bool = False) -> str:
++         *, start_point: str, engine: str, issue: dict[str, str] | None = None, fast: bool = False,
++         timeout_s: int = TIMEOUT_S) -> str:
+     """Run one worker from issue to PR. Returns one summary line."""
+     spec = ENGINES[engine]
+     if issue is None:
+@@ -534,7 +535,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
+             started = monotonic()
+             done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
+                                   stderr=subprocess.STDOUT if stdout is out else out,
+-                                  text=True, timeout=TIMEOUT_S, pass_fds=fds)
++                                  text=True, timeout=timeout_s, pass_fds=fds)
+             seconds = monotonic() - started
+     if done.returncode != 0:
+         return f"#{n}: {engine} exited {done.returncode}, see {log}"
+@@ -583,7 +584,10 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
+     parser.add_argument("--allow-overlap", action="store_true",
+                         help="skip the Allowed paths checks against the launch's other issues and active work")
+     parser.add_argument("--fast", action="store_true", help="run Codex workers in fast mode (Codex engine only)")
++    parser.add_argument("--timeout-minutes", type=int, default=60, metavar="N", help="stop each run after N minutes")
+     args = parser.parse_args(argv)
++    if args.timeout_minutes <= 0:
++        parser.error("--timeout-minutes must be positive")
+     try:
+         remote, repo = owned_repo(args.repo)
+         engine = args.engine or default_engine()
+@@ -657,7 +661,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
+     def one(n: int) -> str:
+         try:
+             return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
+-                        engine=engine, issue=issues[n], fast=args.fast)
++                        engine=engine, issue=issues[n], fast=args.fast, timeout_s=args.timeout_minutes * 60)
+         except FAILURES as exc:
+             return _failure(n, exc)
+ 
+diff --git a/workers/test_run_workers.py b/workers/test_run_workers.py
+index e789752..62919f8 100644
+--- a/workers/test_run_workers.py
++++ b/workers/test_run_workers.py
+@@ -993,6 +993,26 @@ def test_lone_worker_rejects_real_staged_file(tmp_path, monkeypatch):
+                for c in calls)
+ 
+ 
++def test_timeout_minutes_sets_the_limit_of_each_run(tmp_path, monkeypatch):
++    run, _ = fake()
++    limits = []
++
++    def codex(cmd, **kw):
++        if cmd[:2] == ["codex", "exec"]:
++            limits.append(kw["timeout"])
++        return run(cmd, **kw)
++    monkeypatch.setattr(subprocess, "run", codex)
++    args = ["--repo", str(tmp_path / "repo"), "--engine", "codex", "--timeout-minutes", "20", "1"]
++    assert run_workers.main(args) == 0 and limits == [20 * 60]
++
++
++@pytest.mark.parametrize("minutes", ["0", "-5"])
++def test_timeout_minutes_must_be_positive(tmp_path, capsys, minutes):
++    with pytest.raises(SystemExit):
++        launch(tmp_path, fake()[0], 1, flags=(f"--timeout-minutes={minutes}",))
++    assert "must be positive" in capsys.readouterr().err
++
++
+ def test_commit_hook_cannot_publish_an_extra_file(tmp_path, monkeypatch, capsys):
+     run, calls = fake(bodies={1: "Allowed paths: workers/**"})
+ 

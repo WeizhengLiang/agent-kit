@@ -1,0 +1,80 @@
+diff --git a/workers/merge_pr.py b/workers/merge_pr.py
+index 4535a25..06632e5 100755
+--- a/workers/merge_pr.py
++++ b/workers/merge_pr.py
+@@ -148,8 +148,8 @@ def shown(path: bytes) -> str:
+ 
+ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None = None,
+              *, checkout: Path, history: Path | None = None, run_gh=None, expect_head: str | None = None,
+-             expect_base: str | None = None, rules_if_present: Path | None = None) -> None:
+-    """Merge pr. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
++             expect_base: str | None = None, rules_if_present: Path | None = None, tries: int = 1) -> None:
++    """Merge pr, with up to tries merge commands. history is the clone to compare heads in, if not checkout. expect_base is the only base branch to
+     compare with and merge into."""
+     deadline = monotonic() + timeout
+     if run_gh is None:
+@@ -220,8 +220,16 @@ def merge_pr(repo: str, pr: int, check: str, timeout: int, rules: Path | None =
+         rules = rules_if_present
+     if rules is not None:
+         check_rules(rules, head, remaining)
+-    run_gh(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
+-            "--match-head-commit", head], check=True)
++    for tries_left in reversed(range(tries)):
++        try:
++            run_gh(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
++                    "--match-head-commit", head], check=True)
++            break
++        except subprocess.CalledProcessError:
++            if not tries_left:
++                raise
++            sleep(min(5, remaining()))
++            head = read(*view, "headRefOid")["headRefOid"]  # GitHub refuses a head that it no longer shows
+     try:
+         if (checkout.parent / f"{checkout.name}-wt").is_dir():
+             merged = read(*view, "state,headRefName,headRefOid,isCrossRepository")
+@@ -261,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
+             if path and not path.resolve().is_relative_to(checkout):
+                 raise ValueError(f"{flag} must be in {checkout}")
+         merge_pr(slug, args.pr, args.check, args.timeout, args.rules, checkout=checkout,
+-                 expect_head=args.expect_head, rules_if_present=args.rules_if_present)
++                 expect_head=args.expect_head, rules_if_present=args.rules_if_present, tries=3)
+     except (TimeoutError, subprocess.TimeoutExpired):
+         print(f"timed out after {args.timeout}s waiting for {args.check!r} and a CLEAN merge state",
+               file=sys.stderr)
+diff --git a/workers/test_merge_pr.py b/workers/test_merge_pr.py
+index 74fd97e..3631177 100644
+--- a/workers/test_merge_pr.py
++++ b/workers/test_merge_pr.py
+@@ -35,7 +35,7 @@ class Poll:
+ def exercise(monkeypatch, runner_hubs):
+     real_run = subprocess.run
+ 
+-    def invoke(*polls, timeout=120, push_before_merge=False, rules=None, rules_flag="--rules",
++    def invoke(*polls, timeout=120, push_before_merge=False, refused_merges=0, rules=None, rules_flag="--rules",
+                expect_head=None, main=None, base="main", origin=None, merge_renames=False, refusal=False, **autopilot):
+         """Run the CLI, or with refusal=True call merge_pr directly, with autopilot's extra arguments, and return the
+         error it raises."""
+@@ -80,7 +80,7 @@ def exercise(monkeypatch, runner_hubs):
+                 assert "--squash" in cmd and "--admin" not in cmd
+                 assert cmd[cmd.index("--match-head-commit") + 1] == head
+                 merges.append(poll)
+-                if push_before_merge:
++                if push_before_merge or len(merges) <= refused_merges:
+                     raise subprocess.CalledProcessError(1, cmd, stderr="head commit changed")
+                 return subprocess.CompletedProcess(cmd, 0)
+             else:
+@@ -173,7 +173,13 @@ def test_head_with_unreviewed_changes_names_its_cause(exercise, runner_hubs):
+ 
+ def test_push_at_merge_propagates_github_refusal(exercise):
+     result, merges, _ = exercise(Poll([run_info()]), push_before_merge=True)
+-    assert result != 0 and merges == [0]
++    assert result != 0 and merges == [0, 1, 2]
++
++
++@pytest.mark.parametrize("refused", [1, 2])
++def test_a_refused_merge_is_tried_again(exercise, refused):
++    result, merges, elapsed = exercise(Poll([run_info()]), refused_merges=refused)
++    assert result == 0 and len(merges) == refused + 1 and elapsed == 5 * refused
+ 
+ 
+ RULES = 'schema = 2\n[[rule]]\nid = "guard"\nsource = "2026-12-05 missing check"\nenforced_by = ["guard.py"]\n'
