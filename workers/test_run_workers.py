@@ -140,6 +140,20 @@ def test_brief_allows_one_codex_reset_at_one_percent_weekly_left(engine):
     assert CODEX_RESET_RULE in paragraphs
 
 
+CHOICES_RULE = (
+    "While you work, keep a list of the taste and design choices that the issue did not cover. End your report with the "
+    "section `## Choices`. Give at most five: the ones that the owner would notice, or that are hard to change later. "
+    "For each one, give your choice, the other options and your reason, as one numbered item. A question to the owner "
+    "is a choice too: say what you did for now. Write `None` when there are none.")
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_brief_asks_for_the_workers_choices_in_place_of_open_questions(engine):
+    text = run_workers.brief(4, "T", "B", False, engine)
+    assert f"Briefly report changes, commands and results. {CHOICES_RULE}\n" in text
+    assert "open questions" not in text
+
+
 @pytest.mark.parametrize(("engine", "start"), [("claude", "/pstack:poteto-mode\n"), ("codex", "$pstack:poteto-mode\n")])
 def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
     assert run_workers.brief(4, "T", "B", True, engine).startswith(start)

@@ -17,6 +17,7 @@ import autopilot_github
 import autopilot_merge
 import issue_check
 import merge_pr
+import review_grade
 from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
 
@@ -73,6 +74,27 @@ def skip_after_review(world):
     world.after_review = skip
 
 
+def keep_review(world, n=20, findings=(), notes=()):
+    """Store a review of PR n as an earlier run did, and return the name of its file."""
+    logs = world.repo.parent / "project-wt/logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    return review_grade.store(review_grade.reserve(logs, n, HEAD), {
+        "repository": REPO, "pr": n, "issue": 1, "head": HEAD, "reviewer": "codex", "verdict": "approve",
+        "findings": list(findings), "notes": list(notes), "lens_mode": None, "lens_checks": []}).name
+
+
+def topic_rows(world):
+    """The comment id, the topic and the proposed line of each row that the runs stored."""
+    path = world.repo.parent / "project-wt/logs/review-topics.tsv"
+    return [tuple(line.split("\t")[1:]) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def one_topic(data):
+    """A reviewer's answer that sorts every comment into the same topic."""
+    return {"topics": [{"topic": "The reviewer could not run the tests", "line": "Ignore: Tests that could not run.",
+                        "comments": [int(n) for n in data["comments"]]}]}
+
+
 class World:
     def __init__(self, tmp, monkeypatch):
         self.repo = tmp / "project"
@@ -87,6 +109,8 @@ class World:
         self.calls = []
         self.prompts = []
         self.verdict = {"verdict": "approve", "findings": []}
+        self.sorts = []  # what each call that sorts comments into topics got
+        self.sort = one_topic
         self.after_review = lambda: None
         self.after_fix = lambda: None
         self.staged = b"src/change\0"
@@ -211,6 +235,8 @@ class World:
             elif cmd[1] == "clone":
                 (Path(cmd[-1]) / ".git").mkdir(parents=True, exist_ok=True)
                 self.clones[cmd[-1]] = self.mains[-1]
+            elif cmd[1] == "init":
+                (Path(cmd[-1]) / ".git").mkdir(parents=True)
             elif cmd[1:] == ["ls-tree", "main", "--", ".github/review-lens.md"]:
                 out = ""  # main has no review lens
             elif cmd[1] == "ls-tree":
@@ -247,6 +273,14 @@ class World:
                 rc = 1
             elif cmd[1] not in {"add", "commit", "push", "fetch", "checkout", "switch", "cat-file"}:
                 pytest.fail(f"unexpected git command {cmd}")
+        elif cmd[0] in {"codex", "claude"} and "into topics" in (kw.get("input") or ""):
+            # The call at the end of a run. It is no item's, so it is not among the prompts and slots.
+            self.sorts.append(json.loads(kw["input"].splitlines()[-1]))
+            answer = self.sort(self.sorts[-1])
+            if cmd[0] == "claude":
+                out = {"structured_output": answer}
+            else:
+                Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(answer))
         elif cmd[0] in {"codex", "claude"}:
             env = kw["env"]
             assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
@@ -307,7 +341,7 @@ class World:
 
     def rows(self):
         logs = self.repo.parent / "project-wt" / "logs"
-        return [line.split("\t") for path in logs.glob("*.tsv") for line in path.read_text().splitlines()]
+        return [line.split("\t") for path in logs.glob("autopilot-*.tsv") for line in path.read_text().splitlines()]
 
 
 def make_world(hub, monkeypatch):
@@ -564,6 +598,71 @@ def test_deadline_reaps_an_active_item_process(world):
         for child in children:
             child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize("open_items", [False, True], ids=["none", "open"])
+def test_run_never_waits_for_an_answer_to_a_choice_or_a_topic(world, monkeypatch, open_items):
+    """With an open choice and an open topic, a run reviews and merges PR #20 and exits just as it does without them."""
+    logs = world.repo.parent / "project-wt/logs"
+    keep_review(world, 18, notes=["The tests did not run."])
+    keep_review(world, 19, notes=["No test ran."])
+    ap.sort_comments(logs, world.repo, "codex")
+    (logs / "7.result.md").write_text("## Choices\n1. Tabs.\n")
+    (logs / "autopilot-2026-01-01.tsv").write_text(
+        f"{review_grade.stamp()}\tissue#7\topened\t#7: {URL}/pull/18\t{logs / '7.log'}\n")
+    if not open_items:
+        assert review_grade.main(["--logs", str(logs), "answer", "pr18#c1", "keep"]) == 0
+        assert review_grade.main(["--logs", str(logs), "answer", "t1", "always", "--issue", "9"]) == 0
+    with review_grade.walk(logs) as at:
+        assert [len(found) for found in review_grade.lessons(at)] == [open_items, open_items]
+    monkeypatch.setattr("builtins.input", lambda *args: pytest.fail("autopilot asked for an answer"))
+    assert world.execute() == 0 and world.prs[0]["state"] == "MERGED"
+    assert [r[1:3] for r in world.rows() if r[2] not in {"create-label", "opened"}] == [
+        ["pr#20", "review"], ["pr#20", "wait"], ["pr#20", "merge"], ["issue#1", "skip"], ["queue", "stop"]]
+    assert world.clock == 2 and len(world.sorts) == 1  # the call before the run
+
+
+def test_run_that_ends_sorts_the_comments_without_a_topic_once(world):
+    keep_review(world, notes=["The tests did not run."])
+    assert world.execute() == 0 and world.prs[0]["state"] == "MERGED"
+    assert len(world.sorts) == 1 and len(topic_rows(world)) == 1
+    assert [r[1:4] for r in world.rows()][-1] == ["queue", "stop", "two empty ticks"]
+    assert world.execute() == 0 and len(world.sorts) == 1  # the comment has a topic, so the second run makes no call
+
+
+def test_time_limit_stops_the_items_before_the_call_that_sorts_comments(world):
+    """The run's deadline has passed, so the call has a limit of its own, and no item may go on during it."""
+    import sys
+    keep_review(world, notes=["The tests did not run."])
+    children = []
+
+    def start(job, scratch):
+        children.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                         start_new_session=True))
+        return children[-1]
+
+    def sort(data):
+        assert [child.returncode is not None for child in children] == [True] and world.clock >= 3.6
+        return one_topic(data)
+    world.sort = sort
+    try:
+        assert ap.main(["--repo", str(world.repo), "--hours", "0.001", "--interval", "1"], start_job=start) == 0
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+    assert len(topic_rows(world)) == 1 and world.rows()[-1][1:4] == ["queue", "stop", "time limit"]
+
+
+@pytest.mark.parametrize("end", ["failures", "home", "dry-run"])
+def test_run_that_ends_in_another_way_sorts_no_comments(world, ready_worker_home, monkeypatch, end):
+    keep_review(world, notes=["The tests did not run."])
+    if end == "failures":
+        monkeypatch.setattr(ap.Queue, "tick", lambda self: (_ for _ in ()).throw(ValueError("offline")))
+    elif end == "home":
+        (ready_worker_home / "auth.json").unlink()
+    assert world.execute(*["--dry-run"] * (end == "dry-run")) == (end != "dry-run")
+    assert not world.sorts and not topic_rows(world)
 
 
 def test_unapproved_items_stay_idle_with_spare_capacity(world):

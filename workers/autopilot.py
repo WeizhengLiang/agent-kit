@@ -22,6 +22,7 @@ from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approve
                               remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
 from autopilot_merge import MERGE_WAIT_S
+from autopilot_review import sort_comments
 import issue_check
 from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
                      worktree_root)
@@ -369,10 +370,16 @@ def main(argv=None, *, start_job=start_job):
             if args.dry_run:
                 return int(bool(queue.failures))
             if empty == 2:
-                queue.record("stop", "two empty ticks")
-                return 0
+                break
             sleep(min(args.interval, max(0, deadline - monotonic())))
-        queue.record("stop", "time limit")
+        if log:
+            queue.stop()  # no item goes on past the time limit during the call, which has a limit of its own
+            DEADLINE.set(math.inf)
+            try:
+                sort_comments(directory, repo, args.reviewer)
+            except ERRORS as exc:  # the next run sorts the same comments. Codex's errors end with the reason.
+                queue.record("lessons", f"sorting the review comments into topics failed: {detail(exc)[-500:]}")
+        queue.record("stop", "two empty ticks" if empty == 2 else "time limit")
     return 0
 
 
