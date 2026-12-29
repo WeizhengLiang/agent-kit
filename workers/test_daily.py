@@ -308,7 +308,8 @@ def run_daily(runner_hubs, monkeypatch):
     def run(after=0):
         Day.now = TODAY + timedelta(days=after)
         status = daily.main(["--hub", str(owner)])
-        report = (owner / "notes" / f"daily-{Day.now}.md").read_text()
+        name = f"daily-{Day.now}.md"  # in the hub folder when the notes folder cannot take it
+        report = (owner / name if (owner / name).exists() else owner / "notes" / name).read_text()
         copies, failures = (report.split(f"\n## {title}\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
                             for title in ("Backup", "Check failures"))
         assert status == (failures != ["None."])
@@ -350,15 +351,19 @@ def test_backup_updates_current_with_only_the_changes(runner_hubs, run_daily, ba
     """The copy of a read-only folder takes changes too, and goes when the hub's folder goes."""
     _, project = runner_hubs
     fill(project, "notes/same.md", "notes/changed.md", "notes/gone.md", "notes/type/a.md", "notes/locked/a.md",
-         "project-wt/logs/reviews/pr4.json")
+         "notes/same-size.md", "project-wt/logs/reviews/pr4.json")
     (project / "notes/locked").chmod(0o555)
-    os.utime(project / "notes/same.md", (10**9, 10**9))
+    for name in ("same", "same-size"):
+        os.utime(project / f"notes/{name}.md", (10**9, 10**9))
     backup.mkdir(mode=0o755)
     run_daily()
     copy = backup / "current/product hub"
     same = (copy / "notes/same.md").stat()
     assert backup.stat().st_mode & 0o777 == 0o700
     (project / "notes/changed.md").write_text("a longer text than before\n")
+    edited = project / "notes/same-size.md"
+    edited.write_text(edited.read_text().upper())
+    os.utime(edited, ns=(10**18, 10**18 + 5 * 10**8))  # half a second later, with the same size
     (project / "notes/gone.md").unlink()
     (project / "notes/type/a.md").unlink()
     (project / "notes/type").rmdir()
@@ -369,8 +374,8 @@ def test_backup_updates_current_with_only_the_changes(runner_hubs, run_daily, ba
     (project / "project-wt/logs").symlink_to("moved")
     fill(project, "notes/type", "notes/new.md")
     copies, _ = run_daily(6)
-    assert files(copy) == {path: (project / path).read_text() for path in [
-        "hub.toml", "notes/same.md", "notes/changed.md", "notes/type", "notes/new.md"]} | {"project-wt/logs": "moved"}
+    assert files(copy) == {"project-wt/logs": "moved"} | {path: (project / path).read_text() for path in [
+        "hub.toml", "notes/same.md", "notes/same-size.md", "notes/changed.md", "notes/type", "notes/new.md"]}
     now = (copy / "notes/same.md").stat()
     assert (now.st_ino, now.st_ctime_ns) == (same.st_ino, same.st_ctime_ns)
     assert not (copy / "notes/locked").exists()
@@ -443,6 +448,61 @@ def test_backup_keeps_every_copy_when_notes_cannot_be_read(runner_hubs, run_dail
     copies, failures = run_daily(15)
     assert failures == ["None."]
     assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=after)) for after in (15, 7)]
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable", "link"])
+def test_backup_keeps_the_owner_notes_until_the_folder_is_back(runner_hubs, run_daily, backup, fault):
+    """The report must not make a new notes folder. The next run would copy that one and delete the saved notes."""
+    owner, _ = runner_hubs
+    notes = owner / "notes"
+    fill(owner, "notes/plan.md")
+    run_daily()
+    run_daily(7)
+    kept, before = files(backup / "current/production"), files(backup / "previous")
+    assert "notes/plan.md" in kept
+    if fault == "unreadable":
+        notes.chmod(0)
+    else:
+        notes.rename(owner / "moved")
+        if fault == "link":
+            notes.symlink_to("moved")
+    for after in range(14, 23):
+        copies, failures = run_daily(after)
+        assert files(backup / "current/production") == kept and files(backup / "previous") == before
+        assert any(line.startswith(f"- Backup of {owner}: ") for line in failures)
+        assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=7)), str(TODAY)]
+    assert os.path.lexists(notes) == (fault != "missing")
+    assert sorted(path.name for path in owner.glob("daily-*")) == [
+        f"daily-{TODAY + timedelta(days=after)}.md" for after in range(16, 23)]
+    if fault == "unreadable":
+        notes.chmod(0o755)
+    else:
+        notes.unlink(missing_ok=True)
+        (owner / "moved").rename(notes)
+    copies, failures = run_daily(23)
+    assert failures == ["None."] and (notes / f"daily-{TODAY + timedelta(days=23)}.md").exists()
+    assert (backup / "current/production/notes/plan.md").exists()
+    assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=after)) for after in (23, 7)]
+
+
+@pytest.mark.parametrize("target", ["missing", "unreadable"])
+def test_backup_copies_a_linked_hub_toml_without_its_target(runner_hubs, run_daily, backup, tmp_path, target):
+    """To read either target is an error. The review records are still found, and no other file of a worker folder."""
+    _, project = runner_hubs
+    kept = ["notes/plan.md", "project-wt/logs/reviews/pr4.json", "project-wt/logs/autopilot-1.tsv"]
+    fill(project, *kept, "project-wt/logs/7.log", "project-wt/12-branch/notes/n.md", "project/logs/autopilot-1.tsv")
+    run_daily()
+    fill(project, "notes/new.md", "project-wt/logs/reviews/pr5.json")
+    outside = tmp_path / "outside.toml"
+    (project / "hub.toml").rename(outside)
+    outside.chmod(0)
+    if target == "missing":
+        outside.unlink()
+    (project / "hub.toml").symlink_to(outside)
+    _, failures = run_daily(1)
+    assert not any(line.startswith("- Backup") for line in failures)
+    assert files(backup / "current/product hub") == {"hub.toml": str(outside)} | {
+        path: (project / path).read_text() for path in [*kept, "notes/new.md", "project-wt/logs/reviews/pr5.json"]}
 
 
 def test_backup_keeps_every_copy_when_the_registry_cannot_be_read(runner_hubs, run_daily, backup):

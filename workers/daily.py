@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -13,15 +14,12 @@ from new_hub import (ERRORS, LIST_LIMIT, check_clone, command, detail, read_hub,
                      repo_name, require_hub_context, require_owner, write_changed)
 import review_grade
 
-HUB_FILES = ("/notes", "/notes/**", "/hub.toml", "/CLAUDE.md", "/hubs.toml")
-LOGS = ("", "/logs", "/logs/reviews", "/logs/reviews/**", "/logs/review-answers.tsv", "/logs/review-topics.tsv",
-        "/logs/autopilot-*.tsv")
-
 
 def write_report(hub, day, lines):
     notes = hub / "notes"
-    if notes.resolve() != notes:
-        raise ValueError(f"{notes} must be inside the owner hub")
+    # The next backup would take a new notes folder for the real one, and delete the saved notes.
+    if notes.is_symlink() or not os.access(notes, os.R_OK | os.W_OK | os.X_OK):
+        notes = hub
     path = notes / f"daily-{day}.md"
     write_changed(path, ("\n".join(lines) + "\n").encode())
     reports = sorted(p for p in notes.iterdir() if p.is_file() and re.fullmatch(r"daily-\d{4}-\d{2}-\d{2}\.md", p.name))
@@ -33,20 +31,20 @@ def write_report(hub, day, lines):
 def back_up(hubs, day, errors):
     """Copy the notes and review records of the hubs to the internal disk. Return a report line for each copy."""
     root, rules, names = Path.home() / "agent-kit-backup", {}, [hub.name.casefold() for hub in hubs]
-    current, previous = root / "current", root / "previous"
-    made = current / "made-on.txt"
-    root.mkdir(mode=0o700, exist_ok=True)
-    root.chmod(0o700)
+    current, previous, made = root / "current", root / "previous", root / "current/made-on.txt"
+    kept = ("notes", "notes/**", "hub.toml", "CLAUDE.md", "hubs.toml", *(f"*-wt/logs{path}" for path in (
+        "", "/reviews", "/reviews/**", "/review-answers.tsv", "/review-topics.tsv", "/autopilot-*.tsv")))
+    command("/usr/bin/install", "-d", "-m", "700", str(root))
     # Nothing can be deleted from the copy of a read-only folder.
     command("/usr/bin/find", str(root), "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", "+")
     for hub in hubs:
-        notes = hub / "notes"
+        notes, toml = hub / "notes", hub / "hub.toml"
         try:
             if notes.is_symlink() or names.count(hub.name.casefold()) > 1:
                 raise ValueError(f"{notes} is a link" if notes.is_symlink() else "another hub has the same folder name")
             command("/usr/bin/find", f"{notes}/.", "-type", "d")  # fails when one of the folders cannot be read
-            logs = [f"/{repo_name(repo)}-wt{path}" for repo in read_hub(hub / "hub.toml")["repos"] for path in LOGS]
-            rules[hub] = [*(f"--include={path}" for path in (*HUB_FILES, *logs)), "--exclude=*"]
+            repos = ["*"] if toml.is_symlink() else map(repo_name, read_hub(toml)["repos"])  # A link is not read.
+            rules[hub] = [*(f"--include=/{path}" for path in (*kept, *(f"{repo}-wt" for repo in repos))), "--exclude=*"]
         except ERRORS as exc:
             errors.append(f"Backup of {hub}: {detail(exc)}")
     if 0 < len(rules) == len(hubs) and made.exists() and (day - date.fromisoformat(made.read_text())).days >= 7:
@@ -56,7 +54,7 @@ def back_up(hubs, day, errors):
         write_changed(made, str(day).encode())
     for hub, rule in rules.items():
         try:
-            command("/usr/bin/rsync", "-rlt", "--delete", "--delete-excluded", *rule, f"{hub}/", current / hub.name)
+            command("/usr/bin/rsync", "-rltc", "--delete", "--delete-excluded", *rule, f"{hub}/", current / hub.name)
         except ERRORS as exc:
             errors.append(f"Backup of {hub}: {detail(exc)}")
     return [f"{copy} · {command('/usr/bin/du', '-sk', copy).split()[0]} KiB · made {(copy / made.name).read_text()}"

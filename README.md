@@ -56,6 +56,6 @@ Workers build with Claude Code by default, and with Codex when you add `--engine
 
 `/tidy-memory` audits the hub's memory and resume note and asks before applying changes. For the hub layout and pstack commands, see the [coordinator guide](skills/coordinator/guide.md).
 
-From the kit-owner hub, run `python3 agent-kit/workers/daily.py --hub .` for an on-demand production report. To schedule it on macOS, run `python3 agent-kit/workers/new_hub.py --hub . --install-daily 06:30` and use the printed `launchctl bootstrap` command. `--uninstall-daily` removes the plist. Reports are in `notes/daily-YYYY-MM-DD.md`.
+From the kit-owner hub, run `python3 agent-kit/workers/daily.py --hub .` for an on-demand production report. To schedule it on macOS, run `python3 agent-kit/workers/new_hub.py --hub . --install-daily 06:30` and use the printed `launchctl bootstrap` command. `--uninstall-daily` removes the plist. Reports are in `notes/daily-YYYY-MM-DD.md`, or in the hub folder itself while `notes` is missing or cannot be used.
 
 The daily job also copies each hub's notes and review records to `~/agent-kit-backup` on the internal disk. `current` holds the files of the last daily run, and `previous` holds the files of a run from one to seven days before it. To restore a folder, move the damaged one away and copy it back, for example with `cp -Rp ~/agent-kit-backup/current/HUB/notes PATH/TO/HUB/`. The `Backup` section of the daily report shows the size of each copy and the date that it was made.
