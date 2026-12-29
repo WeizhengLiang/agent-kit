@@ -1047,12 +1047,19 @@ def test_the_kits_own_command_in_the_owners_settings_does_not_start_itself(kit, 
     assert status_line(kit, quiet) == MAP
 
 
-def test_the_map_stays_when_the_owners_command_hangs(kit, tools, quiet):
-    edit(kit / "workers/kit_map.py", "timeout=5", "timeout=0.2")
-    own_status_line("sleep 30")
+@pytest.mark.parametrize("end", ["; true", " & true"])
+def test_the_map_stays_when_the_owners_command_hangs(kit, tools, quiet, tmp_path, end):
+    """The shell starts a program that would outlive it. A shell that gets a single command can become that program."""
+    edit(kit / "workers/kit_map.py", "timeout=5", "timeout=1")
+    pid = tmp_path / "pid"
+    own_status_line(f"sh -c 'echo $$ > \"{pid}\"; exec sleep 30'{end}")
     start = time.monotonic()
     assert status_line(kit, quiet) == MAP
-    assert time.monotonic() - start < 20
+    assert time.monotonic() - start < 20  # the program would hold the error output open
+    with pytest.raises(ProcessLookupError):
+        for _ in range(100):  # its new parent takes a moment to collect it
+            os.kill(int(pid.read_text()), 0)
+            time.sleep(0.05)
 
 
 def break_hub(kit, hub, tools):

@@ -337,14 +337,13 @@ def status_line(hub, check=False):
     """Add the status line that shows the small kit map in the hub's Claude sessions. One that the owner wrote stays."""
     settings = hub / ".claude/settings.json"
     command = shlex.join(["python3", str(KIT / "workers/kit_map.py"), "--tail", "--status-line", "--hub", str(hub)])
-    wanted = {"type": "command", "command": f"{command} || true", "refreshInterval": 60}  # a failure would show no row
+    ours = {"type": "command", "command": f"{command} || true", "refreshInterval": 60}  # a failure would show no row
     data = json.loads(settings.read_text(encoding="utf-8"))
-    if check and data.get("statusLine") != wanted:
+    if check and data.get("statusLine") != ours:
         state = "the owner's own statusLine is" if "statusLine" in data else "missing statusLine"
         raise ValueError(f"{state} in {settings}. Run new_hub.py with --repo to add a missing one")
     if "statusLine" not in data:
-        data = json.dumps(data | {"statusLine": wanted}, indent=2, ensure_ascii=False) + "\n"
-        write_changed(settings, data.encode())
+        write_changed(settings, (json.dumps(data | {"statusLine": ours}, indent=2, ensure_ascii=False) + "\n").encode())
 
 
 @contextmanager

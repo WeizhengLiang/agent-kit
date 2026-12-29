@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections import defaultdict
@@ -40,9 +41,12 @@ if __name__ == "__main__" and "--tail" in sys.argv:
         with suppress(Exception):  # the map also stands without the owner's rows
             own = json.loads((Path.home() / ".claude/settings.json").read_text(encoding="utf-8"))["statusLine"]
             if "--status-line" not in own["command"]:  # the kit's own command would start itself without end
-                rows = subprocess.run(own["command"], shell=True, stdout=subprocess.PIPE, timeout=5,
-                                      encoding="utf-8", errors="replace").stdout.rstrip("\n")
-                print(rows, end="\n" * bool(rows), flush=True)
+                with subprocess.Popen(own["command"], shell=True, stdout=subprocess.PIPE, preexec_fn=os.setpgrp) as proc:
+                    try:
+                        rows = proc.communicate(timeout=5)[0].decode(errors="replace").rstrip("\n")
+                        print(rows, end="\n" * bool(rows), flush=True)
+                    except subprocess.TimeoutExpired:  # setpgrp keeps the terminal, which a new session would lose
+                        os.killpg(proc.pid, signal.SIGKILL)  # the shell alone would leave its programs running
 
 import tomllib
 
@@ -396,9 +400,8 @@ def facts_file(hub, repo):
 def store_facts(hub, repo):
     """Read from GitHub what the small map shows of a repo, and store only its numbers."""
     check = read_hub(hub / "hub.toml")["repos"][repo]
-    fields = {"issue": "number,state,labels", "pr": "number,labels,closingIssuesReferences"}
-    issues, prs = (gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", names)
-                   for kind, names in fields.items())
+    issues, prs = (gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", keys)
+                   for kind, keys in (("issue", "number,state,labels"), ("pr", "number,labels,closingIssuesReferences")))
     pages = gh(None, "api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp")
     linked = {n for pr in prs for n in refs(pr, f"https://github.com/{repo}")}
     write_changed(facts_file(hub, repo), json.dumps({
@@ -418,10 +421,8 @@ def stored_facts(hub, repo, refresh):
         file.parent.mkdir(parents=True, exist_ok=True)  # else no worker ran yet
         with file.with_suffix(".lock").open("a+") as lock, suppress(BlockingIOError):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            began = Path(lock.name).stat()
-            if not began.st_size or time() - began.st_mtime > REFRESH_S:
-                lock.truncate(0)
-                print("This file changes when a refresh begins.", file=lock, flush=True)
+            if not (began := Path(lock.name).stat()).st_size or time() - began.st_mtime > REFRESH_S:
+                Path(lock.name).write_text("This file changes when a refresh begins.\n", encoding="utf-8")
                 subprocess.Popen([sys.executable, __file__, "--hub", str(hub), "--refresh", repo], stdin=lock,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return facts
