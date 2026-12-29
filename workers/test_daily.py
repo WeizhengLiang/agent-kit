@@ -115,11 +115,11 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     assert daily.main(["--hub", str(owner)]) == 1
     assert "pull" in calls[0][0] and calls[0][1] == kit
     scripts = [(Path(cmd[1]).name, cmd) for cmd, _ in calls if cmd[0] == sys.executable]
-    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py", "kit_map.py"]
+    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py", "names.py", "kit_map.py"]
     cleanups = [cmd for name, cmd in scripts if name == "cleanup_worktrees.py"]
     assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
     assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
-    assert scripts[-2][1][2:] == ["--repo", str(kit)] and scripts[-1][1][2:] == ["--all"]
+    assert scripts[-3][1][2:] == scripts[-2][1][2:] == ["--repo", str(kit)] and scripts[-1][1][2:] == ["--all"]
     report = (notes / f"daily-{TODAY}.md").read_text()
     for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
         assert value in report
@@ -283,6 +283,41 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
         assert found[str(project), "Project phases"][1][:2] == ["octo/project", "none set"]
         assert "GitHub cannot be read" in found[str(project), "Who did the work"][1][1]
         assert failures == "None." and TOKEN not in report
+
+
+TOTALS = "right to wait 1 · waited for nothing 2 · missed a conflict 0 · 4 of 15 issues"
+
+
+@pytest.mark.parametrize("merges", [[], [{"number": 7, "title": "Tidy", "url": "https://example.org/pull/7"}]])
+@pytest.mark.parametrize("fault", [None, "crash", "another branch"])
+def test_daily_shows_the_totals_of_the_lock_on_names_in_one_line(runner_hubs, monkeypatch, merges, fault):
+    import daily
+    owner, _ = runner_hubs
+    kit = owner / "agent-kit"
+    fake_commands(monkeypatch)
+    fake_run = subprocess.run
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if Path(args[1]).name == "names.py":
+            assert args[2:] == ["--repo", str(kit)] and fault != "another branch"
+            report = f"# Watch report of team/agent-kit\n\n- #11 changed names\n\n{TOTALS}\n"
+            return subprocess.CompletedProcess(cmd, bool(fault), "" if fault else report, "names: no main" if fault else "")
+        if args[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(merges), "")
+        return fake_run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    if fault == "another branch":
+        subprocess.run(["git", "-C", str(kit), "switch", "-q", "-c", "unmerged-pr"], check=True)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == bool(fault)
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
+    section, failures = (report.split(f"\n## {title}\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
+                         for title in ("Merges", "Check failures"))
+    listed = "- Unavailable." if fault == "another branch" else "- [#7](https://example.org/pull/7) Tidy" if merges else "- None."
+    assert section == [listed, f"- A lock on names, only watched: {'Unavailable.' if fault else TOTALS}"]
+    assert any("names: no main" in line for line in failures) == (fault == "crash")
+    assert "#11 changed names" not in report
 
 
 def fill(hub, *paths):

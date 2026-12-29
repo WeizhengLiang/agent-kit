@@ -6,15 +6,17 @@ import re
 import subprocess
 import sys
 from contextlib import suppress
+from graphlib import TopologicalSorter
+from importlib import import_module
 from pathlib import Path
 
 if __package__:
     from . import run_workers as launcher  # before autopilot_github, which imports it by its script name
-    from .autopilot_github import refs, run
+    from .autopilot_github import approved, blockers, gh, refs, run
     from .new_hub import ERRORS, KIT, LIST_LIMIT, detail, github_repo, repo_name
 else:
     import run_workers as launcher
-    from autopilot_github import refs, run
+    from autopilot_github import approved, blockers, gh, refs, run
     from new_hub import ERRORS, KIT, LIST_LIMIT, detail, github_repo, repo_name
 
 FORM = KIT / "templates/github/ISSUE_TEMPLATE/task.yml"
@@ -142,6 +144,47 @@ def warn_overlaps(repo, body):
         print(f"warning: {message}")
 
 
+def plan(repo, body):
+    """Warn about the names in the draft's lists. Return the line about the open issues that are approved or active."""
+    names = import_module(f"{__package__}.names" if __package__ else "names")  # the launcher and autopilot need none
+    draft = names.listed(body)
+    if not draft.changes and launcher.new_hub.is_kit(repo):
+        print("warning: a kit issue needs the section `### Changes`, only with lines `- <file>: <name>, <name>`")
+    old = [key for key, new in {**draft.uses, **draft.changes}.items() if not new]
+    if old:
+        files = " ".join(f"f{i}: object(expression: {json.dumps(f'main:{path}')}) {{ ... on Blob {{ text }} }}"
+                         for i, (path, _) in enumerate(old))
+        query = 'query={{ repository(owner: "{}", name: "{}") {{ {} }} }}'.format(*repo.split("/"), files)
+        files = gh(None, "api", "graphql", "-f", query)["data"]["repository"]
+    for i, (path, name) in enumerate(old):
+        if not files[f"f{i}"] or name not in {names.WHOLE, *names.split(path, files[f"f{i}"]["text"] or "")}:
+            print(f"warning: {path}: {name} does not exist on main and is not marked `new`")
+
+    open_issues, active = active_work(repo)
+    listed = gh(None, "issue", "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json",
+                "number,state,labels,body")
+    texts = {i["number"]: i["body"] for i in listed if approved(i) or i["number"] in dict(active.items())}
+    lists = {n: names.listed(texts[n]) for n in sorted(texts)}
+    for n, other in lists.items():
+        advice = f"follow-up of #{n}", f"agree on the connection with #{n} first"
+        for text, found in zip(advice, names.meet(draft, other)):
+            if found:
+                print(f"warning: {text}: {', '.join(found)}")
+
+    by_files = {a: {b for b in lists if any(launcher.active_overlaps(a, texts[a], {b: ("", texts[b])}))} for a in lists}
+    # An issue without a list can change each name in its Allowed paths.
+    by_names = {a: {b for b in lists if (b != a and any(names.meet(lists[a], lists[b])) if lists[a].changes
+                                         and lists[b].changes else b in by_files[a])} for a in lists}
+    blocked = {n: {int(ref) for ref in blockers(texts[n]) if ref.isdigit()} & open_issues for n in lists}
+    names_most, files_most = (names.at_once(way, {n for n in lists if not blocked[n]}) for way in (by_names, by_files))
+    chains = {}
+    for n in TopologicalSorter({n: blocked[n] & lists.keys() for n in lists}).static_order():
+        chains[n] = max((chains[m] for m in chains if m in by_names[n] | blocked[n]), key=len, default=[]) + [n]
+    chain = max(chains.values(), key=len, default=[])
+    return (f"plan: {len(lists)} approved issues are open. At once: {names_most} by names, {files_most} by files. "
+            f"Longest chain: {len(chain)}" + f" ({' → '.join(f'#{n}' for n in chain)})" * bool(chain))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, metavar="OWNER/NAME")
@@ -157,6 +200,10 @@ def main(argv=None):
         print(f"issue_check: {detail(exc)}", file=sys.stderr)
         return 1
     print(f"OK {args.file}")
+    try:
+        print(plan(args.repo, body))
+    except launcher.FAILURES as exc:  # the plan only informs
+        print(f"warning: the plan cannot be read: {detail(exc)}")
     return 0
 
 

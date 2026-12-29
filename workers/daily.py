@@ -154,6 +154,8 @@ def daily(hub):
         merges.append(f"[#{pr['number']}]({pr['url']}) {pr['title']}")
     if merged is None:
         merges.append("Unavailable.")
+    watched = usable and step([sys.executable, str(workers / "names.py"), "--repo", str(kit)], hub) or "Unavailable."
+    merges = [*(merges or ["None."]), f"A lock on names, only watched: {watched.splitlines()[-1]}"]
 
     def review_value(logs):
         """The seven-day review_grade summary of a repository's audit log folder, with its latest eval."""
