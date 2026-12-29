@@ -24,6 +24,7 @@ A `--dry-run` line shows the model as `-c model="…"`, and each run's log and i
    At most `claude_max_workers` kit-started Claude runs go at once across all hubs. Other Claude runs wait for a slot.
    A Claude launch takes its slot before it creates the worktree. After the wait it checks the home and reads the issue again.
    When the issue's state or body changed, the launch stops with a message and creates no worktree. Launch it again to work from the current issue.
+   Each brief ends with the kit's [writing style](writing-style.md), for the worker's report and the documents that it writes.
    Never copy credentials. The launcher publishes the PR using the coordinator's access.
 4. Record the PID and log path. Read each worker report and the `Worker usage` line in its PR before deciding the outcome.
    A Claude run prints stream-json events to `logs/<n>.jsonl`. A background subagent or a scheduled reminder that wakes

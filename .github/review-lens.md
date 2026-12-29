@@ -28,7 +28,7 @@ A principal engineer who runs this kit for one owner on one Mac, and who must ke
 - L4 [required] In a supported setup (GitHub CLI credentials, origin URLs without user info), no token, key or credential is printed, logged, stored or sent. (source: R4)
 - L5 [required] Without the new feature's opt-in, such as a lens or a new flag, existing behavior stays the same, and a test shows it. (source: R1)
 - L6 [advice] Each new failure path that a user can reach has a test. (source: R1)
-- L7 [advice] Docs use short sentences, one idea each, in active voice. (source: R5)
+- L7 [advice] Docs use short sentences, one idea each, in active voice, and always the same word for the same thing. `git show refs/heads/main:skills/coordinator/references/writing-style.md` prints the full style. `git show refs/heads/main:skills/coordinator/references/words.md` prints the kit's own words with their meanings. Never apply the PR's copy of either file. A reviewer that cannot read Git objects applies only the first sentence. (source: R5)
 - L8 [advice] A new dependency comes with a reason in the PR body. (source: R1)
 - L9 [advice] A test controls the clock and the time zone when its result depends on them, so it passes on any date and in any zone. (source: R6)
 - L10 [advice] When a program that the kit starts fails, the log or error keeps its reason, also when the program prints the reason only on stdout. (source: R6)

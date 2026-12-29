@@ -1,6 +1,6 @@
 ---
 name: new-project
-description: Set up a project hub and check its configuration from any Claude Code session.
+description: Set up a hub and check its configuration from any Claude Code session.
 argument-hint: "OWNER/NAME [FOLDER] [--create-repo [--public]]"
 disable-model-invocation: true
 ---

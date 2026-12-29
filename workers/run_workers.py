@@ -42,7 +42,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -52,11 +52,12 @@ from time import monotonic
 
 if __package__:
     from .new_hub import ERRORS, detail, owned_repo, worktree_root
-    from . import setup_claude_home as claude_home, setup_codex_home as codex_home
+    from . import new_hub, setup_claude_home as claude_home, setup_codex_home as codex_home
     # autopilot_github, whose blockers() the launch checks use, imports this module by its script name.
     sys.modules.setdefault("run_workers", sys.modules[__name__])
 else:
     from new_hub import ERRORS, detail, owned_repo, worktree_root
+    import new_hub
     import setup_claude_home as claude_home
     import setup_codex_home as codex_home
 
@@ -217,6 +218,10 @@ def passed_model(cmd: list[str]) -> str:
 
 def brief(n: int, title: str, body: str, pstack: bool, engine: str) -> str:
     text = HEADER.format(n=n, title=title, body=body.strip())
+    with suppress(OSError, ValueError):  # a style that cannot be read stops no worker
+        style = new_hub.KIT / "skills/coordinator/references/writing-style.md"
+        text += (f"\nThe kit's writing style, from {style}. Use it for your report and the documents that you write.\n"
+                 f"The issue's own instructions and language come first.\n\n{style.read_text(encoding='utf-8')}")
     return ENGINES[engine].pstack + text if pstack else text
 
 

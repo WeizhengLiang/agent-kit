@@ -159,6 +159,33 @@ def test_brief_with_pstack_starts_poteto_mode_for_its_engine(engine, start):
     assert run_workers.brief(4, "T", "B", True, engine).startswith(start)
 
 
+STYLE_FILE = "skills/coordinator/references/writing-style.md"
+
+
+@pytest.mark.parametrize("pstack", [True, False], ids=["pstack", "no-label"])
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_brief_ends_with_the_writing_style_of_the_kit(monkeypatch, engine, pstack):
+    """Issue #201: the hub's hook gives a session the same file."""
+    import new_hub
+    without = run_workers.brief(4, "T", "B", pstack, engine)
+    kit = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(new_hub, "KIT", kit)
+    assert run_workers.brief(4, "T", "B", pstack, engine) == without + (
+        f"\nThe kit's writing style, from {kit / STYLE_FILE}. "
+        "Use it for your report and the documents that you write.\n"
+        f"The issue's own instructions and language come first.\n\n{(kit / STYLE_FILE).read_text(encoding='utf-8')}")
+
+
+@pytest.mark.parametrize("spoil", [lambda path: None, Path.mkdir, lambda path: path.write_bytes(b"\xff\xfe")],
+                         ids=["missing", "folder", "encoding"])
+def test_brief_goes_on_without_a_style_that_cannot_be_read(spoil):
+    import new_hub
+    path = new_hub.KIT / STYLE_FILE
+    path.parent.mkdir(parents=True)
+    spoil(path)
+    assert run_workers.brief(4, "T", "B", False, "claude") == run_workers.HEADER.format(n=4, title="T", body="B")
+
+
 def codex_config(cmd):
     config = {}
     for i, arg in enumerate(cmd):

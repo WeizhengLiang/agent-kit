@@ -12,6 +12,7 @@ KIT = Path(__file__).resolve().parents[1]
 SKILLS = KIT / "skills"
 ACTIONS = {"start", "issues", "review-lens", "workers", "review", "merge", "autopilot", "milestone", "kit-change",
            "new-project"}
+EVERY_STEP = {"words", "writing-style"}  # these apply to each action
 SCRIPT_SUFFIX = "|".join(re.escape(ext) for ext in sorted(CODE_SUFFIXES))
 SCRIPT_PATH = re.compile(rf"(?<![\w.-])(?:[\w.-]+/)*[\w.-]+(?:{SCRIPT_SUFFIX})\b")
 
@@ -20,7 +21,7 @@ def test_coordinator_references_and_menu():
     assert {p.name for p in SKILLS.iterdir() if p.is_dir()} == {
         "coordinator", "kit-help", "kit-map", "new-project", "tidy-memory"}
     coordinator = SKILLS / "coordinator"
-    refs = {f"references/{area}.md" for area in ACTIONS}
+    refs = {f"references/{area}.md" for area in ACTIONS | EVERY_STEP}
     assert {p.relative_to(coordinator).as_posix() for p in (coordinator / "references").glob("*.md")} == refs
     links = re.findall(r"\]\(([^)]+)\)", (coordinator / "SKILL.md").read_text())
     assert refs.issubset(links)

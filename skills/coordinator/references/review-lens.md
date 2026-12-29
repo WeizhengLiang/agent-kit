@@ -75,7 +75,7 @@ So give the folder's real path: the tool refuses a symlink anywhere on it, as on
    - `t<n>` is a topic with comments on two or more PRs, with those PR numbers and the proposed line.
 
    In a hub's Claude session, a hook adds these items to each message of the owner, so you need not run `lessons`.
-   The hook also adds the small kit map. Name each of its problems in your reply. When `Problems` is `none`, ask nothing about the map.
+   The hook also adds the kit's [writing style](writing-style.md) and the small kit map. Name each of its problems in your reply. When `Problems` is `none`, ask nothing about the map.
    The owner sees the list at the end of your first reply of each day. Each later reply ends with the number of open items.
    The owner answers in the chat, in their own words. You store the answer with the command in step 3.
    A Codex session has no such hook.
