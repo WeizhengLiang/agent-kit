@@ -443,8 +443,9 @@ def idle(hub, repos):
     return [f"{step} idle" for step, last in dict(sorted(runs)).items() if time() - last > IDLE_S]
 
 
-def small_map(hub, refresh=True):
-    """The rows of the small map: names, numbers and times only. An item of an unknown step is only on the full map."""
+def small_map(hub, refresh=True, narrow=False):
+    """The rows of the small map: names, numbers and times only. An item of an unknown step is only on the full map.
+    With narrow, the script names are left out when the loop does not fit the width in COLUMNS."""
     repos = hub_repos(hub)
     now, _ = running(dict.fromkeys(repos, hub), launches=False)  # a launch's worker can wait or have ended
     facts = {repo: found for repo in repos if (found := stored_facts(hub, repo, refresh))}
@@ -452,8 +453,11 @@ def small_map(hub, refresh=True):
     items["Check"] = [(repo, n) for repo, found in facts.items() for n in map(str, found["checking"])
                       if (repo, n) not in items["Review"]]  # a review starts only after the checks end
     columns = [(step, PLACES[step][0].removesuffix(".py"), " ".join(f"#{n}" for _, n in items[step])) for step in LOOP]
-    widths = [max(map(len, column)) for column in columns]
-    rows = [gap.join(map(str.ljust, row, widths)).rstrip() for gap, row in zip((" → ", *["   "] * 2), zip(*columns))]
+    for shown in (columns, [(step, numbers) for step, _, numbers in columns]):
+        widths = [max(map(len, column)) for column in shown]
+        rows = [gap.join(map(str.ljust, row, widths)).rstrip() for gap, row in zip((" → ", *["   "] * 2), zip(*shown))]
+        if not narrow or rows == [*map(fit, rows)]:
+            break
     unread = "?" if len(facts) < len(repos) else ""
     waiting = sum((repo, str(n)) not in items["Build"] for repo, found in facts.items() for n in found["waiting"])
     paused = [f"#{n}" for found in facts.values() for n in found["needs_owner"]]
@@ -476,7 +480,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.refresh or args.tail:
         hub = args.hub.expanduser().resolve() if args.hub else current_hub() or Path.cwd()
-        store_facts(hub, args.refresh) if args.refresh else print(*map(fit, small_map(hub)), sep="\n")
+        store_facts(hub, args.refresh) if args.refresh else print(*map(fit, small_map(hub, narrow=True)), sep="\n")
         return 0
     try:
         stack = load_stack()

@@ -1255,14 +1255,38 @@ def test_the_map_ends_with_the_diagram_of_every_script(kit, tools, product):
 # Item 10: the width
 
 
-@pytest.mark.parametrize("columns", [120, 60, 24])
-def test_a_row_is_cut_at_the_width_of_claude_code(kit, tools, quiet, monkeypatch, columns):
-    """Claude Code itself cuts a line that is not four columns narrower than COLUMNS, and marks it with an ellipsis."""
-    store(quiet / "site", needs_owner=list(range(100, 140)))
-    full = tail(kit, quiet)
-    assert len(full[-1]) > 120
+STEPS_ROW = "Plan → Build → Check → Review → Fix → Merge → Report"  # without the script names
+
+
+@pytest.mark.parametrize(("columns", "loop_rows"), [
+    (99, LOOP_ROWS), (98, [STEPS_ROW]), (84, [STEPS_ROW]), (56, [STEPS_ROW]), (55, [STEPS_ROW[:-1]])])
+def test_a_narrow_terminal_shows_every_step_without_script_names(kit, tools, quiet, monkeypatch, columns, loop_rows):
+    """Issue #196: a terminal with fewer than 99 columns lost the last steps."""
     monkeypatch.setenv("COLUMNS", str(columns))
-    assert tail(kit, quiet) == [row[:columns - 4] for row in full]
+    assert tail(kit, quiet) == [*loop_rows, QUIET]
+
+
+def test_the_numbers_stand_under_their_steps_in_a_narrow_terminal(kit, tools, quiet, monkeypatch):
+    tools.run(work_item(kit, quiet / "api", "pr#7", "merge"),
+              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"), build(quiet / "site", 10),
+              build(quiet / "api", 4), build(quiet / "api", 123456))
+    full = tail(kit, quiet)
+    monkeypatch.setenv("COLUMNS", "102")  # the numbers under Build are three characters wider than its script name
+    assert tail(kit, quiet) == full
+    monkeypatch.setenv("COLUMNS", "101")
+    assert tail(kit, quiet) == ["Plan → Build          → Check → Review → Fix → Merge → Report",
+                                "       #10 #4 #123456           #90            #7", QUIET]
+
+
+@pytest.mark.parametrize(("columns", "is_narrow"), [(120, False), (60, True), (24, True)])
+def test_a_row_is_cut_at_the_width_of_claude_code(kit, tools, quiet, monkeypatch, columns, is_narrow):
+    """Claude Code itself cuts a line that is not four columns narrower than COLUMNS, and marks it with an ellipsis.
+    Only the rows of the loop decide about the script names, not a long last row."""
+    store(quiet / "site", needs_owner=list(range(100, 140)))
+    *loop_rows, last = tail(kit, quiet)
+    assert loop_rows == LOOP_ROWS and len(last) > 120
+    monkeypatch.setenv("COLUMNS", str(columns))
+    assert tail(kit, quiet) == [row[:columns - 4] for row in (*([STEPS_ROW] if is_narrow else LOOP_ROWS), last)]
 
 
 @pytest.mark.parametrize("columns", [None, "", "0", "wide"])

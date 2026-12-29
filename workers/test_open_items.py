@@ -14,6 +14,7 @@ import pytest
 import kit_map
 import open_items
 import review_grade
+from test_kit_map import LOOP_ROWS
 from test_review_grade import REPORT, TESTS, cli, logs, opened, sort_into  # noqa: F401 (logs is a fixture)
 
 KIT = Path(__file__).resolve().parents[1]
@@ -127,6 +128,18 @@ def test_reads_only(hub, logs, capsys, monkeypatch, real_map):  # noqa: F811
     shown = show(capsys, "--hub", hub)
     assert "octo/project" in shown and "\nWaiting 0? · For you 2? · Problems ?\n" in shown
     assert files() == before
+
+
+@pytest.mark.parametrize("columns", [None, "130", "84", "24"])
+def test_the_map_keeps_the_script_names_at_every_width(hub, capsys, monkeypatch, real_map, columns):
+    """Issue #196: Claude reads this map, so the width of the owner's terminal does not count."""
+    monkeypatch.setattr(kit_map, "small_map", real_map)
+    monkeypatch.setattr(kit_map, "running", lambda repos, **kw: (dict.fromkeys(kit_map.LOOP, ()), {}))
+    monkeypatch.setattr(kit_map, "KIT", hub / "agent-kit")  # the real kit can have old daily reports beside it
+    monkeypatch.delenv("COLUMNS", raising=False)
+    if columns:
+        monkeypatch.setenv("COLUMNS", columns)
+    assert show(capsys, "--hub", hub).splitlines()[-3:] == [*LOOP_ROWS, "Waiting 0? · For you 0? · Problems ?"]
 
 
 def test_the_items_stay_when_the_map_fails_or_hangs(hub, logs, capsys, monkeypatch):  # noqa: F811

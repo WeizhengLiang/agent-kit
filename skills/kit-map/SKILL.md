@@ -20,6 +20,7 @@ Reply with the command's Markdown output, unchanged and complete, with the diagr
 
 The status line of a hub's Claude session always shows a small map. Code draws it with `python3 "$kit/workers/kit_map.py" --tail --hub "$hub"`. Do not draw it yourself.
 
+- A narrow terminal, with fewer than about 100 columns, shows no script names.
 - The numbers under `Build` are the issues whose worker runs now. An issue whose launch waits for a run slot, or whose worker ended without a PR, counts as `Waiting`.
 - The numbers under `Check` are the open PRs whose checks still ran when the map last read GitHub, at most about ten minutes ago in an open session.
 - `Waiting` counts the approved issues that no worker and no open PR works on.
