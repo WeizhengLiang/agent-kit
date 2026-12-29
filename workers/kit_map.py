@@ -79,7 +79,9 @@ PLACES = {"Plan": ("issue_check.py",),
           "Map and help": ("kit_map.py", "kit_help.py")}
 RUNS = {"launch": "Build", "review": "Review", "merge": "Merge"}  # the audit log's action for a run of a step
 # After an approved review, the merge step writes a "merge" row only if it merges. These rows also show that it began.
-MERGE_BEGAN = r"wait\t[^\t\n]* to pass on the PR head|skip\tbranch conflicts with main\t"
+# A failed git ls-remote is one of them, because only the merge step reads main's tip that way.
+MERGE_BEGAN = (r"wait\t[^\t\n]* to pass on the PR head|skip\tbranch conflicts with main\t|"
+               r"skip\treading main's tip ran out of time: |failure\tCommand '\['git', 'ls-remote'")
 REFRESH_S, OLD_S, IDLE_S = 600, 3600, 30 * 86400  # ages of the stored facts, and of a step's last run
 NO_MODEL = "no model"  # the step only runs scripts
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.

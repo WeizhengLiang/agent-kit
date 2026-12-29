@@ -906,13 +906,19 @@ def test_a_step_without_a_run_for_30_days_is_a_problem(kit, tools, quiet, action
     assert tail(kit, quiet)[-1] == QUIET
 
 
+TIP_READ = "Command '['git', 'ls-remote', '--exit-code', 'origin', 'refs/heads/main']'"  # as its error names it
+
+
 @pytest.mark.parametrize(("row", "is_run"), [
     ("wait\tup to 900 s for ci to pass on the PR head and a clean merge state", True),
     ("skip\tbranch conflicts with main", True),  # the step failed before it could wait
+    (f"skip\treading main's tip ran out of time: {TIP_READ} timed out after 60 seconds", True),
+    (f"failure\t{TIP_READ} returned non-zero exit status 128. fatal: unable to access origin", True),
     ("merge\tkept approval of 1a2b3c; head checks passed", True),
     ("wait\tworker active or at capacity", False),
     ("wait\twaiting for all head checks to end and ci to succeed, merge state BLOCKED", False),
-    ("skip\tbranch moved before checkout", False)])
+    ("skip\tbranch moved before checkout", False),
+    ("failure\tCommand '['git', 'fetch', '--quiet', 'origin']' timed out after 60 seconds", False)])
 def test_a_merge_step_that_did_not_merge_is_a_run_of_merge(kit, tools, quiet, row, is_run):
     """Issue #194: a merge step after a review writes a merge row only when the merge succeeds."""
     log = logs_of(quiet / "site") / "autopilot-2026-01-01.tsv"
@@ -925,6 +931,7 @@ def test_a_merge_step_that_did_not_merge_is_a_run_of_merge(kit, tools, quiet, ro
 def test_the_merge_step_writes_the_reasons_that_the_map_finds():
     script = (KIT / "workers/autopilot_merge.py").read_text(encoding="utf-8")
     assert " s for {check} to pass on the PR head " in script and 'Stale("branch conflicts with main")' in script
+    assert """Stale(f"reading main's tip ran out of time: {""" in script and 'run(["git", "ls-remote", ' in script
 
 
 def test_an_old_daily_report_of_the_owner_hub_is_a_problem(kit, tools, quiet):
