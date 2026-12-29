@@ -26,7 +26,7 @@ import run_workers  # noqa: E402
 import setup_claude_home  # noqa: E402
 import setup_codex_home  # noqa: E402
 from test_setup_claude_home import (AUTH_OVERRIDES, CREDENTIAL_VARS, break_claude_home, extra_headers, held_slots,
-                                    local_claude_runs, ready_claude_home, synthetic_git_only,
+                                    limit_claude_runs, local_claude_runs, ready_claude_home, synthetic_git_only,
                                     undenied_store_outside_the_root, watch_temp_folders)
 from test_setup_codex_home import (NEXT_MODEL, TEST_MODELS, break_worker_home, codex_config_in, ready_worker_home,
                                    refresh_command, selected_profile, write_models_cache)
@@ -1215,8 +1215,7 @@ def test_claude_worker_runs_headless_in_worktree_without_github_or_hub_guides(tm
 
 
 def test_claude_workers_over_the_cap_wait_for_a_slot(tmp_path, monkeypatch, capsys, ready_claude_home):
-    stack = setup_codex_home.STACK_PATH
-    stack.write_text(stack.read_text().replace("claude_max_workers = 2", "claude_max_workers = 1"))
+    limit_claude_runs(1)
     run, calls = fake(bodies={1: "Allowed paths: workers/**", 2: "Allowed paths: hooks/**"})
     both_workers, lock, running, peak = Barrier(2), Lock(), [0], [0]
 

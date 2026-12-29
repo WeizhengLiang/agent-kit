@@ -8,7 +8,9 @@ schema = 1
 worker_claude_home = "~/.claude-workers"
 worker_codex_home = "~/.codex-workers"
 # At most this many kit-started `claude -p` runs at once across all hubs. Others wait for a slot.
-claude_max_workers = 2
+# 12 is four projects with autopilot's default of three workers each, so in practice no run waits.
+# A machine with a smaller Claude plan can need a lower number.
+claude_max_workers = 12
 
 [[row]]
 job = "build"
