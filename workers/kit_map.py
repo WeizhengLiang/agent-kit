@@ -7,22 +7,52 @@ the process list and the autopilot's logs.
 
 The map only reads, and it stores nothing. It prints no other key of a worker home's file, and no process's command
 line: both can hold a credential. What GitHub or ps cannot show, the map names in its place.
+
+--tail prints the small map that a hub's Claude session always shows. A refresh in the background stores its numbers
+from GitHub in kit-map.json beside each repo's autopilot logs, so the small map never waits for GitHub.
 """
 
 import argparse
+import fcntl
 import json
 import re
+import shutil
+import subprocess
 import sys
-import tomllib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from datetime import datetime
 from itertools import chain
 from pathlib import Path
+from time import time
+
+
+def fit(row):
+    """Cut a row at the width in COLUMNS. Claude Code itself cuts a line that is not four columns narrower."""
+    return row[:max(0, shutil.get_terminal_size((sys.maxsize, 1)).columns - 4)]
+
+
+if __name__ == "__main__" and "--tail" in sys.argv:
+    # Before the kit's imports, which can fail too, such as in an old python3: each error prints one row.
+    sys.excepthook = lambda kind, exc, _: print(fit(" ".join(f"kit_map: {kind.__name__}: {exc}".split())))
+    if "--status-line" in sys.argv:
+        with suppress(Exception):  # the map also stands without the owner's rows
+            own = json.loads((Path.home() / ".claude/settings.json").read_text(encoding="utf-8"))["statusLine"]
+            if "--status-line" not in own["command"]:  # the kit's own command would start itself without end
+                rows = subprocess.run(own["command"], shell=True, stdout=subprocess.PIPE, timeout=5,
+                                      encoding="utf-8", errors="replace").stdout.rstrip("\n")
+                print(rows, end="\n" * bool(rows), flush=True)
+
+import tomllib
 
 from autopilot import DEFAULT_REVIEWER
-from autopilot_github import gh, run
+from autopilot_ci import failed
+from autopilot_github import approved, gh, refs, run, tags
 from issue_check import WORKER_COMMANDS
-from new_hub import ERRORS, KIT, LIST_LIMIT, current_hub, detail, read_hub, registered_hubs, repo_name
+from new_hub import (ERRORS, KIT, LIST_LIMIT, current_hub, detail, read_hub, registered_hubs, repo_name,
+                     worktree_root, write_changed)
+from open_items import open_items
 from run_workers import ENGINES
 import setup_claude_home
 import setup_codex_home
@@ -30,6 +60,25 @@ from setup_codex_home import STACK_PATH, engine_row, load_stack, pinned_row, wor
 
 sys.path.append(str(KIT / "checks"))
 from stack_check import ENGINE_KEYS  # noqa: E402
+
+LOOP = ("Plan", "Build", "Check", "Review", "Fix", "Merge", "Report")
+# The one place of each script in workers/ and checks/: a step of the loop, with its main script first, or a group.
+PLACES = {
+    "Plan": ("issue_check.py",),
+    "Build": ("run_workers.py",),
+    "Check": ("autopilot_ci.py",),
+    "Review": ("autopilot_review.py", "review_lens.py"),
+    "Fix": ("autopilot_fix.py",),
+    "Merge": ("merge_pr.py", "autopilot_merge.py", "cleanup_worktrees.py"),
+    "Report": ("daily.py",),
+    "Autopilot": ("autopilot.py", "autopilot_job.py", "autopilot_github.py"),
+    "Review quality": ("review_grade.py", "review_eval.py", "open_items.py"),
+    "Setup": ("new_hub.py", "setup_claude_home.py", "setup_codex_home.py"),
+    "Kit checks": ("stack_check.py", "rules_check.py", "memory_check.py"),
+    "Map and help": ("kit_map.py", "kit_help.py"),
+}
+RUNS = {"launch": "Build", "review": "Review", "merge": "Merge"}  # the audit log's action for a run of a step
+REFRESH_S, OLD_S, IDLE_S = 600, 3600, 30 * 86400  # ages of the stored facts, and of a step's last run
 
 NO_MODEL = "no model"  # the step only runs scripts
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.
@@ -333,12 +382,96 @@ def one_hub(stack, folder):
     return [*project(hub, repos), *loop(stack, dict.fromkeys(repos, hub))]
 
 
+def diagram():
+    """The lines of the section that draws PLACES: the loop, then the groups."""
+    rows = {place: f"{place:{max(map(len, PLACES))}}  {', '.join(scripts)}" for place, scripts in PLACES.items()}
+    return ["", "### The scripts", "", "```text", "\n  ↓\n".join(rows[step] for step in LOOP), "",
+            *(row for place, row in rows.items() if place not in LOOP), "```"]
+
+
+def facts_file(hub, repo):
+    return worktree_root(hub / repo_name(repo)) / "logs/kit-map.json"
+
+
+def store_facts(hub, repo):
+    """Read from GitHub what the small map shows of a repo, and store only its numbers."""
+    check = read_hub(hub / "hub.toml")["repos"][repo]
+    fields = {"issue": "number,state,labels", "pr": "number,labels,closingIssuesReferences"}
+    issues, prs = (gh(None, kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", names)
+                   for kind, names in fields.items())
+    pages = gh(None, "api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp")
+    linked = {n for pr in prs for n in refs(pr, f"https://github.com/{repo}")}
+    write_changed(facts_file(hub, repo), json.dumps({
+        "read_at": time(),
+        "waiting": [item["number"] for item in issues if approved(item) and item["number"] not in linked],
+        "needs_owner": sorted(item["number"] for item in issues + prs if "needs-owner" in tags(item)),
+        "main_failed": any(run["name"] == check for page in pages for run in failed(page["check_runs"]))}).encode())
+
+
+def stored_facts(hub, repo, refresh):
+    """The stored facts of a repo, or None. If they are old, start store_facts() in the background, unless it runs now
+    or began, perhaps in vain, in the last ten minutes. It holds the lock through its standard input until it ends."""
+    facts, file = None, facts_file(hub, repo)
+    with suppress(OSError, ValueError):
+        facts = json.loads(file.read_text(encoding="utf-8"))
+    if refresh and not (facts and time() - facts["read_at"] < REFRESH_S):
+        file.parent.mkdir(parents=True, exist_ok=True)  # else no worker ran yet
+        with file.with_suffix(".lock").open("a+") as lock, suppress(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            began = Path(lock.name).stat()
+            if not began.st_size or time() - began.st_mtime > REFRESH_S:
+                lock.truncate(0)
+                print("This file changes when a refresh begins.", file=lock, flush=True)
+                subprocess.Popen([sys.executable, __file__, "--hub", str(hub), "--refresh", repo], stdin=lock,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return facts
+
+
+def idle(hub, repos):
+    """The steps that last ran more than 30 days ago. A step without a record, as in a new hub, is not idle."""
+    logs = chain.from_iterable(facts_file(hub, repo).parent.glob("autopilot-*.tsv") for repo in repos)
+    runs = [(RUNS[action], datetime.fromisoformat(at).timestamp()) for log in logs for at, action in re.findall(
+        rf"(?m)^(\S+)\t[^\t\n]*\t({'|'.join(RUNS)})\t", log.read_text(encoding="utf-8"))]
+    runs += [("Report", path.stat().st_mtime) for path in (KIT.parent / "notes").glob("daily-????-??-??.md")]
+    return [f"{step} idle" for step, last in dict(sorted(runs)).items() if time() - last > IDLE_S]
+
+
+def small_map(hub, refresh=True):
+    """The rows of the small map: names, numbers and times only. An item of an unknown step is only on the full map."""
+    repos = hub_repos(hub)
+    now, _ = running(dict.fromkeys(repos, hub))
+    items = {step: re.findall(r"(\S+) (?:issue|PR) #(\d+)", "\n".join(now[step])) for step in LOOP}
+    columns = [(step, PLACES[step][0].removesuffix(".py"), " ".join(f"#{n}" for _, n in items[step])) for step in LOOP]
+    widths = [max(map(len, column)) for column in columns]
+    rows = [gap.join(map(str.ljust, row, widths)).rstrip() for gap, row in zip((" → ", *["   "] * 2), zip(*columns))]
+    facts = {repo: found for repo in repos if (found := stored_facts(hub, repo, refresh))}
+    unread = "?" if len(facts) < len(repos) else ""
+    waiting = sum((repo, str(n)) not in items["Build"] for repo, found in facts.items() for n in found["waiting"])
+    paused = [f"#{n}" for found in facts.values() for n in found["needs_owner"]]
+    problems = [*["main check failed"] * any(found["main_failed"] for found in facts.values()),
+                *[f"needs-owner {' '.join(paused)}"] * bool(paused), *idle(hub, repos)]
+    read_at = min((found["read_at"] for found in facts.values()), default=time())
+    old = f" · GitHub at {datetime.fromtimestamp(read_at):%m-%d %H:%M}" * (time() - read_at > OLD_S)
+    return [*filter(None, rows), f"Waiting {waiting}{unread} · For you {open_items(hub)[0] + len(paused)}{unread}{old}"
+                                 f" · Problems {', '.join(problems) or unread or 'none'}"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     hubs = parser.add_mutually_exclusive_group()
     hubs.add_argument("--hub", type=Path, metavar="DIR", help="map this hub (default: the hub of the current folder)")
     hubs.add_argument("--all", action="store_true", help="map every registered hub")
+    parser.add_argument("--tail", action="store_true", help="print only the small map of one hub, as plain text")
+    parser.add_argument("--status-line", action="store_true", help="with --tail: first print the owner's own rows")
+    parser.add_argument("--refresh", metavar="REPO", help="for --tail itself: store a repo's numbers from GitHub")
     args = parser.parse_args(argv)
+    if args.refresh:
+        store_facts(args.hub, args.refresh)
+        return 0
+    if args.tail:
+        hub = args.hub.expanduser().resolve() if args.hub else current_hub() or Path.cwd()
+        print(*map(fit, small_map(hub)), sep="\n")
+        return 0
     try:
         stack = load_stack()
         steps(stack, {})
@@ -350,7 +483,7 @@ def main(argv=None):
     except ERRORS as exc:
         print(f"kit_map: {reason(exc)}", file=sys.stderr)
         return 1
-    print("\n".join(lines))
+    print("\n".join([*lines, *diagram()]))
     return 0
 
 
