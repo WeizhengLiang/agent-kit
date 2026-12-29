@@ -1106,6 +1106,15 @@ def test_a_row_is_cut_at_the_width_of_claude_code(kit, tools, quiet, monkeypatch
     assert tail(kit, quiet) == [row[:columns - 4] for row in full]
 
 
+@pytest.mark.parametrize("columns", [None, "", "0", "wide"])
+def test_without_a_width_in_columns_a_row_stays_whole(monkeypatch, columns):
+    """Only COLUMNS holds the width of Claude Code. The size that Python finds for a terminal does not count."""
+    monkeypatch.setattr(os, "get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    if columns is not None:
+        monkeypatch.setenv("COLUMNS", columns)
+    assert kit_map.fit("x" * 200) == "x" * 200
+
+
 def test_the_owners_rows_are_not_cut(kit, tools, quiet, monkeypatch):
     monkeypatch.setenv("COLUMNS", "24")
     own_status_line("echo $COLUMNS a row of the owner that is longer")

@@ -15,8 +15,8 @@ from GitHub in kit-map.json beside each repo's autopilot logs, so the small map 
 import argparse
 import fcntl
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -29,8 +29,8 @@ from time import time
 
 
 def fit(row):
-    """Cut a row at the width in COLUMNS. Claude Code itself cuts a line that is not four columns narrower."""
-    return row[:max(0, shutil.get_terminal_size((sys.maxsize, 1)).columns - 4)]
+    """Cut a row at the width in COLUMNS, if any. Claude Code itself cuts a line that is not four columns narrower."""
+    return row[:max(0, int(width) - 4)] if (width := os.environ.get("COLUMNS", "").lstrip("0")).isdecimal() else row
 
 
 if __name__ == "__main__" and "--tail" in sys.argv:
