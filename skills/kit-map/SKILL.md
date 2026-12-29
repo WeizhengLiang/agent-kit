@@ -18,7 +18,7 @@ python3 "$kit/workers/kit_map.py" --all
 
 Reply with the command's Markdown output, unchanged and complete, with the diagram of the scripts at its end. Do not summarize it or add to it. If the command fails, show its error message.
 
-The status line of a hub's Claude session always shows a small map. Code draws it with `python3 "$kit/workers/kit_map.py" --tail --hub "$hub"`. Do not draw it yourself.
+The status line of a hub's Claude session always shows a small map. Code draws it with `python3 "$kit/workers/kit_map.py" --tail --hub "$hub"`. Do not draw it yourself. Its first row starts with `Kit map` and shows `Waiting`, `For you` and `Problems`. The rows of the loop follow, with each number under its step.
 
 - A narrow terminal, with fewer than about 100 columns, shows no script names.
 - The numbers under `Build` are the issues whose worker runs now. An issue whose launch waits for a run slot, or whose worker ended without a PR, counts as `Waiting`.
