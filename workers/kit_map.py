@@ -55,6 +55,7 @@ from issue_check import WORKER_COMMANDS
 from new_hub import (ERRORS, KIT, LIST_LIMIT, current_hub, detail, read_hub, registered_hubs, repo_name,
                      worktree_root, write_changed)
 from open_items import open_items
+import review_grade
 from run_workers import ENGINES
 import setup_claude_home
 import setup_codex_home
@@ -78,10 +79,6 @@ PLACES = {"Plan": ("issue_check.py",),
           "Kit checks": ("stack_check.py", "rules_check.py", "memory_check.py"),
           "Map and help": ("kit_map.py", "kit_help.py")}
 RUNS = {"launch": "Build", "review": "Review", "merge": "Merge"}  # the audit log's action for a run of a step
-# After an approved review, the merge step writes a "merge" row only if it merges. These rows also show that it began.
-# A failed git ls-remote is one of them, because only the merge step reads main's tip that way.
-MERGE_BEGAN = (r"wait\t[^\t\n]* to pass on the PR head|skip\tbranch conflicts with main\t|"
-               r"skip\treading main's tip ran out of time: |failure\tCommand '\['git', 'ls-remote'")
 REFRESH_S, OLD_S, IDLE_S = 600, 3600, 30 * 86400  # ages of the stored facts, and of a step's last run
 NO_MODEL = "no model"  # the step only runs scripts
 # Each engine's worker home: its stack.toml key, its settings file, the file's parser, and the only keys to show.
@@ -433,9 +430,15 @@ def stored_facts(hub, repo, refresh):
 def idle(hub, repos):
     """The steps that last ran more than 30 days ago. A step without a record, as in a new hub, is not idle."""
     logs = chain.from_iterable(facts_file(hub, repo).parent.glob("autopilot-*.tsv") for repo in repos)
-    row = re.compile(rf"(?m)^(\S+)\t[^\t\n]*\t(?:({'|'.join(RUNS)})\t|{MERGE_BEGAN})")
+    # After a review, the merge step writes a "merge" row only if it merges. The stored approval shows that it began. If
+    # the verdict could not be stored, the step's "wait" row still does.
+    row = re.compile(rf"(?m)^(\S+)\t[^\t\n]*\t(?:({'|'.join(RUNS)})\t|wait\t[^\t\n]* to pass on the PR head)")
     runs = [(RUNS[action or "merge"], datetime.fromisoformat(at).timestamp()) for log in logs
             for at, action in row.findall(log.read_text(encoding="utf-8"))]
+    for folder in filter(Path.is_dir, (facts_file(hub, repo).parent for repo in repos)):  # else no worker ran yet
+        with review_grade.walk(folder) as at:
+            runs += [("Merge", review["reviewed_at"].timestamp()) for review in review_grade.verdicts(at).values()
+                     if review.get("verdict") == "approve"]
     runs += [("Report", path.stat().st_mtime) for path in (KIT.parent / "notes").glob("daily-????-??-??.md")]
     return [f"{step} idle" for step, last in dict(sorted(runs)).items() if time() - last > IDLE_S]
 
