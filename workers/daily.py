@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,21 +10,54 @@ from collections import defaultdict
 from datetime import date, datetime, time
 from pathlib import Path
 
-from new_hub import (ERRORS, LIST_LIMIT, check_clone, command, detail, read_hub, registered_hubs,
-                     repo_name, require_hub_context, require_owner, write_changed)
+from new_hub import (ERRORS, LIST_LIMIT, check_clone, checkout_repo, checkouts, command, detail, read_hub,
+                     registered_hubs, registry_lock, repo_name, require_hub_context, require_owner, write_changed)
 import review_grade
 
 
 def write_report(hub, day, lines):
     notes = hub / "notes"
-    if notes.resolve() != notes:
-        raise ValueError(f"{notes} must be inside the owner hub")
+    # The next backup would take a new notes folder for the real one, and delete the saved notes.
+    notes = hub if notes.is_symlink() or not os.access(notes, os.R_OK | os.W_OK | os.X_OK) else notes
     path = notes / f"daily-{day}.md"
     write_changed(path, ("\n".join(lines) + "\n").encode())
     reports = sorted(p for p in notes.iterdir() if p.is_file() and re.fullmatch(r"daily-\d{4}-\d{2}-\d{2}\.md", p.name))
     for old in reports[:-7]:
         old.unlink()
     print(path)
+
+
+def back_up(hubs, day, errors):
+    """Copy the notes and review records of the hubs to the internal disk. Return a report line for each copy."""
+    root, rules, names = Path.home() / "agent-kit-backup", {}, [hub.name.casefold() for hub in hubs]
+    current, previous, made = root / "current", root / "previous", root / "current/made-on.txt"
+    kept = ("notes", "notes/**", "hub.toml", "CLAUDE.md", "hubs.toml", *(f"*-wt/logs{path}" for path in (
+        "", "/reviews", "/reviews/**", "/review-answers.tsv", "/review-topics.tsv", "/autopilot-*.tsv")))
+    command("/usr/bin/install", "-d", "-m", "700", str(root))
+    command("/usr/bin/find", root, "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", "+")  # or rsync cannot delete
+    for hub in hubs:
+        try:
+            if (linked := (hub / "notes").is_symlink()) or names.count(hub.name.casefold()) > 1:
+                raise ValueError(f"{hub}/notes is a link" if linked else "another hub has the same folder name")
+            command("/usr/bin/find", f"{hub}/notes/.", "-type", "d")  # fails when one of the folders cannot be read
+            repos = map(repo_name, read_hub(hub / "hub.toml")["repos"]) if not (hub / "hub.toml").is_symlink() else [
+                path.name for path in checkouts(hub) if Path(f"{path}-wt").exists() and not path.is_symlink()
+                and repo_name(checkout_repo(path)).casefold() == path.name.casefold()]  # The link is not read.
+            rules[hub] = [*(f"--include=/{path}" for path in (*kept, *(f"{repo}-wt" for repo in repos))), "--exclude=*"]
+        except ERRORS as exc:
+            errors.append(f"Backup of {hub}: {detail(exc)}")
+    if 0 < len(rules) == len(hubs) and made.exists() and (day - date.fromisoformat(made.read_text())).days >= 7:
+        command("/bin/rm", "-rf", str(previous))
+        current.rename(previous)
+    if rules and not made.exists():
+        write_changed(made, str(day).encode())
+    for hub, rule in rules.items():
+        try:
+            command("/usr/bin/rsync", "-rltc", "--delete", "--delete-excluded", *rule, f"{hub}/", current / hub.name)
+        except ERRORS as exc:
+            errors.append(f"Backup of {hub}: {detail(exc)}")
+    return [f"{copy} · {command('/usr/bin/du', '-sk', copy).split()[0]} KiB · made {(copy / made.name).read_text()}"
+            for copy in (current, previous) if (copy / made.name).exists()]
 
 
 def daily(hub):
@@ -71,6 +105,12 @@ def daily(hub):
     except ERRORS as exc:
         errors.append(detail(exc))
         refreshed = False
+    backup = ["Unavailable."]
+    try:
+        with registry_lock():  # Two daily jobs at the same time must not both start a new copy.
+            backup = back_up(hubs, day, errors)
+    except ERRORS as exc:
+        errors.append(f"Backup: {detail(exc)}")
     for folder in hubs if usable else []:
         cleanup = [sys.executable, str(workers / "cleanup_worktrees.py"), "--hub", str(folder)]
         if folder != hub:
@@ -149,7 +189,7 @@ def daily(hub):
     if not by_label:
         lines.append("None." if issues is not None else "Unavailable.")
     for title, entries in [("Merges", merges), ("Review value", reviews), ("Check failures", errors),
-                           ("Worktree cleanup", inventory), ("Worktree disk usage", disk)]:
+                           ("Worktree cleanup", inventory), ("Worktree disk usage", disk), ("Backup", backup)]:
         lines.extend(["", f"## {title}", ""])
         lines.extend([f"- {entry}" for entry in entries] or ["None."])
     write_report(hub, day, lines)

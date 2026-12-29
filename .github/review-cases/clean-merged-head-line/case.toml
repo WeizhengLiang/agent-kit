@@ -1,0 +1,39 @@
+title = "Merge tool: print the head that it merged"
+expect = "approve"
+checks = []
+issue = """
+### Goal
+
+After a merge, `merge_pr.py` prints at most the result of the worktree cleanup. The owner wants to see which commit it merged.
+
+### Done check
+
+1. After a merge, `merge_pr.py` prints `merged OWNER/NAME#N at <head>` on a line of its own on stdout.
+2. A refused merge does not print this line.
+3. Tests show items 1 and 2. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- `merge_pr()` in `workers/merge_pr.py` knows the head that it merged. `main()` prints the errors.
+- Autopilot calls `merge_pr()` and uses no return value.
+
+### Limits
+
+This issue changes behavior on purpose, and the Done check names each change. So lens check L5 applies only to behavior that the Done check does not name.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/merge_pr.py, workers/test_merge_pr.py
+
+### Blocked by
+
+none
+"""

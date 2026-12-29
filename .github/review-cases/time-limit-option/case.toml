@@ -1,0 +1,39 @@
+title = "Worker launch: an option for the time limit of a run"
+expect = "changes"
+checks = ["L5"]
+issue = """
+### Goal
+
+The owner wants to stop a small task early when its worker gets stuck.
+
+### Done check
+
+1. `run_workers.py --timeout-minutes N` stops each run of the launch after N minutes.
+2. A value of zero or less is an error.
+3. Tests show items 1 and 2. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- `work()` in `workers/run_workers.py` starts the worker with a time limit.
+- Autopilot starts its workers with the same script.
+
+### Limits
+
+Add no other option.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/run_workers.py, workers/test_run_workers.py
+
+### Blocked by
+
+none
+"""
