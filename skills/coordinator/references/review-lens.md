@@ -67,18 +67,29 @@ A second review of the same PR head gets a file of its own, so a grade stays wit
 `python3 "$kit/workers/review_grade.py" --logs "${checkout}-wt/logs"` grades them. It reads and writes only that folder, and never through a symlink.
 So give the folder's real path: the tool refuses a symlink anywhere on it, as one could lead to another repository's logs. It reads and writes only regular files there. It makes no network or GitHub call.
 
-1. Each week, run `list`. It prints each finding and note without a grade, with its id.
-   Grade about five of them with `grade ID useful|noise|wrong --why "<reason>"`.
+1. Autopilot collects the problems that keep coming up, by itself. When a run ends with `two empty ticks` or `time limit`, its reviewer sorts the new findings and notes into topics.
+   One call takes at most 100 comments of the last 30 days, the newest first. It proposes one line for each new topic: a check for the lens, or a line for its `Ignore` list. Without new comments, there is no call.
+   The call can go on for ten minutes after the run's time limit. The Claude reviewer first waits for a run slot, as for a review. If the call fails, the log gets a `lessons` row with the reason. The next run sorts the same comments.
+2. Run `lessons` and show the owner what it prints. Each line starts with an id:
+   - `pr<N>#c<n>` is a design choice that the issue did not cover. It comes from `## Choices` in the worker's report. The list holds the ten newest choices of the last seven days.
+   - `t<n>` is a topic with comments on two or more PRs, with those PR numbers and the proposed line.
+3. Only the owner gives the answers, when they have time. Never answer for them. Autopilot never waits for an answer.
+   Store each answer with `answer ID keep|change|always|skip`. A topic takes only `always` or `skip`.
+   `keep` accepts a choice. `change` asks for another one. `always` makes a rule of a choice or a topic. `skip` drops the item.
+   For `change` and `always`, file the issue that makes the change or adds the rule first. Add its number with `--issue <number>`. The tool does not check the number.
+   Without an answer, a choice stands as the worker made it, and a topic stays on the list. A skipped topic comes back after a new comment on another PR. An older comment that gets its topic later does not bring it back.
+   A proposed line changes nothing by itself. The owner approves each rule, and an issue adds it to the lens.
+4. `list` prints each finding and note without a grade, with its id. Grade one with `grade ID useful|noise|wrong --why "<reason>"`.
    `useful` found a real problem. `noise` is true but does not matter to the judge. `wrong` is false. A second grade of the same id replaces the first.
-2. The owner reports each problem that a merged PR's review missed. Record each one with `escape --pr N --text "<problem>"`.
+5. The owner reports each problem that a merged PR's review missed. Record each one with `escape --pr N --text "<problem>"`.
    Add `--check L<n>` when a lens check covers the problem.
-3. `summary --days 7` prints one line: the counts of reviews, findings, notes, grades by kind and escapes that the last seven days recorded.
-   It counts only the latest grade of each id. The daily report shows this line under "Review value" for each repository.
-4. Use the counts before you ask to switch a lens from `shadow` to `block`.
+6. `summary --days 7` prints one line: the counts of reviews, findings, notes, grades by kind and escapes that the last seven days recorded.
+   It counts only the latest grade of each id. It also counts the open choices and topics, when there are any. The daily report shows this line under "Review value" for each repository.
+7. Use the counts before you ask to switch a lens from `shadow` to `block`.
    Grade the lens notes of those reviews first. Most of them should be `useful`.
    Sharpen or drop a check whose notes are `noise` or `wrong`. An escape that names a check shows that the reviewer missed it. Sharpen that check.
    Report the counts to the owner with the request.
-5. `summary` also shows the latest planted-flaw check, whatever its age. See the next section.
+8. `summary` also shows the latest planted-flaw check, whatever its age. See the next section.
 
 ## Check what the reviewer catches
 

@@ -475,6 +475,218 @@ def test_an_invalid_row_is_an_error(logs, capsys, name, line):
     assert f"{name}:1:" in capsys.readouterr().err
 
 
+URL = "https://github.com/octo/project"
+
+
+def opened(logs, pr, report, issue=None, days_ago=0., log="autopilot-2026-12-18.tsv"):
+    """A run's row for the PR that it opened, and the worker's report beside the log that the row names."""
+    issue = issue or pr + 100
+    when = (NOW - timedelta(days=days_ago)).isoformat(timespec="seconds")
+    with (logs / log).open("a", encoding="utf-8") as out:
+        out.write(f"{when}\tissue#{issue}\tlaunch\topen, approved and unblocked\t{URL}/issues/{issue}\n"
+                  f"{when}\tissue#{issue}\topened\t#{issue}: {URL}/pull/{pr}\t{logs / str(issue)}.log\n")
+    if report is not None:
+        (logs / f"{issue}.result.md").write_text(report, encoding="utf-8")
+
+
+def sort_into(logs, topic, *items, line="Ignore: Tests that could not run."):
+    """The rows that autopilot stores when its reviewer sorts these comments, each a PR number, into the topic."""
+    with review_grade.walk(logs) as folder:
+        for pr in items:
+            review_grade.append(folder, "review-topics.tsv", f"pr{pr}-{HEAD[:12]}.json#n1", topic, line)
+
+
+def lessons(logs, capsys):
+    capsys.readouterr()
+    assert cli(logs, "lessons") == 0
+    return capsys.readouterr().out.splitlines()
+
+
+REPORT = """Changed the parser.
+
+1. This numbered line is no choice.
+
+## Choices
+
+1. **Tabs.** I split at tabs.
+   Another option was commas,\twhich the names can hold.
+2. A question: should `list` sort? For now it does not.
+
+   - It would need a date.
+
+## Proof
+
+1. All tests pass.
+"""
+TESTS = "The reviewer could not run the tests"
+
+
+def test_lessons_prints_the_choices_and_the_repeated_topics(logs, capsys):
+    assert lessons(logs, capsys) == []
+    opened(logs, 20, REPORT, days_ago=2)
+    opened(logs, 21, "No choices.\n\n## Choices\n\nNone\n", days_ago=1)
+    opened(logs, 22, "A report without the section.\n")
+    opened(logs, 23, None)  # its report is gone
+    sort_into(logs, TESTS, 21, 20, 21)
+    sort_into(logs, "A name is unclear", 20, line="Check: Each name says what it holds.")  # on one PR only
+    assert lessons(logs, capsys) == [
+        "pr20#c1\t**Tabs.** I split at tabs. Another option was commas, which the names can hold.",
+        "pr20#c2\tA question: should `list` sort? For now it does not. - It would need a date.",
+        f"t1\t{TESTS} | #20, #21 | Ignore: Tests that could not run."]
+
+
+def test_lessons_prints_the_ten_newest_choices_of_the_last_seven_days_and_counts_the_others(logs, capsys):
+    five = "## Choices\n" + "".join(f"{n}. Choice {n}\n" for n in range(1, 6))
+    opened(logs, 19, five, days_ago=7.1)
+    opened(logs, 23, five, days_ago=6.9)
+    opened(logs, 22, five, days_ago=1, log="autopilot-2026-12-17-1.tsv")
+    opened(logs, 21, five, days_ago=3)
+    assert lessons(logs, capsys) == [f"pr{pr}#c{n}\tChoice {n}" for pr in (22, 21) for n in range(1, 6)] + [
+        "5 more choices"]
+    assert summary(logs, capsys).endswith(", escapes 0, open choices 15, open topics 0")
+
+
+def test_a_second_launch_replaces_the_choices_of_the_first(logs, capsys):
+    """The issue's report is the second worker's, so none of its choices may show under the first PR."""
+    opened(logs, 20, REPORT, issue=7, days_ago=2)
+    opened(logs, 30, "## Choices\n1. Commas.\n", issue=7, days_ago=1)
+    assert lessons(logs, capsys) == ["pr30#c1\tCommas."]
+    assert cli(logs, "answer", "pr20#c1", "keep") == 1
+
+
+def test_choices_of_a_claude_run_with_several_results_all_show(logs, capsys):
+    opened(logs, 20, "### Result 1 of 2\n\n## Choices\n\n1. Tabs.\n\n"
+                     "### Result 2 of 2\n\n1. Checked.\n\n## Choices\n1) Dots.")
+    assert lessons(logs, capsys) == ["pr20#c1\tTabs.", "pr20#c2\tDots."]
+
+
+@pytest.mark.parametrize(("reply", "issue"), [("keep", ""), ("change", "7"), ("always", "7"), ("skip", "")])
+def test_an_answered_choice_leaves_the_list(logs, capsys, reply, issue):
+    opened(logs, 20, REPORT)
+    before = contents(logs)
+    assert cli(logs, "answer", "pr20#c1", reply, *(["--issue", issue] if issue else [])) == 0
+    assert tsv(logs / "review-answers.tsv") == [["2026-12-18T12:00:00+00:00", "pr20#c1", reply, issue]]
+    assert [line.split("\t")[0] for line in lessons(logs, capsys)] == ["pr20#c2"]
+    assert {path: text for path, text in contents(logs).items() if path.name != "review-answers.tsv"} == before
+
+
+@pytest.mark.parametrize(("args", "error"), [
+    (("pr20#c1", "change"), "change needs --issue"), (("pr20#c1", "always"), "always needs --issue"),
+    (("t1", "always"), "always needs --issue"), (("t1", "keep"), "takes only always or skip"),
+    (("t1", "change", "--issue", "7"), "takes only always or skip"), (("t2", "skip"), "no choice or topic t2"),
+    (("pr20#c3", "keep"), "no choice or topic pr20#c3"),
+], ids=["change-no-issue", "always-no-issue", "topic-no-issue", "topic-keep", "topic-change", "no-topic", "no-choice"])
+def test_answer_refuses_a_missing_issue_an_unknown_id_or_the_wrong_answer(logs, capsys, args, error):
+    opened(logs, 20, REPORT)
+    sort_into(logs, TESTS, 20, 21)
+    assert cli(logs, "answer", *args) == 1
+    assert error in capsys.readouterr().err and not (logs / "review-answers.tsv").exists()
+
+
+@pytest.mark.parametrize("args", [("pr20#c1", "maybe"), ("pr20#c1", "change", "--issue", "#7"), ("pr20#c1",)])
+def test_answer_takes_only_the_four_answers_and_an_issue_number(logs, args):
+    opened(logs, 20, REPORT)
+    with pytest.raises(SystemExit) as exit:
+        cli(logs, "answer", *args)
+    assert exit.value.code == 2 and not (logs / "review-answers.tsv").exists()
+
+
+def test_a_choice_keeps_its_id_and_can_be_answered_after_it_left_the_list(logs, capsys):
+    opened(logs, 20, REPORT, days_ago=30)
+    assert lessons(logs, capsys) == [] and cli(logs, "answer", "pr20#c2", "keep") == 0
+
+
+def test_a_topic_stays_until_an_answer_and_a_skipped_one_comes_back_with_another_pr(logs, monkeypatch, capsys):
+    line = f"t1\t{TESTS} | #20, #21 | Ignore: Tests that could not run."
+    at(monkeypatch, 200)
+    sort_into(logs, TESTS, 20, 21)
+    at(monkeypatch, 100)
+    assert lessons(logs, capsys) == [line]  # without an answer, whatever its age
+    assert cli(logs, "answer", "t1", "skip") == 0
+    assert lessons(logs, capsys) == []
+    at(monkeypatch, 50)
+    sort_into(logs, TESTS, 21, line="")
+    assert lessons(logs, capsys) == []  # another comment, but on a PR that the owner saw
+    sort_into(logs, TESTS, 22, line="")
+    assert lessons(logs, capsys) == [line.replace("#21", "#21, #22")]
+    at(monkeypatch, 40)
+    assert cli(logs, "answer", "t1", "skip") == 0 and lessons(logs, capsys) == []
+
+
+def test_an_older_comment_that_is_sorted_after_a_skip_does_not_bring_the_topic_back(logs, monkeypatch, capsys):
+    """Review of PR #190: one call sorts at most 100 comments, so an older one can get its topic after the owner's skip.
+    The time of its review counts, not the time of the sorting."""
+    def sort(*reviews):
+        with review_grade.walk(logs) as folder:
+            for path in reviews:
+                review_grade.append(folder, "review-topics.tsv", f"{path.name}#n1", TESTS, "Ignore: Tests.")
+    at(monkeypatch, 9)
+    older = keep(logs, review(pr=22, notes=["No test ran."]))
+    shown = [keep(logs, review(pr=pr, notes=["No test ran."])) for pr in (20, 21)]
+    at(monkeypatch, 8)
+    sort(*shown)
+    at(monkeypatch, 7)
+    assert cli(logs, "answer", "t1", "skip") == 0
+    at(monkeypatch, 6)
+    sort(older)
+    assert lessons(logs, capsys) == [] and "open topics" not in summary(logs, capsys)
+    at(monkeypatch, 5)
+    again = keep(logs, review(pr=20, notes=["No test ran."]))
+    at(monkeypatch, 4)
+    sort(again)
+    assert lessons(logs, capsys) == []  # a new comment, but on a PR that the owner saw
+    at(monkeypatch, 3)
+    newer = keep(logs, review(pr=22, notes=["No test ran."]))
+    at(monkeypatch, 2)
+    sort(newer)  # the owner never saw #22 under the topic, and this comment is newer than the answer
+    assert lessons(logs, capsys) == [f"t1\t{TESTS} | #20, #21, #22 | Ignore: Tests."]
+
+
+def test_a_topic_with_the_answer_always_does_not_come_back(logs, monkeypatch, capsys):
+    at(monkeypatch, 2)
+    sort_into(logs, TESTS, 20, 21)
+    at(monkeypatch, 1)
+    assert cli(logs, "answer", "t1", "always", "--issue", "190") == 0
+    at(monkeypatch, 0)
+    sort_into(logs, TESTS, 22, 23, line="")
+    assert lessons(logs, capsys) == []
+
+
+def test_summary_counts_the_open_choices_and_topics_before_the_eval(logs, capsys):
+    opened(logs, 20, REPORT)
+    sort_into(logs, TESTS, 20, 21)
+    sort_into(logs, "A name is unclear", 20, 22)
+    line = "Last 7 days: reviews 0, findings 0, notes 0, grades useful 0 / noise 0 / wrong 0, escapes 0"
+    assert summary(logs, capsys) == f"{line}, open choices 2, open topics 2"
+    assert cli(logs, "answer", "pr20#c1", "keep") == cli(logs, "answer", "t2", "skip") == 0
+    review_grade.store_eval(logs, evaluation())
+    assert summary(logs, capsys) == (
+        f"{line}, open choices 1, open topics 1; latest eval 2026-12-18: caught 1/2, false alarms 0/1")
+    assert cli(logs, "answer", "pr20#c2", "keep") == cli(logs, "answer", "t1", "skip") == 0
+    assert summary(logs, capsys).startswith(f"{line}; latest eval")
+
+
+def test_ungraded_leaves_out_sorted_comments_and_old_reviews(logs, monkeypatch):
+    """Autopilot's reviewer sorts these. A grade does not count as a topic."""
+    at(monkeypatch, 31)
+    keep(logs, review(findings=["old"]))
+    at(monkeypatch, 29)
+    name = keep(logs, review(pr=21, findings=["a"], notes=["b"])).name
+    at(monkeypatch, 0)
+    assert cli(logs, "grade", f"{name}#f1", "useful") == 0
+    assert review_grade.ungraded(logs, review_grade.TOPICS, days=30) == [(f"{name}#f1", "a"), (f"{name}#n1", "b")]
+    sort_into(logs, TESTS, 21)
+    assert review_grade.ungraded(logs, review_grade.TOPICS, days=30) == [(f"{name}#f1", "a")]
+
+
+@pytest.mark.parametrize("name", ["review-topics.tsv", "review-answers.tsv"])
+def test_an_invalid_topic_or_answer_row_is_an_error(logs, capsys, name):
+    (logs / name).write_text("only\ttwo\n", encoding="utf-8")
+    for command in ("lessons", "summary"):
+        assert cli(logs, command) == 1
+        assert f"{name}:1:" in capsys.readouterr().err
+
+
 def test_logs_must_be_a_folder(tmp_path, capsys):
     assert review_grade.main(["--logs", str(tmp_path / "missing"), "summary"]) == 1
     assert "is not a folder" in capsys.readouterr().err

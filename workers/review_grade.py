@@ -5,13 +5,16 @@ pr<N>-<head>-2.json and so on. The coordinator grades the findings and notes in 
 records in review-escapes.tsv each problem that a merged PR's review missed. review_eval.py stores each run's counts of
 planted flaws caught and false alarms in review-eval-<date>.json. No file is read or written through a symlink, neither
 on the path to the logs folder nor inside it, only regular files are read or written, and no file with another hard
-link is written.
+link is written. Autopilot's reviewer sorts the findings and notes into the topics of review-topics.tsv, and
+review-answers.tsv holds the owner's answers to these topics and to the choices in the workers' reports.
 
   list                                  the findings and notes without a grade, each with its id
   grade ID useful|noise|wrong [--why]   grade a finding (<file>#f<n>) or a note (<file>#n<n>); a later grade replaces
                                         an earlier one
   escape --pr N --text TEXT [--check L<n>]
   summary [--days 7]                    one line that counts what the last days recorded, and the latest eval
+  lessons                               the open choices of the last seven days, and the open topics, each with its id
+  answer ID keep|change|always|skip [--issue N]    a topic takes only always or skip; change and always need the issue
 """
 import argparse
 import json
@@ -28,12 +31,16 @@ from pathlib import Path
 REVIEWS = "reviews"
 GRADES = "review-grades.tsv"
 ESCAPES = "review-escapes.tsv"
+TOPICS, ANSWERS = "review-topics.tsv", "review-answers.tsv"
 KINDS = ("useful", "noise", "wrong")
 NAME = re.compile(r"pr[1-9]\d*-[0-9a-f]{12}(?:-[1-9]\d*)?\.json")
 EVAL = re.compile(r"review-eval-\d{4}-\d\d-\d\d(?:-([1-9]\d*))?\.json")
 EVAL_COUNTS = ("caught", "flaws", "false_alarms", "controls", "errors")
 ITEM = re.compile(rf"({NAME.pattern})#([fn])([1-9]\d*)")
 FIELDS = {"f": "findings", "n": "notes"}
+# A run's row for a PR that it opened: the time, the PR, and the issue, which names the log and the report beside it.
+OPENED = re.compile(r"([^\t]+)\t[^\t]*\topened\t[^\t]*/pull/(\d+)\t(?:[^\t]*/)?(\d+)\.log")
+CHOICES = re.compile(r"(?ms)^## Choices[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)")
 # The tab between fields and each character that ends a line for str.splitlines().
 BREAKS = re.compile(r"[\t\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
@@ -258,12 +265,62 @@ def grades(at):
     return {item: (when, kind) for when, item, kind, _ in rows(at, GRADES)}
 
 
-def ungraded(logs):
-    """Each finding and note without a grade, with its id."""
+def ungraded(logs, file=GRADES, days=None):
+    """Each finding and note without a row in the file, such as a grade, with its id. days leaves out older reviews."""
     with walk(logs) as at:
-        graded, found = grades(at), verdicts(at)
+        graded, found = {row[1] for row in rows(at, file)}, verdicts(at)
     return [(item, one_line(text)) for name, review in found.items() for letter, field in FIELDS.items()
-            for n, text in enumerate(review[field], 1) if (item := f"{name}#{letter}{n}") not in graded]
+            for n, text in enumerate(review[field], 1) if (item := f"{name}#{letter}{n}") not in graded
+            and (not days or review["reviewed_at"] >= now() - timedelta(days=days))]
+
+
+def topics(at):
+    """Each topic by its name, in the order they came up: its id, its proposed line, and two times for each PR: when the
+    topic first got a comment on it, and when a review made the newest one."""
+    found, reviews = {}, verdicts(at)
+    for when, item, name, line in rows(at, TOPICS):
+        pr, made = int(item[2:].split("-")[0]), reviews.get(item.split("#")[0], {}).get("reviewed_at", when)
+        times = found.setdefault(name, (f"t{len(found) + 1}", line, {}))[2].setdefault(pr, [when, made])
+        times[1] = max(times[1], made)
+    return found
+
+
+def choices(at):
+    """Each numbered item under ## Choices in the report of a PR that a run opened: the PR's time, the item's id and its
+    text, newest PR first. A later launch of an issue replaces its report, so only the issue's last PR counts."""
+    opened, found = {}, []
+    for name in filter(re.compile(r"autopilot-.*\.tsv").fullmatch, os.listdir(at.fd)):
+        for row in filter(None, map(OPENED.fullmatch, at.read(name).splitlines())):
+            opened[row[3]] = max(opened.get(row[3], ()), (moment(row[1]), int(row[2])))
+    for issue, (when, pr) in sorted(opened.items(), key=lambda item: item[1], reverse=True):
+        with suppress(FileNotFoundError):
+            section = "".join(CHOICES.findall(at.read(f"{issue}.result.md")))
+            found += [(when, f"pr{pr}#c{n}", " ".join(text.split()))
+                      for n, text in enumerate(re.split(r"(?m)^\d+[.)][ \t]", section)[1:], 1)]
+    return found
+
+
+def lessons(at):
+    """A line for each choice of the last seven days, and one for each topic with comments on two PRs, but none for an
+    answered one. A topic that the owner skipped comes back after a newer comment on a PR that it did not have then."""
+    answers = {item: (when, kind) for when, item, kind, _ in rows(at, ANSWERS)}
+    made = [f"{item}\t{text}" for when, item, text in choices(at)
+            if item not in answers and when >= now() - timedelta(days=7)]
+    return made, [f"{item}\t{name} | {', '.join(f'#{pr}' for pr in sorted(prs))} | {line}"
+                  for name, (item, line, prs) in topics(at).items() if len(prs) > 1 and (item not in answers or (
+                      answers[item][1] == "skip" and any(min(times) > answers[item][0] for times in prs.values())))]
+
+
+def answer(logs, item, kind, issue):
+    with walk(logs) as at:
+        topic = item in {found[0] for found in topics(at).values()}
+        if not topic and item not in {choice[1] for choice in choices(at)}:
+            raise ValueError(f"no choice or topic {item} in {logs}")
+        if topic and kind not in ("always", "skip"):
+            raise ValueError(f"{item} is a topic, which takes only always or skip")
+        if kind in ("change", "always") and not issue:
+            raise ValueError(f"{kind} needs --issue, the issue that makes the change or adds the rule")
+        append(at, ANSWERS, item, kind, issue or "")
 
 
 def grade(logs, item, kind, why):
@@ -319,16 +376,19 @@ def latest_eval(logs):
 
 def summary(logs, days=7):
     """One line that counts the reviews, their findings and notes, the latest grades and the escapes that the last
-    days recorded, and the counts of the latest eval, whatever its age."""
+    days recorded, what lessons() finds, if anything, and the counts of the latest eval, whatever its age."""
     since = now() - timedelta(days=days)
     with walk(logs) as at:
         found, graded, escaped, evaluated = verdicts(at), grades(at), rows(at, ESCAPES), latest(at)
+        made, repeated = lessons(at)
     recent = [review for review in found.values() if review["reviewed_at"] >= since]
     kinds = Counter(kind for when, kind in graded.values() if when >= since)
     escapes = sum(when >= since for when, *_ in escaped)
     findings, notes = (sum(len(review[field]) for review in recent) for field in FIELDS.values())
     line = (f"Last {days} days: reviews {len(recent)}, findings {findings}, notes {notes}, grades "
             + " / ".join(f"{kind} {kinds[kind]}" for kind in KINDS) + f", escapes {escapes}")
+    if made or repeated:
+        line += f", open choices {len(made)}, open topics {len(repeated)}"
     if evaluated:
         line += f"; latest eval {evaluated['ran_at'].date()}: {eval_line(evaluated)}"
     return line
@@ -361,6 +421,11 @@ def main(argv=None):
     missed.add_argument("--check", type=check_id, help="the lens check that covers the problem")
     counts = commands.add_parser("summary", help="count what the last days recorded")
     counts.add_argument("--days", type=positive, default=7)
+    commands.add_parser("lessons", help="the choices and the repeated topics without an answer")
+    answered = commands.add_parser("answer", help="store the owner's answer to a choice or a topic")
+    answered.add_argument("id", help="pr<N>#c<n> for a choice or t<n> for a topic")
+    answered.add_argument("kind", choices=("keep", "change", "always", "skip"))
+    answered.add_argument("--issue", type=positive, help="the issue that makes the change or adds the rule")
     args = parser.parse_args(argv)
     logs = args.logs.expanduser()
     try:
@@ -373,6 +438,13 @@ def main(argv=None):
             grade(logs, args.id, args.kind, args.why)
         elif args.command == "escape":
             escape(logs, args.pr, args.text, args.check)
+        elif args.command == "answer":
+            answer(logs, args.id, args.kind, args.issue)
+        elif args.command == "lessons":
+            with walk(logs) as at:
+                made, repeated = lessons(at)
+            for line in made[:10] + [f"{len(made) - 10} more choices"] * (len(made) > 10) + repeated:
+                print(line)
         else:
             print(summary(logs, args.days))
     except (OSError, OverflowError, ValueError) as exc:  # OverflowError: --days beyond the calendar
