@@ -754,9 +754,16 @@ LOOP_ROWS = [
 QUIET = "Waiting 0 · For you 0 · Problems none"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def hidden_width():
+    """Start with a width that os.environ does not show but a child process gets, as on GitHub's runner."""
+    os.putenv("COLUMNS", "80")
+
+
 @pytest.fixture(autouse=True)
 def no_width(monkeypatch):
     monkeypatch.delenv("COLUMNS", raising=False)
+    os.unsetenv("COLUMNS")  # delenv() does nothing for a hidden width
 
 
 def ago(**time):
