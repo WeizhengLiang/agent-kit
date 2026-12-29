@@ -317,11 +317,31 @@ def test_a_new_name_meets_every_name_that_does_not_exist_yet(plan):
     assert plan(one, filed(1, every, "autopilot"))[0] == ["warning: follow-up of #1: tool.py: helper"]
     assert plan(named("- x.toml: *", "- tool.py: new helper"), filed(1, every, "autopilot"))[0] == [
         "warning: agree on the connection with #1 first: tool.py: helper"]
-    assert plan(every, filed(1, every, "autopilot"), filed(2, named("- tool.py: main"), "autopilot"))[0] == []
+    assert plan(every, filed(1, every, "autopilot"), filed(2, named("- tool.py: main"), "autopilot"))[0] == [
+        "warning: follow-up of #1: tool.py: new *"]
+
+
+@pytest.mark.parametrize("name", ["helper", "Tool.helper", "new helper"])
+def test_a_new_name_needs_no_mark_to_meet_the_others(plan, name):
+    """main decides which names exist. The author of either issue can forget the word `new`."""
+    every, bare = named("- tool.py: new *"), name.removeprefix("new ")
+    missing = [f"warning: tool.py: {name} does not exist on main and is not marked `new`"] * (name == bare)
+    connection = f"warning: agree on the connection with #1 first: tool.py: {bare}"
+    assert plan(named("- x.toml: *", f"- tool.py: {name}"), filed(1, every, "autopilot"))[0] == [*missing, connection]
+    assert plan(named(f"- tool.py: {name}"), filed(1, every, "autopilot"))[0] == [
+        *missing, f"warning: follow-up of #1: tool.py: {bare}"]
+    assert plan(every, filed(1, named("- x.toml: *", f"- tool.py: {name}"), "autopilot"))[0] == [connection]
+    last = plan(BODY, filed(1, every, "autopilot"), filed(2, named("- x.toml: *", f"- tool.py: {name}"), "autopilot"))[1]
+    assert "At once: 1 by names" in last
+
+
+def test_a_name_that_exists_is_not_new(plan):
+    """An issue can say `new` about a name that another issue has added since."""
+    assert plan(named("- tool.py: new *"), filed(1, named("- tool.py: new main"), "autopilot"))[0] == []
 
 
 def test_warns_of_a_name_that_main_does_not_have(plan, tmp_path):
-    """All files come with one question to GitHub, and a draft with only new names asks nothing."""
+    """All files come with one question to GitHub, and issues without lists ask nothing."""
     warnings, _ = plan(named(
         "- tool.py: main, Tool, Tool.run, LIMIT, *, new plan, new *, gone, run\n- docs/a b.md: ## Use it, or not, ## Gone, now\n"
         "- x.toml: *, a\n- docs: *", "- gone.py: *, main, new later\n- tool.py: used"))
@@ -330,6 +350,7 @@ def test_warns_of_a_name_that_main_does_not_have(plan, tmp_path):
         "x.toml: a", "docs: *")]
     assert (tmp_path / "calls").read_text().count("api graphql") == 1
     assert plan(named("- gone.py: new *\n- tool.py: new plan"))[0] == []
+    assert plan(named(), filed(1, named(), "autopilot"))[0] == []
     assert "api graphql" not in (tmp_path / "calls").read_text()
 
 
@@ -350,12 +371,12 @@ NONE_OPEN = "plan: 0 approved issues are open. At once: 0 by names, 0 by files. 
 
 
 def test_the_plan_compares_names_with_files(plan):
-    """An issue without a list can change each name in its Allowed paths. Two issues that add names can run at once."""
+    """An issue without a list can change each name in its Allowed paths. Two issues that add any name meet."""
     one, two, three = (named(f"- tool.py: {name}", paths="tool.py") for name in ("main", "Tool", "new *"))
     assert plan(BODY) == ([], NONE_OPEN)
     assert plan(BODY, filed(1, one)) == ([], NONE_OPEN)
     assert plan(BODY, *[filed(n, body, "autopilot") for n, body in enumerate([one, two, three, three], 1)])[1] == (
-        "plan: 4 approved issues are open. At once: 4 by names, 1 by files. Longest chain: 1 (#1)")
+        "plan: 4 approved issues are open. At once: 3 by names, 1 by files. Longest chain: 2 (#3 → #4)")
     assert plan(BODY, *[filed(n, body, "autopilot") for n, body in enumerate(
         [one, named(paths="tool.py"), two, named(paths="docs/**")], 1)])[1] == (
         "plan: 4 approved issues are open. At once: 3 by names, 2 by files. Longest chain: 3 (#1 → #2 → #3)")
@@ -396,9 +417,29 @@ def test_the_issue_that_adds_a_name_comes_before_the_one_that_uses_it(plan):
     def chain(first, second, **other):
         return plan(BODY, filed(1, first, "autopilot"), filed(2, named(*second, **other), "autopilot"))[1].split(": ")[-1]
     assert chain(named("- b.py: *", "- a.py: new x"), ["- a.py: new x"]) == "2 (#2 → #1)"
-    assert chain(named("- b.py: *", "- a.py: x"), ["- a.py: x"]) == "2 (#1 → #2)"
+    assert chain(named("- b.py: *", "- a.py: x"), ["- a.py: x"]) == "2 (#2 → #1)"  # main has no x
+    assert chain(named("- b.py: *", "- tool.py: main"), ["- tool.py: main"]) == "2 (#1 → #2)"
     assert chain(named("- b.py: *", "- a.py: new x"), ["- a.py: new x"], blocked="#1") == "2 (#1 → #2)"
     assert chain(named("- b.py: new y", "- a.py: new x"), ["- a.py: new x", "- b.py: new y"]) == "2 (#1 → #2)"
+
+
+def test_an_issue_that_needs_a_new_name_cannot_start(plan):
+    """#1 adds a, #2 uses it and adds b, and #3 uses b. #1 and #3 share no name, but #3 needs the work of #2."""
+    rows = [("- 1.py: new a", ""), ("- 2.py: new b", "- 1.py: new a"), ("- 3.py: *", "- 2.py: new b")]
+    issues = [named(changes, uses, f"{n}.py") for n, (changes, uses) in enumerate(rows, 1)]
+    free = named("- x.toml: *", "- tool.py: main", "x.toml")
+    for bodies, counts in [(issues, "1 by names, 3 by files. Longest chain: 3 (#1 → #2 → #3)"),
+                           ([body.replace("new ", "") for body in issues], "1 by names, 3 by files. Longest chain: 3 (#1 → #2 → #3)"),
+                           (issues[::-1], "1 by names, 3 by files. Longest chain: 3 (#3 → #2 → #1)"),
+                           ([*issues, free], "2 by names, 4 by files. Longest chain: 3 (#1 → #2 → #3)")]:
+        last = plan(BODY, *[filed(n, body, "autopilot") for n, body in enumerate(bodies, 1)])[1]
+        assert last == f"plan: {len(bodies)} approved issues are open. At once: {counts}"
+
+
+def test_of_two_issues_that_need_each_other_one_can_start(plan):
+    issues = [named("- 1.py: new a", "- 2.py: new b", "1.py"), named("- 2.py: new b", "- 1.py: new a", "2.py")]
+    assert "At once: 1 by names, 2 by files. Longest chain: 2 " in plan(
+        BODY, *[filed(n, body, "autopilot") for n, body in enumerate(issues, 1)])[1]
 
 
 def test_a_blocked_issue_waits_for_its_blocker(plan):

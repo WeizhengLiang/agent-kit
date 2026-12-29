@@ -1,5 +1,6 @@
 """Names, the lock on them that is only watched, and the launcher that does not know them. GitHub is synthetic."""
 
+import ast
 import json
 import subprocess
 import sys
@@ -148,6 +149,75 @@ def test_the_innermost_name_around_a_changed_line_changed(checkout, old, new, ch
     assert names.changed_names(checkout, before, after) == {"a.py": changed}
 
 
+COMMENTS = """# Above the imports.
+import os
+
+# Above the limit.
+LIMIT = 1
+
+
+# Above the tool.
+class Tool:
+    # In the tool, above run.
+    def run(self):
+        # The first line of run.
+        def inner():
+            return 1
+            # The last line of inner.
+        # The last line of run.
+
+    # Above stop.
+    @property
+    # Under the decorator.
+    def stop(self):
+        text = '''
+    # In a text.
+'''
+        return text
+    # The last line of the tool.
+
+
+try:
+    LATE = 1
+    # The last line of the block.
+except ValueError:
+    # The first line of the other block.
+    LATE = 2
+# The last line.
+"""
+
+
+@pytest.mark.parametrize("script", [SCRIPT, COMMENTS], ids=["script", "comments"])
+@pytest.mark.parametrize("added", ["import added", "from added import (  # why\n    # a part\n    one,\n)"])
+def test_an_added_import_changes_no_name(script, added):
+    """On each line and at each depth at which Python can read it."""
+    lines, places = script.split("\n"), 0
+    for place in range(len(lines) + 1):
+        for depth in range(0, 16, 4):
+            new = [" " * depth + line for line in added.split("\n")]
+            text = "\n".join([*lines[:place], *new, *lines[place:]])
+            try:
+                count = sum(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(ast.parse(text)))
+            except SyntaxError:
+                continue
+            if count > sum(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(ast.parse(script))):
+                places += 1
+                assert names.split("a.py", text) == names.split("a.py", script), text
+    assert places > 25
+
+
+@pytest.mark.parametrize(("comment", "name"), [
+    ("Above the imports", "LIMIT"), ("Above the limit", "LIMIT"), ("Above the tool", "Tool"),
+    ("In the tool, above run", "Tool.run"), ("The first line of run", "Tool.run.inner"),
+    ("The last line of run", "Tool.stop"), ("Above stop", "Tool.stop"), ("Under the decorator", "Tool.stop"),
+    ("In a text", "Tool.stop"), ("The last line of the block", "*"), ("The first line of the other block", "LATE"),
+    ("The last line.", "*")])
+def test_a_comment_belongs_to_the_statement_below_it(checkout, comment, name):
+    assert COMMENTS.count(f"# {comment}") == 1
+    before, after = (commit(checkout, {"a.py": text}) for text in (COMMENTS, COMMENTS.replace(f"# {comment}", "# New")))
+    assert names.changed_names(checkout, before, after) == {"a.py": {name: False}}
+
+
 GUIDE = """---
 name: guide
 ---
@@ -182,6 +252,7 @@ def test_a_guide_changes_by_its_headings(checkout, old, new, changed):
 @pytest.mark.parametrize(("path", "before", "after"), [
     ("a.toml", "x = 1\ny = 2\n", "x = 1\ny = 3\n"), ("a.png", b"\x89PNG\xff\x00", b"\x89PNG\xfe\x00"),
     ("a.py", "def broken(:\n", "def broken(::\n"), ("a.py", b"NAME = '\xff'\n", b"NAME = '\xfe'\n"),
+    ("a.md", b"# Title\n\xff\n", b"# Title\n\xfe\n"), ("a.md", b"# Title \xff\n", b"# Title \xfe\n"),
     ("Makefile", "all:\n", "all: x\n")])
 def test_another_type_or_an_unreadable_file_is_one_name(checkout, path, before, after):
     first, second, gone = (commit(checkout, {path: text}) for text in (before, after, None))
@@ -194,6 +265,13 @@ def test_a_script_that_one_commit_cannot_read_is_one_name(checkout, broken):
     good, bad, fixed = (commit(checkout, {"a.py": text}) for text in ("def one():\n    pass\n", broken, "def two():\n    pass\n"))
     assert names.changed_names(checkout, good, bad) == names.changed_names(checkout, bad, fixed) == {"a.py": {"*": False}}
     assert names.changed_names(checkout, good, fixed) == {"a.py": {"one": False, "two": True}}
+
+
+@pytest.mark.parametrize("broken", [b"# One\n\xff\n", b"# One\n\n## \xff\n"])
+def test_a_guide_that_one_commit_cannot_read_is_one_name(checkout, broken):
+    good, bad, fixed = (commit(checkout, {"a.md": text}) for text in ("# One\n", broken, "# One\n\n## Two\n"))
+    assert names.changed_names(checkout, good, bad) == names.changed_names(checkout, bad, fixed) == {"a.md": {"*": False}}
+    assert names.changed_names(checkout, good, fixed) == {"a.md": {"## Two": True}}
 
 
 @pytest.mark.parametrize(("path", "before", "after"), [
@@ -219,18 +297,33 @@ def lists(changes, uses=""):
     return names.listed(f"### Changes\n{changes}\n\n### Uses\n{uses}\n")
 
 
+# What main has. The word `new` in a list decides nothing: an author can forget it, or main can have the name since.
+THERE = {"a.py": names.split("a.py", "def one():\n    pass\n\n\nclass Tool:\n    def run(self):\n        pass\n"),
+         "b.py": names.split("b.py", None), "c.py": names.split("c.py", "")}
+
+
 @pytest.mark.parametrize(("mine", "other", "both"), [
     ("one", "one", ["a.py: one"]), ("one", "two", []), ("one", "one_more", []), ("Tool", "Tool.run", ["a.py: Tool.run"]),
     ("Tool.run", "Tool.stop", []), ("*", "one", ["a.py: one"]), ("*", "new *", ["a.py: new *"]),
     ("new plan", "new plan", ["a.py: plan"]), ("new plan", "plan", ["a.py: plan"]),
-    ("new *", "new plan", ["a.py: plan"]), ("new *", "new Tool.run", ["a.py: Tool.run"]),
-    ("new *", "new *", []), ("new *", "one", [])])
+    ("new *", "new plan", ["a.py: plan"]), ("new *", "new Tool.stop", ["a.py: Tool.stop"]),
+    ("new *", "plan", ["a.py: plan"]), ("new *", "Tool.stop", ["a.py: Tool.stop"]), ("new *", "new *", ["a.py: new *"]),
+    ("new *", "one", []), ("new *", "Tool.run", []), ("new *", "new one", [])])
 def test_two_issues_meet_in_the_same_name(mine, other, both):
+    def meet(one, two):
+        return names.meet(one, two, THERE)
     a, b = f"- a.py: {mine}", f"- a.py: {other}"
-    assert names.meet(lists(a), lists(b)) == names.meet(lists(b), lists(a)) == (both, [])
-    assert names.meet(lists("- b.py: x", a), lists(b)) == names.meet(lists(b), lists("- b.py: x", a)) == ([], both)
-    assert names.meet(lists("- b.py: x", a), lists("- c.py: x", b)) == ([], [])  # both only use it
-    assert names.meet(lists(a), lists(b.replace("a.py", "b.py"))) == ([], [])
+    assert meet(lists(a), lists(b)) == meet(lists(b), lists(a)) == (both, [])
+    assert meet(lists("- b.py: x", a), lists(b)) == meet(lists(b), lists("- b.py: x", a)) == ([], both)
+    assert meet(lists("- b.py: x", a), lists("- c.py: x", b)) == ([], [])  # both only use it
+    assert meet(lists(a), lists(b.replace("a.py", "b.py"))) == ([], [])
+
+
+def test_a_missing_file_has_no_names_and_an_unreadable_one_only_the_whole_file():
+    assert names.split("a.py", None) == names.split("a.md", None) == names.split("a.toml", None) == {}
+    assert names.split("a.py", "") == names.split("a.md", "\n") == {"*": []}
+    assert names.split("a.py", "def one(:") == names.split("a.md", "# One \udcff") == {"*": None}
+    assert names.split("a.py", "def one():\r    return 1\r\n\rLIMIT = 1").keys() == {"*", "one", "LIMIT"}
 
 
 def test_the_largest_group_is_exact():
@@ -284,11 +377,11 @@ HISTORY = [
 
 
 def merge_history(folder, history=HISTORY):
-    """Commit each PR on main. Return what GitHub lists: the issues and the merged PRs."""
+    """Commit each PR on main. Return what GitHub lists: the issues and the merged PRs. text can also be {file: text}."""
     commit(folder, {"tool.py": tool(), "other.md": "# Other\n"})
     issues, prs = [], []
     for number, bodies, text in history:
-        files = {"tool.py": text} if text else {"other.md": "# Other\nMore.\n"}
+        files = text if isinstance(text, dict) else {"tool.py": text} if text else {"other.md": "# Other\nMore.\n"}
         if number == 16:
             files["new.toml"] = "x = 1\n"
         issues += [{"number": n, "body": body} for n, body in bodies.items()]
@@ -362,6 +455,25 @@ def test_new_names_wait_for_each_other(checkout, monkeypatch, capsys):
     out = capsys.readouterr().out.splitlines()
     assert "- #11, then #12: right to wait (tool.py: four)" in out
     assert "- #13 changed names that its issue does not list: tool.py: *" in out
+
+
+@pytest.mark.parametrize(("first", "second"), [("new *", "three"), ("three", "new *"), ("new *", "new *")])
+def test_the_lock_knows_which_names_main_did_not_have(checkout, monkeypatch, capsys, first, second):
+    """#11 adds three and #12 changes it. The commit before both decides what is new, not the word `new`."""
+    added = "\n\ndef three():\n    pass\n"
+    use_github(monkeypatch, *merge_history(checkout, [
+        (11, {1: changes(first)}, tool(rest=added)), (12, {2: changes(second)}, tool(rest=added.replace("pass", "return 3")))]))
+    names.main(["--repo", str(checkout)])
+    name = "new *" if first == second else "three"
+    assert f"- #11, then #12: right to wait (tool.py: {name})" in capsys.readouterr().out.splitlines()
+
+
+def test_a_guide_with_an_unreadable_heading_leaves_the_report_readable(checkout, monkeypatch, capsys):
+    """The daily report reads the output as UTF-8."""
+    use_github(monkeypatch, *merge_history(checkout, [(11, {1: changes("one")}, {"other.md": b"# Other \xff\n"})]))
+    names.main(["--repo", str(checkout)])
+    out = capsys.readouterr().out
+    assert out.encode() and "- #11 changed names that its issue does not list: other.md: *" in out.splitlines()
 
 
 def test_a_file_with_only_other_imports_is_shared(checkout, monkeypatch, capsys):

@@ -150,43 +150,43 @@ def plan(repo, body):
     draft = names.listed(body)
     if not draft.changes and launcher.new_hub.is_kit(repo):
         print("warning: a kit issue needs the section `### Changes`, only with lines `- <file>: <name>, <name>`")
-    old = [key for key, new in {**draft.uses, **draft.changes}.items() if not new]
-    if old:
-        files = " ".join(f"f{i}: object(expression: {json.dumps(f'main:{path}')}) {{ ... on Blob {{ text }} }}"
-                         for i, (path, _) in enumerate(old))
-        query = 'query={{ repository(owner: "{}", name: "{}") {{ {} }} }}'.format(*repo.split("/"), files)
-        files = gh(None, "api", "graphql", "-f", query)["data"]["repository"]
-    for i, (path, name) in enumerate(old):
-        if not files[f"f{i}"] or name not in {names.WHOLE, *(names.split(path, files[f"f{i}"]["text"] or "") or ())}:
-            print(f"warning: {path}: {name} does not exist on main and is not marked `new`")
-
     open_issues, active = active_work(repo)
     listed = gh(None, "issue", "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json",
                 "number,state,labels,body")
     texts = {i["number"]: i["body"] for i in listed if approved(i) or i["number"] in dict(active.items())}
     lists = {n: names.listed(texts[n]) for n in sorted(texts)}
+    files = sorted({file for own in (draft, *lists.values()) for part in own for file, _ in part})
+    query = " ".join(f"f{i}: object(expression: {json.dumps(f'main:{file}')}) {{ ... on Blob {{ text }} }}"
+                     for i, file in enumerate(files))
+    query = 'query={{ repository(owner: "{}", name: "{}") {{ {} }} }}'.format(*repo.split("/"), query)
+    blobs = gh(None, "api", "graphql", "-f", query)["data"]["repository"] if files else {}
+    there = {file: names.split(file, blob["text"] or "" if blob else None) for file, blob in zip(files, blobs.values())}
+    for (file, name), new in {**draft.uses, **draft.changes}.items():
+        if not new and name not in there[file]:
+            print(f"warning: {file}: {name} does not exist on main and is not marked `new`")
     for n, own in lists.items():
-        for text, found in zip(("follow-up of #{}", "agree on the connection with #{} first"), names.meet(draft, own)):
+        advice = f"follow-up of #{n}", f"agree on the connection with #{n} first"
+        for text, found in zip(advice, names.meet(draft, own, there)):
             if found:
-                print(f"warning: {text.format(n)}: {', '.join(found)}")
+                print(f"warning: {text}: {', '.join(found)}")
 
     by_files = {a: {b for b in lists if any(launcher.active_overlaps(a, texts[a], {b: ("", texts[b])}))} for a in lists}
     # An issue without a list can change each name in its Allowed paths, so it changes `*` of the listed files in them.
-    files = {file for own in lists.values() for part in own for file, _ in part}
-    locks = {n: own if own.changes else own._replace(changes={(file, names.WHOLE): False for file in files if any(
+    locks = {n: own if own.changes else own._replace(changes={(file, names.WHOLE) for file in files if any(
         launcher.active_overlaps(0, f"### Allowed paths\n`{file}`", {n: ("", texts[n])}))}) for n, own in lists.items()}
-    by_names = {a: {b for b in lists if a != b and any(names.meet(locks[a], locks[b]))
+    by_names = {a: {b for b in lists if a != b and any(names.meet(locks[a], locks[b], there))
                     or b in by_files[a] and not (lists[a].changes or lists[b].changes)} for a in lists}
     blocked = {n: {int(ref) for ref in blockers(texts[n]) if ref.isdigit()} & open_issues for n in lists}
-    names_most, files_most = (names.at_once(way, {n for n in lists if not blocked[n]}) for way in (by_names, by_files))
     # Of two issues that meet, the one that uses a new name waits for the other one. Else the higher number waits.
     waits, chains = {n: blocked[n] & lists.keys() for n in lists}, {}
-    needs = {a: {b for b in by_names[a] if names.meet(names.Lists({}, {
-        key: new for key, new in lists[a].uses.items() if new}), locks[b])[1]} for a in lists}
+    needs = {a: {b for b in by_names[a] if names.meet(names.Lists((), [
+        (file, name) for file, name in lists[a].uses if name not in there[file]]), locks[b], there)[1]} for a in lists}
     for a, b in [(a, b) for first in (needs, by_names) for a in reversed(lists) for b in first[a]]:
         with suppress(CycleError):  # b already waits for a
             TopologicalSorter({**waits, a: waits[a] | {b}}).prepare()
             waits[a].add(b)
+    files_most = names.at_once(by_files, {n for n in lists if not blocked[n]})
+    names_most = names.at_once(by_names, {n for n in lists if not blocked[n] | waits[n] & needs[n]})
     for n in TopologicalSorter(waits).static_order():
         chains[n] = max((chains[m] for m in waits[n]), key=len, default=[]) + [n]
     chain = max(chains.values(), key=len, default=[])

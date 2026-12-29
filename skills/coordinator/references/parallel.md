@@ -38,7 +38,8 @@ When two topics meet in a function, make a tiny first change that fixes this fun
 When several finished changes wait for the merge, merge them as one group.
 
 - **Reason:** each merge moves `main`. Every other finished PR then needs an update and a new run of the required check.
-- **Checked by:** no code yet. `workers/merge_pr.py` merges one PR at a time.
+- **Checked by:** two scripts, which only show the PRs that wait. `workers/autopilot_merge.py` records a `wait` row in the audit log when an approved PR waits for its merge (`MergeStep.merge`). `workers/kit_map.py` reads this row and shows the PR in the step Merge (`work_item`).
+- **Not built yet:** the group. `workers/merge_pr.py` merges one PR at a time.
 
 ## Read the plan
 
@@ -55,15 +56,16 @@ An issue counts as approved when it has the label `autopilot` without `needs-own
 - **Longest chain:** the longest row in which each issue waits for the one before it, because of a name or **Blocked by**.
 
 An issue that waits for an open blocker is in neither group.
+An issue can use a name that `main` does not have, and that another one of these issues changes or adds. It cannot start before that issue is merged, so it is not in the group by names.
 
 Three rules give the order of the chain. An earlier rule wins:
 
 1. An issue waits for the issues under **Blocked by**.
-2. An issue that uses a `new` name waits for the issue that adds or changes this name.
+2. An issue that uses a name that `main` does not have waits for the issue that adds or changes this name.
 3. Of two other issues that meet in a name, the one with the higher number waits.
 
-`new *` meets each name that another issue marks with `new`.
-Two issues that both list `new *` for a file do not wait for each other, because nobody knows yet whether they add the same name.
+`new *` meets each name that `main` does not have, also when the other issue forgot the word `new`.
+So two issues that both list `new *` for a file meet too: they can add the same name. To let both run at once, list the new names.
 
 ## Read the watch report
 
@@ -73,10 +75,12 @@ python3 "$kit/workers/names.py" --repo "$checkout"
 
 The report reads the merged PRs whose issues have a `Changes` list. For each PR, it shows the names that changed but were not listed.
 A line outside every name counts as `*`. `new *` covers such a line only in a new file.
-When one of the two commits has a script that Python cannot read, the whole file counts as one name.
+A comment belongs to the statement below it. Imports and empty lines do not count.
+When one of the two commits has a script or a guide that cannot be read, the whole file counts as one name.
 
 Two PRs are neighbours when their commits follow each other on `main`. For neighbours that share a file, the report compares the lock with Git.
-It applies the later change without the earlier one, and Git shows whether that conflicts:
+A name counts as new when `main` did not have it before the earlier one of the two PRs.
+The report applies the later change without the earlier one, and Git shows whether that conflicts:
 
 | | Git conflicts | Git does not conflict |
 | --- | --- | --- |

@@ -3,10 +3,8 @@
 import argparse
 import ast
 import re
-import sys
-from collections import Counter, namedtuple
-from functools import partial
-from itertools import pairwise
+from collections import namedtuple
+from itertools import accumulate, chain, pairwise
 from pathlib import Path
 
 import run_workers as launcher  # issue_check loads it under this name in a package too
@@ -18,112 +16,114 @@ Lists = namedtuple("Lists", "changes uses")
 
 
 def listed(body):
-    """An issue's lists `### Changes` and `### Uses`, which the issues reference explains, each as {(file, name): is it
-    marked new}. A line of another form makes both empty."""
+    """The two lists of an issue, each as {(file, name): is it marked new}. A line of another form makes both empty."""
     lists, parts = Lists({}, {}), re.split(r"(?im)^### (Changes|Uses)[ \t]*\r?$", body)
     for section, text in zip(parts[1::2], parts[2::2]):
         for line in re.split(r"(?m)^#{1,6}[ \t]", text, maxsplit=1)[0].replace("`", "").splitlines():
             if item := re.fullmatch(r"\s*- (.+?): *(\S.*)", line):
                 comma = r",\s*(?=(?:new )?[#*])" if item[1].endswith(".md") else r",\s*"  # a heading can hold a comma
                 for name in filter(None, map(str.strip, re.split(comma, item[2]))):
-                    key = item[1], name if name == NEW else name.removeprefix("new ")
-                    getattr(lists, section.lower())[key] = name.startswith("new ")
+                    getattr(lists, section.lower())[item[1], re.sub(r"^new (?!\*$)", "", name)] = name[:4] == "new "
             elif line.strip().lower() not in ("", "none", "_no response_"):
                 return Lists({}, {})
     return lists
 
 
-def meet(a, b):
+def meet(a, b, there):
     """The names that two issues both change, and those that one of them changes and the other one uses. A class holds
-    its methods, `*` each name of its file, and `new *` each name marked new. Two `new *` can be different names."""
+    its methods, `*` each name of its file, and `new *` each name that is not there: in {file: its names on main}."""
     def shared(left, right):
         return sorted({f"{file}: {max(x, y, key=lambda name: (name[-1] != WHOLE, len(name)))}"
-                       for (file, x), added in left.items() for (path, y), new in right.items() if file == path and (
-                           WHOLE in (x, y) or (added and new and x != y if NEW in (x, y) else
-                                               f"{x}.".startswith(f"{y}.") or f"{y}.".startswith(f"{x}.")))})
+                       for file, x in left for path, y in right if file == path and (
+                           WHOLE in (x, y) or NEW in (x, y) and not {x, y} & there[file].keys()
+                           or f"{x}.".startswith(f"{y}.") or f"{y}.".startswith(f"{x}."))})
     return shared(a.changes, b.changes), shared(a.changes, b.uses) + shared(a.uses, b.changes)
 
 
 def at_once(waits, left):
     """The size of the largest group of the issues in left in which none waits for another. waits is {issue: others}."""
-    if not left:
-        return 0
-    n = min(left, key=lambda n: len(waits[n] & left))
-    with_n = 1 + at_once(waits, left - waits[n] - {n})
-    return with_n if len(waits[n] & left) < 2 else max(with_n, at_once(waits, left - {n}))
+    n = min(left, key=lambda n: len(waits[n] & left), default=None)
+    with_n = 1 + at_once(waits, left - waits[n] - {n}) if left else 0
+    return max(with_n, at_once(waits, left - {n})) if left and len(waits[n] & left) > 1 else with_n
 
 
 def split(path, text):
-    """The lines of each name in a file, without imports and empty lines. `*` has the lines outside every name, so also
-    all lines of a file that is no script or guide. None for a script that cannot be read."""
-    lines, heading, code = text.split("\n"), WHOLE, False
-    owners = [{WHOLE}] * len(lines)
-    for i, line in enumerate(lines if path.endswith(".md") else ()):
-        code ^= line.lstrip().startswith(("```", "~~~"))  # a code block holds no headings
-        heading = line.replace("`", "").strip() if not code and re.match(r"#{1,6}\s", line) else heading
-        owners[i] = {heading}
+    """The lines of each name in a file, without imports and empty lines. A comment belongs to the statement below it.
+    `*` has the lines outside every name, or None if the file cannot be read. The text None is a missing file."""
+    lines = [] if text is None else ["", *re.split(r"\r\n?|\n", text)]  # line 1 is lines[1]
+    owners, heading, code = [{WHOLE}] * len(lines), WHOLE, False
     try:
-        tree = ast.parse(text if path.endswith(".py") else "")
+        tree = ast.parse("\n".join(lines[1:]) if path.endswith(".py") else "")
+        for i, line in enumerate(lines if path.endswith(".md") else ()):
+            code ^= line.lstrip().encode().startswith((b"```", b"~~~"))  # encode fails for a byte that is no UTF-8
+            heading = line.replace("`", "").strip() if not code and re.match(r"#{1,6}\s", line) else heading
+            owners[i] = {heading}
     except (SyntaxError, ValueError, RecursionError):
-        return None
+        return {WHOLE: None}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):  # from here on, an import is an empty line
+            lines[node.lineno:node.end_lineno + 1] = [""] * (node.end_lineno - node.lineno + 1)
+    top_comment = [*accumulate(range(len(lines) + 1), lambda top, i: top if re.match(r"\s*(#|$)", lines[i - 1]) else i)]
     tree.names = {WHOLE}
-    for node in ast.walk(tree):  # a statement comes after the one around it, so a line keeps its innermost name
-        for child in ast.iter_child_nodes(node):
-            child.names = set() if isinstance(child, (ast.Import, ast.ImportFrom)) else node.names
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                child.names = {".".join([*(node.names - {WHOLE}), child.name])}
-            elif WHOLE in node.names and isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                child.names = {part.id for part in ast.walk(ast.Tuple(vars(child).get("targets") or [child.target]))
-                               if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)} or node.names
-            if isinstance(child, ast.stmt):
-                first = min(part.lineno for part in (child, *getattr(child, "decorator_list", ()))) - 1
-                while first and not lines[first - 1].partition("#")[0].strip():
-                    first -= 1  # a comment belongs to the statement below it
-                owners[first:child.end_lineno] = [child.names] * (child.end_lineno - first)
-    return {name: found for name in set().union(*owners) if (
-        found := [line for line, names in zip(lines, owners) if name in names and line.strip()])}
+    for outer in ast.walk(tree):  # a statement comes after the one around it, so a line keeps its innermost name
+        for node in ast.iter_child_nodes(outer):
+            decorators, node.names = getattr(node, "decorator_list", None), outer.names
+            if decorators is not None:  # a function or a class
+                node.names = {".".join([*(outer.names - {WHOLE}), node.name])}
+            elif WHOLE in outer.names and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                node.names = {part.id for part in ast.walk(ast.Tuple(vars(node).get("targets") or [node.target]))
+                              if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)} or outer.names
+            if isinstance(node, ast.stmt):
+                first, end = top_comment[[*(decorators or ()), node][0].lineno], top_comment[node.end_lineno + 1]
+                owners[first:end] = [node.names] * (end - first)
+    return {name: [line for line, names in zip(lines, owners) if name in names and line.strip()]
+            for name in ({WHOLE}.union(*owners) if lines else ())}
+
+
+def read(checkout, commit, path):  # None when the commit does not have the file
+    file = github.run(["git", "show", f"{commit}:{path}"], cwd=checkout, check=False, errors="surrogateescape")
+    return None if file.returncode else file.stdout
 
 
 def changed_names(checkout, old, new):
     """The names that differ between two commits, as {file: {name: is it missing in the old commit}}."""
-    changed, show = {}, partial(github.run, cwd=checkout, check=False, errors="surrogateescape")
+    changed = {}
     for path in launcher._changed_paths(checkout, github.run, old, new):
-        files = [show(["git", "show", f"{commit}:{path}"]) for commit in (old, new)]  # a missing file has no text
-        parts = [split(path, file.stdout) for file in files]
-        before, after = [split("", file.stdout) for file in files] if None in parts else parts  # one name in both
-        changed[path] = {n: files[0].returncode != 0 if n == WHOLE else n not in before
-                         for n in {**before, **after} if before.get(n) != after.get(n)}
+        texts = [read(checkout, commit, path) for commit in (old, new)]
+        parts = [split(path, text) for text in texts]
+        before, after = [split("", text) for text in texts] if {WHOLE: None} in parts else parts  # one name in both
+        changed[path] = {n: n not in before for n in {**before, **after} if before.get(n, []) != after.get(n, [])}
     return changed
 
 
 def watch(checkout):
     """The lines of the report. Two PRs are neighbours when their commits follow each other on main."""
-    repo, run = launcher.new_hub.checkout_repo(checkout), partial(github.run, cwd=checkout)
+    repo = launcher.new_hub.checkout_repo(checkout)
     options = "--repo", repo, "--limit", launcher.new_hub.LIST_LIMIT, "--json"
     issues = github.gh(checkout, "issue", "list", "--state", "all", *options, "number,body")
     bodies = {issue["number"]: issue["body"] for issue in issues if listed(issue["body"]).changes}
     prs = {(pr["mergeCommit"] or {}).get("oid"): pr for pr in github.gh(
         checkout, "pr", "list", "--state", "merged", *options, "number,mergeCommit,closingIssuesReferences")}
-    run(["git", "fetch", "-q", "--no-write-fetch-head", "origin", f"+refs/heads/main:{MAIN}"])
-    history = run(["git", "log", "--first-parent", "--reverse", "--format=%H", MAIN, "--"]).stdout.split()
-    rows, totals, seen, last = [f"# Watch report of {repo}", ""], Counter(), set(), None
-    for parent, commit in pairwise(history):
+    github.run(["git", "fetch", "-q", "--no-write-fetch-head", "origin", f"+refs/heads/main:{MAIN}"], cwd=checkout)
+    log = github.run(["git", "log", "--first-parent", "--reverse", "--format=%H", MAIN, "--"], cwd=checkout)
+    rows, seen, done, last = [f"# Watch report of {repo}", ""], [], set(), None
+    for parent, commit in pairwise(log.stdout.split()):
         if not (numbers := commit in prs and bodies.keys() & github.refs(prs[commit], f"https://github.com/{repo}")):
             continue
         pr, lists = prs[commit]["number"], listed("\n".join(bodies[n] for n in numbers))
         changed = changed_names(checkout, parent, commit)
         missing = [f"{path}: {name}" for path, found in changed.items() for name, new in found.items() if not any(
-            file == path and (own in (WHOLE, name) or name.startswith(f"{own}.") or new and own == NEW)
-            for file, own in lists.changes)]
+            own in (WHOLE, NEW * new) or f"{name}.".startswith(f"{own}.") for at, own in lists.changes if at == path)]
         rows.append(f"- #{pr} changed names that its issue does not list: {', '.join(missing) or 'none'}")
         if last and last[4] == parent and last[2].keys() & changed.keys():
-            waits = sum(meet(last[1], lists), [])
-            merge = run(["git", "merge-tree", "--write-tree", f"--merge-base={parent}", commit, last[3]], check=False)
-            verdict = VERDICTS[2 * (not waits) + (merge.returncode != 1 and not merge.check_returncode())]  # 2: error
-            totals[verdict] += 1
-            rows.append(f"- #{last[0]}, then #{pr}: {verdict}" + f" ({', '.join(waits)})" * bool(waits))
-        seen, last = seen | numbers, (pr, lists, changed, parent, commit)
-    return [*rows, "", " · ".join([*(f"{name} {totals[name]}" for name in VERDICTS[:3]), f"{len(seen)} of 15 issues"])]
+            there = {file: split(file, read(checkout, last[3], file)) for file in dict(chain(*last[1], *lists))}
+            waits = sum(meet(last[1], lists, there), [])
+            merge = github.run(["git", "merge-tree", "--write-tree", f"--merge-base={parent}", commit, last[3]],
+                               cwd=checkout, check=False)
+            seen.append(VERDICTS[2 * (not waits) + (merge.returncode != 1 and not merge.check_returncode())])  # 2 fails
+            rows.append(f"- #{last[0]}, then #{pr}: {seen[-1]}" + f" ({', '.join(waits)})" * bool(waits))
+        done, last = done | numbers, (pr, lists, changed, parent, commit)
+    return [*rows, "", " · ".join([*(f"{v} {seen.count(v)}" for v in VERDICTS[:3]), f"{len(done)} of 15 issues"])]
 
 
 def main(argv=None):
@@ -132,7 +132,7 @@ def main(argv=None):
     try:
         print(*watch(parser.parse_args(argv).repo.expanduser().resolve()), sep="\n")
     except github.ERRORS as exc:
-        sys.exit(f"names: {launcher.detail(exc)}")
+        raise SystemExit(f"names: {launcher.detail(exc)}") from exc
 
 
 if __name__ == "__main__":
