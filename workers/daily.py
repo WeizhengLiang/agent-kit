@@ -32,7 +32,8 @@ def back_up(hubs, day, errors):
     root, rules, names = Path.home() / "agent-kit-backup", {}, [hub.name.casefold() for hub in hubs]
     current, previous, made = root / "current", root / "previous", root / "current/made-on.txt"
     kept = ("notes", "notes/**", "hub.toml", "CLAUDE.md", "hubs.toml", *(f"*-wt/logs{path}" for path in (
-        "", "/reviews", "/reviews/**", "/review-answers.tsv", "/review-topics.tsv", "/autopilot-*.tsv")))
+        "", "/reviews", "/reviews/**", "/review-answers.tsv", "/review-topics.tsv", "/autopilot-*.tsv",
+        "/review-grades.tsv", "/review-escapes.tsv", "/review-eval-*.json")))
     command("/usr/bin/install", "-d", "-m", "700", str(root))
     command("/usr/bin/find", root, "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", "+")  # or rsync cannot delete
     for hub in hubs:

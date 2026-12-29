@@ -324,7 +324,7 @@ def test_backup_holds_only_the_notes_and_review_records_of_each_hub(runner_hubs,
             f"{logs}/review-answers.tsv", f"{logs}/review-topics.tsv", f"{logs}/autopilot-1.tsv"]
     fill(project, *kept, "AGENTS.md", ".claude/settings.json", "project/code.py", "project/notes/n.md",
          "project-wt/12-branch/hub.toml", "project-wt/12-branch/notes/n.md", f"{logs}/7.log", f"{logs}/autopilot-1.log",
-         f"{logs}/review-grades.tsv", f"{logs}/notes/n.md", "other-wt/logs/autopilot-1.tsv", "worker home/auth.json")
+         f"{logs}/review-eval-1.log", f"{logs}/notes/n.md", "other-wt/logs/autopilot-1.tsv", "worker home/auth.json")
     fill(owner, "notes/owner.md", "agent-kit-wt/logs/reviews/pr7.json")
     fill(tmp_path / "outside", "private.txt")
     for name, target in {"folder": tmp_path / "outside", "file": tmp_path / "outside/private.txt", "gone": "x"}.items():
@@ -345,6 +345,27 @@ def test_backup_holds_only_the_notes_and_review_records_of_each_hub(runner_hubs,
     folder, size, made = line.split(" · ")
     assert (folder, made) == (f"- {copy}", f"made {TODAY}")
     assert 300 <= int(size.removesuffix(" KiB")) < 500
+
+
+def test_backup_holds_the_review_grades_and_the_results_of_the_reviewer_tests(runner_hubs, run_daily, backup):
+    """The kit's own scripts write the files, so the backup must know the names that they choose."""
+    import review_grade
+    _, project = runner_hubs
+    logs = project / "project-wt/logs"
+    fill(logs, "7.log", "review-eval-1.log")
+    review_grade.store(review_grade.reserve(logs, 4, "b" * 40), {
+        "repository": "octo/project", "pr": 4, "issue": 2, "head": "b" * 40, "reviewer": "codex", "verdict": "changes",
+        "findings": ["Done check 1 is unmet."], "notes": [], "lens_mode": None, "lens_checks": []})
+    assert review_grade.main(["--logs", str(logs), "grade", f"pr4-{'b' * 12}.json#f1", "useful"]) == 0
+    assert review_grade.main(["--logs", str(logs), "escape", "--pr", "4", "--text", "Missed a typo."]) == 0
+    evals = {review_grade.store_eval(logs, {
+        "repository": "octo/project", "reviewer": "codex", "caught": 2, "flaws": 3, "false_alarms": 1, "controls": 2,
+        "errors": 0, "checks": [], "cases": []}).name for _ in range(2)}
+    _, failures = run_daily()
+    assert failures == ["None."]
+    copy = files(backup / "current/product hub/project-wt/logs")
+    assert copy.keys() == {"review-grades.tsv", "review-escapes.tsv", f"reviews/pr4-{'b' * 12}.json", *evals}
+    assert len(evals) == 2 and copy == {name: (logs / name).read_text() for name in copy}
 
 
 def test_backup_updates_current_with_only_the_changes(runner_hubs, run_daily, backup):
