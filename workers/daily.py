@@ -10,16 +10,15 @@ from collections import defaultdict
 from datetime import date, datetime, time
 from pathlib import Path
 
-from new_hub import (ERRORS, LIST_LIMIT, check_clone, command, detail, read_hub, registered_hubs, registry_lock,
-                     repo_name, require_hub_context, require_owner, write_changed)
+from new_hub import (ERRORS, LIST_LIMIT, check_clone, checkout_repo, checkouts, command, detail, read_hub,
+                     registered_hubs, registry_lock, repo_name, require_hub_context, require_owner, write_changed)
 import review_grade
 
 
 def write_report(hub, day, lines):
     notes = hub / "notes"
     # The next backup would take a new notes folder for the real one, and delete the saved notes.
-    if notes.is_symlink() or not os.access(notes, os.R_OK | os.W_OK | os.X_OK):
-        notes = hub
+    notes = hub if notes.is_symlink() or not os.access(notes, os.R_OK | os.W_OK | os.X_OK) else notes
     path = notes / f"daily-{day}.md"
     write_changed(path, ("\n".join(lines) + "\n").encode())
     reports = sorted(p for p in notes.iterdir() if p.is_file() and re.fullmatch(r"daily-\d{4}-\d{2}-\d{2}\.md", p.name))
@@ -35,15 +34,15 @@ def back_up(hubs, day, errors):
     kept = ("notes", "notes/**", "hub.toml", "CLAUDE.md", "hubs.toml", *(f"*-wt/logs{path}" for path in (
         "", "/reviews", "/reviews/**", "/review-answers.tsv", "/review-topics.tsv", "/autopilot-*.tsv")))
     command("/usr/bin/install", "-d", "-m", "700", str(root))
-    # Nothing can be deleted from the copy of a read-only folder.
-    command("/usr/bin/find", str(root), "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", "+")
+    command("/usr/bin/find", root, "-type", "d", "-exec", "/bin/chmod", "u+rwx", "{}", "+")  # or rsync cannot delete
     for hub in hubs:
-        notes, toml = hub / "notes", hub / "hub.toml"
         try:
-            if notes.is_symlink() or names.count(hub.name.casefold()) > 1:
-                raise ValueError(f"{notes} is a link" if notes.is_symlink() else "another hub has the same folder name")
-            command("/usr/bin/find", f"{notes}/.", "-type", "d")  # fails when one of the folders cannot be read
-            repos = ["*"] if toml.is_symlink() else map(repo_name, read_hub(toml)["repos"])  # A link is not read.
+            if (linked := (hub / "notes").is_symlink()) or names.count(hub.name.casefold()) > 1:
+                raise ValueError(f"{hub}/notes is a link" if linked else "another hub has the same folder name")
+            command("/usr/bin/find", f"{hub}/notes/.", "-type", "d")  # fails when one of the folders cannot be read
+            repos = map(repo_name, read_hub(hub / "hub.toml")["repos"]) if not (hub / "hub.toml").is_symlink() else [
+                path.name for path in checkouts(hub) if Path(f"{path}-wt").exists() and not path.is_symlink()
+                and repo_name(checkout_repo(path)).casefold() == path.name.casefold()]  # The link is not read.
             rules[hub] = [*(f"--include=/{path}" for path in (*kept, *(f"{repo}-wt" for repo in repos))), "--exclude=*"]
         except ERRORS as exc:
             errors.append(f"Backup of {hub}: {detail(exc)}")

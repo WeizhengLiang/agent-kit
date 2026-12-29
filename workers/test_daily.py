@@ -485,12 +485,23 @@ def test_backup_keeps_the_owner_notes_until_the_folder_is_back(runner_hubs, run_
     assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=after)) for after in (23, 7)]
 
 
+def check_out(folder, slug=None):
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    if slug:
+        subprocess.run(["git", "-C", str(folder), "remote", "add", "origin", f"https://github.com/{slug}.git"], check=True)
+
+
 @pytest.mark.parametrize("target", ["missing", "unreadable"])
 def test_backup_copies_a_linked_hub_toml_without_its_target(runner_hubs, run_daily, backup, tmp_path, target):
-    """To read either target is an error. The review records are still found, and no other file of a worker folder."""
+    """To read either target is an error. The hub's own checkouts name its repos, and no other worker folder is copied."""
     _, project = runner_hubs
     kept = ["notes/plan.md", "project-wt/logs/reviews/pr4.json", "project-wt/logs/autopilot-1.tsv"]
-    fill(project, *kept, "project-wt/logs/7.log", "project-wt/12-branch/notes/n.md", "project/logs/autopilot-1.tsv")
+    fill(project, *kept, "project-wt/logs/7.log", "project-wt/12-branch/notes/n.md", "project/logs/autopilot-1.tsv",
+         *(f"{name}-wt/logs/autopilot-1.tsv" for name in ("other", "renamed", "linked")))
+    check_out(project / "renamed", "octo/another")
+    check_out(tmp_path / "linked", "octo/linked")
+    (project / "linked").symlink_to(tmp_path / "linked")
+    check_out(project / "scratch")
     run_daily()
     fill(project, "notes/new.md", "project-wt/logs/reviews/pr5.json")
     outside = tmp_path / "outside.toml"
@@ -499,10 +510,17 @@ def test_backup_copies_a_linked_hub_toml_without_its_target(runner_hubs, run_dai
     if target == "missing":
         outside.unlink()
     (project / "hub.toml").symlink_to(outside)
+    origin = ["git", "-C", str(project / "project"), "remote"]
+    subprocess.run([*origin, "set-url", "origin", "git@github.com:Octo/Project.git"], check=True)
     _, failures = run_daily(1)
     assert not any(line.startswith("- Backup") for line in failures)
-    assert files(backup / "current/product hub") == {"hub.toml": str(outside)} | {
+    copy = files(backup / "current/product hub")
+    assert copy == {"hub.toml": str(outside)} | {
         path: (project / path).read_text() for path in [*kept, "notes/new.md", "project-wt/logs/reviews/pr5.json"]}
+    subprocess.run([*origin, "remove", "origin"], check=True)
+    _, failures = run_daily(2)
+    assert any(line.startswith(f"- Backup of {project}: ") for line in failures)
+    assert files(backup / "current/product hub") == copy
 
 
 def test_backup_keeps_every_copy_when_the_registry_cannot_be_read(runner_hubs, run_daily, backup):
