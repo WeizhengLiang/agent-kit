@@ -12,6 +12,7 @@ A `--dry-run` line shows the model as `-c model="…"`, and each run's log and i
    The launcher refuses an issue whose `Blocked by` names an issue that is still open, and an issue that is active itself.
    It also refuses an issue whose Allowed paths overlap those of an active issue, even one already closed, or of another issue in the launch.
    An active issue that cannot be read or has no readable Allowed paths blocks every launch.
+   A PR from a fork reserves no paths, so it blocks only a launch of the issue that it closes.
    `--allow-overlap` skips only the Allowed paths checks. The launcher names each refused issue, and then it starts none of the launch's issues.
    Two launches that start in the same moment can take overlapping paths. The result is a merge conflict, which a fix round resolves.
    Only the kit-owner hub dispatches kit workers.
