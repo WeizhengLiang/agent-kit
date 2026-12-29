@@ -1,11 +1,12 @@
 """The scheduled and on-demand production paths use only temporary hubs."""
 
+import fcntl
 import json
 import os
 import plistlib
 import subprocess
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,13 +16,41 @@ from test_new_hub import runner_hubs
 from test_review_grade import deadline
 
 
+TODAY = date(2026, 12, 18)
+
+
+class Day(date):
+    """The day of the daily job in a test."""
+    now = TODAY
+
+    @classmethod
+    def today(cls):
+        return cls.now
+
+
+@pytest.fixture(autouse=True)
+def backup(runner_hubs, monkeypatch, tmp_path):
+    """Each test has a fixed day and its own home, where the job makes its copies, and the owner hub has notes."""
+    import daily
+    monkeypatch.setattr(daily, "date", Day)
+    monkeypatch.setattr(Day, "now", TODAY)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    (tmp_path / "user").mkdir()
+    (runner_hubs[0] / "notes").mkdir()
+    return tmp_path / "user/agent-kit-backup"
+
+
+def makes_the_copy(args):
+    return Path(args[0]).name in ("find", "rsync") or "agent-kit-backup" in args[-1]
+
+
 def fake_commands(monkeypatch, *real):
-    """Fake the report's commands, except local git and the kit scripts named in real. gh lists nothing."""
+    """Fake the report's commands, except local git, the backup and the kit scripts named in real. gh lists nothing."""
     real_run = subprocess.run
 
     def run(cmd, **kw):
         args = list(map(str, cmd))
-        if args[0] == "git" and "pull" not in args or Path(args[1]).name in real:
+        if args[0] == "git" and "pull" not in args or makes_the_copy(args) or Path(args[1]).name in real:
             return real_run(cmd, **kw)
         out = "[]" if args[0] == "gh" else "12\tworktrees" if args[0] == "du" else ""
         return subprocess.CompletedProcess(cmd, 0, out, "")
@@ -52,7 +81,6 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     owner, project = runner_hubs
     kit = owner / "agent-kit"
     notes = owner / "notes"
-    notes.mkdir()
     for day in range(1, 10):
         (notes / f"daily-2001-01-{day:02}.md").touch()
     (notes / "daily-owner.md").touch()
@@ -61,7 +89,7 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
 
     def run(cmd, **kw):
         args = list(map(str, cmd))
-        if args[0] == "git" and "pull" not in args:
+        if args[0] == "git" and "pull" not in args or makes_the_copy(args):
             return real_run(cmd, **kw)
         calls.append((args, Path(kw["cwd"])))
         out, rc = "", 0
@@ -92,7 +120,7 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
     assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
     assert scripts[-2][1][2:] == ["--repo", str(kit)] and scripts[-1][1][2:] == ["--all"]
-    report = (notes / f"daily-{date.today()}.md").read_text()
+    report = (notes / f"daily-{TODAY}.md").read_text()
     for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
         assert value in report
     assert sorted(p.name for p in notes.glob("daily-2001*")) == [f"daily-2001-01-{i:02}.md" for i in range(4,10)]
@@ -121,7 +149,7 @@ def test_daily_reports_an_unusable_kit_checkout(runner_hubs, monkeypatch):
     monkeypatch.chdir(owner)
     (owner / "agent-kit").rename(owner / "missing-kit")
     assert daily.main(["--hub", str(owner)]) == 1
-    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
     assert "missing clone" in report and "autopilot" in report
 
 
@@ -164,7 +192,7 @@ def test_daily_reports_the_review_value_of_each_log_folder(runner_hubs, monkeypa
     fake_commands(monkeypatch)
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == (project_logs in UNAVAILABLE)
-    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
     section = report.split("\n## Review value\n\n", 1)[1].split("\n\n", 1)[0]
     assert section.splitlines() == [
         f"- {logs} · Last 7 days: reviews 1, findings 1, notes 1, grades useful 1 / noise 0 / wrong 0, escapes 1",
@@ -191,7 +219,7 @@ def test_daily_review_value_adds_the_latest_eval(runner_hubs, monkeypatch):
     fake_commands(monkeypatch)
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == 0
-    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
     section = report.split("\n## Review value\n\n", 1)[1].split("\n\n", 1)[0]
     ran = review_grade.latest_eval(other)["ran_at"].date()
     assert section.splitlines() == [
@@ -215,7 +243,7 @@ def test_daily_runs_no_script_of_an_unmerged_kit_branch(runner_hubs, monkeypatch
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == 1
     assert not ran.exists() and [cmd for cmd in calls if cmd[0] == sys.executable] == []
-    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
     assert "\n## Kit map\n\nUnavailable.\n\n" in report and "from the PR branch" not in report
     failures = report.split("\n## Check failures\n\n", 1)[1].split("\n\n", 1)[0]
     assert "is on 'unmerged-pr', expected main" in failures and "Skipped the kit map" in failures
@@ -238,12 +266,12 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
     fake_commands(monkeypatch, "kit_map.py")
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == bool(fault)
-    report = (owner / "notes" / f"daily-{date.today()}.md").read_text()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
     title, first, *rest = report.split("\n## ")
-    assert title == f"# Production run {date.today()}\n" and first.startswith("Kit map\n\n")
+    assert title == f"# Production run {TODAY}\n" and first.startswith("Kit map\n\n")
     assert [section.split("\n", 1)[0] for section in rest] == [
         "Open kit issues by label", "Merges", "Review value", "Check failures", "Worktree cleanup",
-        "Worktree disk usage"]
+        "Worktree disk usage", "Backup"]
     failures = rest[3].split("\n\n", 1)[1].strip()
     if fault:
         assert first == "Kit map\n\nUnavailable.\n"
@@ -255,3 +283,219 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
         assert found[str(project), "Project phases"][1][:2] == ["octo/project", "none set"]
         assert "GitHub cannot be read" in found[str(project), "Who did the work"][1][1]
         assert failures == "None." and TOKEN not in report
+
+
+def fill(hub, *paths):
+    for path in paths:
+        (hub / path).parent.mkdir(parents=True, exist_ok=True)
+        (hub / path).write_text(f"synthetic {path}\n")
+
+
+def files(folder):
+    """Each file and link below folder, with its text or its target."""
+    return {str(path.relative_to(folder)): os.readlink(path) if path.is_symlink() else path.read_text()
+            for path in folder.rglob("*") if path.is_symlink() or path.is_file()}
+
+
+@pytest.fixture
+def run_daily(runner_hubs, monkeypatch):
+    """Run the daily job on a day after TODAY. Return the report's Backup lines and Check failures."""
+    import daily
+    owner, _ = runner_hubs
+    fake_commands(monkeypatch)
+    monkeypatch.chdir(owner)
+
+    def run(after=0):
+        Day.now = TODAY + timedelta(days=after)
+        status = daily.main(["--hub", str(owner)])
+        report = (owner / "notes" / f"daily-{Day.now}.md").read_text()
+        copies, failures = (report.split(f"\n## {title}\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
+                            for title in ("Backup", "Check failures"))
+        assert status == (failures != ["None."])
+        return copies, failures
+    return run
+
+
+def test_backup_holds_only_the_notes_and_review_records_of_each_hub(runner_hubs, run_daily, backup, tmp_path):
+    owner, project = runner_hubs
+    logs = "project-wt/logs"
+    kept = ["CLAUDE.md", "notes/plan.md", "notes/deep/er/we[i]rd *name.md", "notes/.hidden", f"{logs}/reviews/pr4.json",
+            f"{logs}/review-answers.tsv", f"{logs}/review-topics.tsv", f"{logs}/autopilot-1.tsv"]
+    fill(project, *kept, "AGENTS.md", ".claude/settings.json", "project/code.py", "project/notes/n.md",
+         "project-wt/12-branch/hub.toml", "project-wt/12-branch/notes/n.md", f"{logs}/7.log", f"{logs}/autopilot-1.log",
+         f"{logs}/review-grades.tsv", f"{logs}/notes/n.md", "other-wt/logs/autopilot-1.tsv", "worker home/auth.json")
+    fill(owner, "notes/owner.md", "agent-kit-wt/logs/reviews/pr7.json")
+    fill(tmp_path / "outside", "private.txt")
+    for name, target in {"folder": tmp_path / "outside", "file": tmp_path / "outside/private.txt", "gone": "x"}.items():
+        (project / "notes" / name).symlink_to(target)
+    os.mkfifo(project / "notes/fifo")
+    (project / "notes/big").write_bytes(b"x" * 300 * 1024)
+    copies, failures = run_daily()
+    assert failures == ["None."]
+    copy = backup / "current"
+    links = {"notes/folder": str(tmp_path / "outside"), "notes/file": str(tmp_path / "outside/private.txt"),
+             "notes/gone": "x"}
+    assert files(copy / "product hub") == links | {
+        path: (project / path).read_text() for path in ["hub.toml", "notes/big", *kept]}
+    assert files(copy / "production") == {path: (owner / path).read_text() for path in [
+        "hub.toml", "hubs.toml", "notes/owner.md", "agent-kit-wt/logs/reviews/pr7.json"]}
+    assert backup.stat().st_mode & 0o777 == 0o700
+    [line] = copies
+    folder, size, made = line.split(" · ")
+    assert (folder, made) == (f"- {copy}", f"made {TODAY}")
+    assert 300 <= int(size.removesuffix(" KiB")) < 500
+
+
+def test_backup_updates_current_with_only_the_changes(runner_hubs, run_daily, backup):
+    """The copy of a read-only folder takes changes too, and goes when the hub's folder goes."""
+    _, project = runner_hubs
+    fill(project, "notes/same.md", "notes/changed.md", "notes/gone.md", "notes/type/a.md", "notes/locked/a.md",
+         "project-wt/logs/reviews/pr4.json")
+    (project / "notes/locked").chmod(0o555)
+    os.utime(project / "notes/same.md", (10**9, 10**9))
+    backup.mkdir(mode=0o755)
+    run_daily()
+    copy = backup / "current/product hub"
+    same = (copy / "notes/same.md").stat()
+    assert backup.stat().st_mode & 0o777 == 0o700
+    (project / "notes/changed.md").write_text("a longer text than before\n")
+    (project / "notes/gone.md").unlink()
+    (project / "notes/type/a.md").unlink()
+    (project / "notes/type").rmdir()
+    (project / "notes/locked").chmod(0o755)
+    (project / "notes/locked/a.md").unlink()
+    (project / "notes/locked").rmdir()
+    (project / "project-wt/logs").rename(project / "project-wt/moved")
+    (project / "project-wt/logs").symlink_to("moved")
+    fill(project, "notes/type", "notes/new.md")
+    copies, _ = run_daily(6)
+    assert files(copy) == {path: (project / path).read_text() for path in [
+        "hub.toml", "notes/same.md", "notes/changed.md", "notes/type", "notes/new.md"]} | {"project-wt/logs": "moved"}
+    now = (copy / "notes/same.md").stat()
+    assert (now.st_ino, now.st_ctime_ns) == (same.st_ino, same.st_ctime_ns)
+    assert not (copy / "notes/locked").exists()
+    assert [line.split(" · made ")[1] for line in copies] == [str(TODAY)]
+
+
+def test_backup_keeps_two_copies_and_starts_a_new_one_after_seven_days(runner_hubs, run_daily, backup):
+    """The age counts from the day that current was made, so a daily update does not stop the change."""
+    _, project = runner_hubs
+    note = project / "notes/plan.md"
+    fill(project, "notes/locked/a.md")
+    (project / "notes/locked").chmod(0o555)
+    made = {}
+    for after in range(16):
+        note.write_text("x" * (after + 1))
+        copies, failures = run_daily(after)
+        assert failures == ["None."]
+        assert sorted(path.name for path in backup.iterdir()) == ["current", "previous"][:len(copies)]
+        assert (backup / "current/product hub/notes/plan.md").read_text() == note.read_text()
+        made[after] = [(date.fromisoformat(line.split(" · made ")[1]) - TODAY).days for line in copies]
+        if after in (7, 13, 14):
+            assert len((backup / "previous/product hub/notes/plan.md").read_text()) == (7 if after < 14 else 14)
+    (project / "notes/locked").chmod(0o755)
+    assert made == {after: [0] if after < 7 else [7, 0] if after < 14 else [14, 7] for after in range(16)}
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable", "unreadable subfolder", "link", "no hub", "same name"])
+def test_backup_keeps_every_copy_when_notes_cannot_be_read(runner_hubs, run_daily, backup, tmp_path, fault):
+    """The other hub still gets its update, and the first good run after day seven makes the new copy."""
+    owner, project = runner_hubs
+    fill(project, "notes/a/first.md", "notes/z/last.md", "project-wt/logs/reviews/pr4.json")
+    run_daily()
+    run_daily(7)
+    copy, before = backup / "current/product hub", files(backup / "previous")
+    kept = files(copy)
+    fill(owner, "notes/new.md")
+    (project / "project-wt/logs/reviews/pr4.json").unlink()
+    notes, registry = project / "notes", owner / "hubs.toml"
+    text = registry.read_text()
+    if fault == "unreadable":
+        notes.chmod(0)
+    elif fault == "unreadable subfolder":
+        (notes / "a/first.md").unlink()
+        (notes / "z").chmod(0)
+    elif fault == "no hub":
+        project.rename(tmp_path / "moved")
+    elif fault == "same name":
+        fill(tmp_path / "x/product hub", "notes/other.md")
+        registry.write_text("hubs = " + json.dumps([str(owner), str(project), str(tmp_path / "x/product hub")]))
+    else:
+        notes.rename(project / "moved")
+        if fault == "link":
+            notes.symlink_to("moved")
+    copies, failures = run_daily(14)
+    assert files(copy) == kept and files(backup / "previous") == before
+    assert (backup / "current/production/notes/new.md").exists()
+    assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=7)), str(TODAY)]
+    assert any(line.startswith(f"- Backup of {project}: ") for line in failures)
+    if fault == "unreadable":
+        notes.chmod(0o755)
+    elif fault == "unreadable subfolder":
+        (notes / "z").chmod(0o755)
+    elif fault == "no hub":
+        (tmp_path / "moved").rename(project)
+    elif fault == "same name":
+        registry.write_text(text)
+    else:
+        notes.unlink(missing_ok=True)
+        (project / "moved").rename(notes)
+    copies, failures = run_daily(15)
+    assert failures == ["None."]
+    assert [line.split(" · made ")[1] for line in copies] == [str(TODAY + timedelta(days=after)) for after in (15, 7)]
+
+
+def test_backup_keeps_every_copy_when_the_registry_cannot_be_read(runner_hubs, run_daily, backup):
+    owner, _ = runner_hubs
+    run_daily()
+    before = files(backup)
+    (owner / "hubs.toml").write_text("hubs = [")
+    copies, _ = run_daily(8)
+    assert files(backup) == before and [line.split(" · made ")[1] for line in copies] == [str(TODAY)]
+
+
+def test_backup_runs_before_autopilot_and_without_a_pull(runner_hubs, monkeypatch, backup):
+    """A shorter PATH, as in the scheduled job, changes nothing. A second daily job waits until the copy is made."""
+    import daily
+    owner, project = runner_hubs
+    fill(project, "notes/plan.md")
+    fake_commands(monkeypatch)
+    fake_run, order = subprocess.run, []
+    pull = 0
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        if "pull" in args and pull:
+            return subprocess.CompletedProcess(cmd, pull, "", "synthetic pull failure")
+        if Path(args[0]).name == "rsync":
+            with pytest.raises(BlockingIOError):
+                lock = os.open(owner, os.O_RDONLY)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(lock)
+        if Path(args[1]).name == "autopilot.py":
+            order.append((backup / "current/product hub/notes/plan.md").exists())
+        return fake_run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 0 and order == [True]
+    fill(project, "notes/later.md")
+    pull = 1
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert daily.main(["--hub", str(owner)]) == 1 and order == [True]
+    assert (backup / "current/product hub/notes/later.md").exists()
+
+
+def test_a_failed_backup_does_not_stop_the_daily_job(runner_hubs, run_daily, backup):
+    """A file in the place of the backup folder stops every copy. A note that cannot be read stops only its own."""
+    _, project = runner_hubs
+    backup.touch()
+    copies, [failure] = run_daily()
+    assert copies == ["- Unavailable."] and failure.startswith("- Backup: ") and str(backup) in failure
+    backup.unlink()
+    fill(project, "notes/plan.md", "notes/secret.md")
+    (project / "notes/secret.md").chmod(0)
+    copies, [failure] = run_daily()
+    assert len(copies) == 1 and failure.startswith(f"- Backup of {project}: ") and "secret.md" in failure
+    assert (backup / "current/product hub/notes/plan.md").exists() and "synthetic" not in failure
