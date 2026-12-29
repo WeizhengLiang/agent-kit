@@ -1,4 +1,4 @@
-"""Print the small kit map and a hub's open items for the owner's Claude session: design choices and review problems.
+"""Print the writing style, the small kit map and a hub's open items (choices, review problems) for a Claude session.
 
 The hub's UserPromptSubmit hook runs this, and Claude Code adds the output to the context. It reads only local files.
 A problem prints one line and never stops the owner's message: the script ends with status 0 within five seconds.
@@ -10,6 +10,9 @@ from pathlib import Path
 
 SECONDS = 5
 GaveUp = type("GaveUp", (BaseException,), {})  # no handler for an Exception on the way can swallow the time limit
+STYLE = Path(__file__).resolve().parents[1] / "skills/coordinator/references/writing-style.md"
+STYLE_USE = """The kit's writing style, from {}. Use it for your replies and for the files that you write for people.
+The user's own instructions and language come first."""
 MAP = """The small kit map, which code draws. The owner sees it in the status line, so do not repeat it.
 - Name each of its `Problems` in your reply. When they are `none`, or `?` before GitHub's first answer, ask nothing."""
 # The items come last, so nothing in their text can pose as a line of the kit after them.
@@ -48,6 +51,10 @@ def main(argv=None):
     signal.setitimer(signal.ITIMER_REAL, SECONDS)
     total = 0
     try:
+        try:
+            print(STYLE_USE.format(STYLE), "", STYLE.read_text(encoding="utf-8"), sep="\n")
+        except Exception as exc:  # not GaveUp: the timer fires only once
+            print("open_items:", *f"{type(exc).__name__}: {exc}".split())
         hub = parser.parse_args(argv).hub.expanduser().resolve()
         total, items = open_items(hub)
         from kit_map import small_map

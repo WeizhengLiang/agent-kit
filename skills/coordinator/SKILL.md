@@ -5,8 +5,12 @@ user-invocable: false
 ---
 
 Read only the reference file the current step needs. Run its tools yourself.
-Read the shared kit path and ownership from the current hub's `hub.toml`.
+Read the path of the kit checkout and its ownership from the current hub's `hub.toml`.
 In the references, `hub` is the hub folder, `kit` is that kit checkout, `repo` is `OWNER/NAME`, and `checkout` is its local clone.
+
+Use the kit's own words as the [dictionary](references/words.md) (`words.md`) defines them. Explain such a word when a person sees it for the first time.
+Use the [writing style](references/writing-style.md) for replies and for files for people. The user's own instructions and language come first.
+In Claude Code, a hook adds the style to each message. In Codex, read the file at the start of the session.
 
 ## Who does the work
 
@@ -34,5 +38,5 @@ When no worker can run, tell the owner what blocks it. Do not make the change in
 | Land approved work | [Merge tool](references/merge.md) |
 | Run or follow up on an unattended queue | [Autopilot](references/autopilot.md) |
 | Save a milestone or handoff | [Resume note](references/milestone.md) |
-| Coordinate work on the shared kit | [Kit ownership](references/kit-change.md) |
+| Coordinate work on the kit | [Kit ownership](references/kit-change.md) |
 | Set up a new project or adopt an existing hub | [Hub setup](references/new-project.md) |

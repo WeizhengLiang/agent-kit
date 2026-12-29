@@ -23,4 +23,4 @@ python3 "$kit/workers/merge_pr.py" --repo "$repo" --pr "$pr" --check "$check" \
   --expect-head "$head" --rules-if-present "$checkout/rules.toml"
 ```
 
-After a confirmed merge the helper removes the clean worker checkout and local branch. From the project hub, run `python3 "$kit/workers/cleanup_worktrees.py" --hub "$hub"` to clean up earlier closed or merged PRs. Inspect the paths it keeps. Worker logs stay in `<repo>-wt/logs/`.
+After a confirmed merge the helper removes the clean worker checkout and local branch. From the hub, run `python3 "$kit/workers/cleanup_worktrees.py" --hub "$hub"` to clean up earlier closed or merged PRs. Inspect the paths it keeps. Worker logs stay in `<repo>-wt/logs/`.

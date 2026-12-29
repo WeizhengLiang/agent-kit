@@ -11,6 +11,7 @@ You can also coordinate from Codex. Run `codex` in the hub folder and trust the 
 - **Sandbox:** keep the default sandbox. The session can write in the hub, and the sandbox stops writes to other projects.
 - **Commands:** `gh` and the workers cannot run inside the sandbox. The hub's rules let the commands that only read run outside it without a question. Codex asks you before a command that starts workers, merges, cleans up, or creates or edits an issue or a PR. In the kit-owner hub it asks before every kit script, because a session there can edit the scripts.
 - **Other questions:** a rule matches the words of a command as written. No rule applies to a command with a variable such as `$kit` or a redirection such as `>"$log"`. Such a command stays in the sandbox, and Codex asks you when it must run outside. Approve it if you expect the command.
+- **Style and words:** Codex has no hook that adds the kit's [writing style](references/writing-style.md) to each message. The coordinator skill tells the session to read it. The dictionary [`words.md`](references/words.md) explains the kit's own words, such as hub, owner and worker.
 - **Skills:** write `$kit-map` for `/kit-map` and `$kit-help` for `/kit-help`.
 
 A hub from before this support needs its files once. [Adopt it again](references/new-project.md). The hub check warns when one is missing or differs from the kit's version.
@@ -20,18 +21,18 @@ A hub from before this support needs its files once. [Adopt it again](references
 Keep one project runner open in its hub while the owner works. It changes only repositories listed in that hub.
 The [worker launcher](/workers/run_workers.py), [merge command](/workers/merge_pr.py) and [autopilot](/workers/autopilot.py) enforce the current hub's ownership.
 Runners communicate through GitHub issues. A project files shared changes in agent-kit with the [hub label](references/kit-change.md).
-The kit-owner hub runs [production](/workers/daily.py) daily or on demand. It updates the kit and shared setup and reads product hubs for its report.
+The kit-owner hub runs [production](/workers/daily.py) daily or on demand. It updates the kit and shared setup and reads the other hubs for its report.
 [Hub setup](/workers/new_hub.py) maintains the registry and Claude permissions. [Cleanup](/workers/cleanup_worktrees.py) retires finished worktrees in the project runner's hub.
 
 ## Set up a project
 
-Run `uv run python workers/new_hub.py --install-user-skills` once from the shared kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` to install and check a hub. Add `--create-repo` to create and seed a new private repository, or a public one with `--public`. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub, or in the hub folder chosen in `/agent-kit:setup` on a machine without one. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
+Run `uv run python workers/new_hub.py --install-user-skills` once from the kit checkout. In any Claude Code session, use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` to install and check a hub. Add `--create-repo` to create and seed a new private repository, or a public one with `--public`. A supplied folder takes precedence. When you omit it, setup uses the session's start folder if empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub, or in the hub folder chosen in `/agent-kit:setup` on a machine without one. Restart `claude` in the start folder to load the hub skills if setup used it. For a hub elsewhere, start `claude` in that folder. Each hub uses Python 3.11 or later and shares the kit checkout recorded in `hub.toml`.
 
-To adopt or refresh an existing hub, ask the agent to use the shared kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions.
+To adopt or refresh an existing hub, ask the agent to use the kit's [hub setup reference](references/new-project.md). The installer preserves existing hub notes and custom instructions.
 
 ## Kit users
 
-A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keeps the kit at `~/.agent-kit/agent-kit` and the hub registry at `~/.agent-kit/hubs.toml`. That machine has product hubs but no kit-owner hub. The coordinator runs workers, reviews and merges in those hubs as usual, with these limits:
+A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keeps the kit at `~/.agent-kit/agent-kit` and the hub registry at `~/.agent-kit/hubs.toml`. That machine has hubs but no kit-owner hub. The coordinator runs workers, reviews and merges in those hubs as usual, with these limits:
 
 - Kit changes, kit PRs, kit merges and the daily production report belong to the kit owner. The [hub setup](/workers/new_hub.py) and [daily report](/workers/daily.py) refuse the owner-only steps with a message.
 - File a kit request as a plain issue in the kit's repository, without a `from:<hub>` label. The hub check skips that label. Each user hub's `CLAUDE.md` states this rule, so the coordinator reads it in every session.
@@ -45,9 +46,9 @@ A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keep
 | `<repo>/` | Product checkout |
 | `<repo>-wt/` | Worker worktrees and run logs under `logs/` |
 | `.claude/settings.json` | Hub-specific Claude edit restrictions |
-| `.claude/skills/` | Links to the shared kit skills |
+| `.claude/skills/` | Links to the kit skills |
 | `AGENTS.md` | Link to `CLAUDE.md`, which Codex reads under this name |
-| `.agents/skills/` | Links to the shared kit skills for Codex |
+| `.agents/skills/` | Links to the kit skills for Codex |
 | `.codex/rules/agent-kit.rules` | Commands that Codex runs outside its sandbox, and which of them it asks about |
 | `notes/coordinator-resume.md` | Current state, next actions and owner decisions |
 

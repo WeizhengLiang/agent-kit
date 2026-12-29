@@ -14,7 +14,7 @@ The verdict counts only when an independent agent runs the change as a user woul
 4. Run any named real-data check yourself in a local review checkout. Keep personal data in gitignored folders outside worker worktrees.
    Compare measurements with the issue.
 5. Choose one outcome. **Merge** with the merge reference when the evidence meets the done check.
-   **Merge and file a fix issue** for an accepted partial result. Include the measured findings and remaining acceptance criteria.
+   **Merge and file a fix issue** for an accepted partial result. Include the measured findings and the Done check items that remain.
    **Close with findings** when the change fails acceptance or introduces a regression. Leave evidence on the PR.
 6. After a merge, repeat the named real-data check on merged main. Record measurements and file any newly observed failure.
    Edit a worker branch only to resolve a merge conflict. A review finding or fix issue preserves responsibility for other changes.

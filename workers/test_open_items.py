@@ -1,5 +1,5 @@
-"""Print the small map and a hub's open items for the owner's Claude session, from local files only and without ever
-failing."""
+"""Print the writing style, the small map and a hub's open items for the owner's Claude session, from local files only
+and without ever failing."""
 
 import json
 import re
@@ -18,6 +18,13 @@ from test_kit_map import LOOP_ROWS
 from test_review_grade import REPORT, TESTS, cli, logs, opened, sort_into  # noqa: F401 (logs is a fixture)
 
 KIT = Path(__file__).resolve().parents[1]
+STYLE_FILE = KIT / "skills/coordinator/references/writing-style.md"
+STYLE = f"""The kit's writing style, from {STYLE_FILE}. \
+Use it for your replies and for the files that you write for people.
+The user's own instructions and language come first.
+
+{STYLE_FILE.read_text(encoding="utf-8")}
+"""
 MAP = """The small kit map, which code draws. The owner sees it in the status line, so do not repeat it.
 - Name each of its `Problems` in your reply. When they are `none`, or `?` before GitHub's first answer, ask nothing.
 
@@ -52,19 +59,61 @@ def hub(logs, tmp_path, monkeypatch, real_map):  # noqa: F811
     return tmp_path
 
 
-def show(capsys, *args):
-    """What the script prints. It always ends with status 0 and writes nothing to stderr."""
+def show(capsys, *args, style=STYLE):
+    """What the script prints after the writing style, which comes first in each case. The script always ends with
+    status 0 and writes nothing to stderr."""
     capsys.readouterr()
     assert open_items.main([str(arg) for arg in args]) == 0
     out, err = capsys.readouterr()
-    assert err == ""
-    return out
+    assert err == "" and out.startswith(style)
+    return out.removeprefix(style)
 
 
 def other_logs(hub):
     folder = hub / "other-wt/logs"
     folder.mkdir(parents=True)
     return folder
+
+
+def test_the_style_comes_first_and_names_the_dictionary_beside_it(hub, capsys):
+    """Issue #201: the text is only in its file, so this test does not repeat it."""
+    out = show(capsys, "--hub", hub, style="")
+    assert out == STYLE + MAP
+    line = STYLE.splitlines()[-2]
+    assert "`words.md`, in the same folder" in line and "for the first time" in line
+    assert (STYLE_FILE.parent / "words.md").is_file()
+
+
+def no_style(path):
+    pass
+
+
+def style_in_another_encoding(path):
+    path.write_bytes(b"\xff\xfe")
+
+
+@pytest.mark.parametrize(("spoil", "problem"), [
+    (no_style, "FileNotFoundError"), (Path.mkdir, "IsADirectoryError"),
+    (style_in_another_encoding, "UnicodeDecodeError"),
+], ids=["missing", "folder", "encoding"])
+def test_without_the_style_one_line_names_the_problem_and_the_rest_stays(hub, logs, capsys, monkeypatch,  # noqa: F811
+                                                                         spoil, problem):
+    opened(logs, 20, "## Choices\n\n1. Dots.\n")
+    monkeypatch.setattr(open_items, "STYLE", hub / "style.md")
+    spoil(hub / "style.md")
+    line, rest = show(capsys, "--hub", hub, style="").split("\n", 1)
+    assert line.startswith(f"open_items: {problem}: ")
+    assert rest == MAP + HEAD.format(1) + "\nocto/project\npr20#c1\tDots.\n"
+
+
+def test_the_time_limit_covers_the_style(hub, capsys, monkeypatch):
+    """The timer fires only once, so the handler for an unreadable style must not take the time limit for its own."""
+    class Slow(type(hub)):
+        def read_text(self, **kw):
+            time.sleep(30)
+    monkeypatch.setattr(open_items, "STYLE", Slow(hub / "style.md"))
+    monkeypatch.setattr(open_items, "SECONDS", 0.2)
+    assert show(capsys, "--hub", hub, style="") == "open_items: GaveUp: no result after 0.2 seconds\n"
 
 
 def test_prints_the_items_of_each_repo_under_its_name_after_the_instruction(hub, logs, capsys):  # noqa: F811
@@ -233,4 +282,4 @@ def test_a_script_without_its_modules_still_ends_with_status_0(tmp_path):
     script = Path(shutil.copy(KIT / "workers/open_items.py", tmp_path))
     result = subprocess.run([sys.executable, str(script), "--hub", str(tmp_path)], capture_output=True, text=True)
     assert (result.returncode, result.stderr) == (0, "")
-    assert re.fullmatch(r"open_items: ModuleNotFoundError: .+\n", result.stdout)
+    assert re.fullmatch(r"open_items: FileNotFoundError: .+\nopen_items: ModuleNotFoundError: .+\n", result.stdout)
