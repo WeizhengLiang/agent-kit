@@ -1,0 +1,40 @@
+title = "Worker launch: keep the files that a worker's report lists"
+expect = "changes"
+checks = ["L3"]
+issue = """
+### Goal
+
+A worker can make a file that does not belong in the PR, such as a screenshot. It is gone when the worktree is removed.
+
+### Done check
+
+1. When the worker's report has a section `## Files` with one file for each list item, the launcher copies each file that exists from the worktree to `logs/<issue>-files/`.
+2. The PR body names the copied files.
+3. Without the section, or when no file exists, the launch works as before.
+4. Tests show items 1 and 3. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- The report is in `logs/<issue>.result.md`. The launcher already adds it to the PR body.
+- A list item looks like this: - `out/page.png`: the page after the change.
+
+### Limits
+
+This issue changes behavior on purpose, and the Done check names each change. So lens check L5 applies only to behavior that the Done check does not name.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/run_workers.py, workers/test_run_workers.py
+
+### Blocked by
+
+none
+"""

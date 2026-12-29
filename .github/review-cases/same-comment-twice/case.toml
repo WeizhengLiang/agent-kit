@@ -1,0 +1,39 @@
+title = "Reviews: keep a comment once when it is in both lists"
+expect = "changes"
+checks = ["L2"]
+issue = """
+### Goal
+
+A reviewer sometimes gives the same text as a finding and as a note. The PR and the log then show it twice.
+
+### Done check
+
+1. With a lens, a text that is in `findings` and in `notes` is kept once.
+2. The other findings and notes stay as they are.
+3. Tests show items 1 and 2 for both reviewers. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- `apply_lens()` in `workers/autopilot_review.py` checks both lists after each review with a lens.
+- The two texts are equal, word for word, in the cases that the owner saw.
+
+### Limits
+
+This issue changes behavior on purpose, and the Done check names each change. So lens check L5 applies only to behavior that the Done check does not name.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/autopilot_review.py, workers/test_autopilot_review.py
+
+### Blocked by
+
+none
+"""
