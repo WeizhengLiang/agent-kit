@@ -55,6 +55,7 @@ from issue_check import WORKER_COMMANDS
 from new_hub import (ERRORS, KIT, LIST_LIMIT, current_hub, detail, read_hub, registered_hubs, repo_name,
                      worktree_root, write_changed)
 from open_items import open_items
+import review_grade
 from run_workers import ENGINES
 import setup_claude_home
 import setup_codex_home
@@ -219,7 +220,7 @@ def work_item(folder):
 
 def running(repos, launches=True):
     """What runs for these repos, given with their hubs: the items that each step works on, with None for an unknown
-    step, and the options of each repo's autopilot."""
+    step, and the options of each repo's autopilot. Without launches, Build has only the issues whose worker runs."""
     scripts, worktrees = kit_processes()
     now, autopilots = defaultdict(list), {}
 
@@ -242,7 +243,8 @@ def running(repos, launches=True):
                 if folder.parent == root / "logs":
                     coordinators.add(parent)
                     step, name = work_item(folder)
-                    add(step, repo, name)
+                    if launches or step != "Build":  # the launch can wait for a run slot
+                        add(step, repo, name)
             elif script == "run_workers" and launches and target.search(args) and not preview:
                 # The other numbers are the values of options.
                 numbers = re.findall(r"(?<!\S)(?<!--pstack )(?<!--base )\d+(?!\S)", target.sub("", args))
@@ -428,8 +430,15 @@ def stored_facts(hub, repo, refresh):
 def idle(hub, repos):
     """The steps that last ran more than 30 days ago. A step without a record, as in a new hub, is not idle."""
     logs = chain.from_iterable(facts_file(hub, repo).parent.glob("autopilot-*.tsv") for repo in repos)
-    runs = [(RUNS[action], datetime.fromisoformat(at).timestamp()) for log in logs for at, action in re.findall(
-        rf"(?m)^(\S+)\t[^\t\n]*\t({'|'.join(RUNS)})\t", log.read_text(encoding="utf-8"))]
+    # After a review, the merge step writes a "merge" row only if it merges. The stored approval shows that it began. If
+    # the verdict could not be stored, the step's "wait" row still does.
+    row = re.compile(rf"(?m)^(\S+)\t[^\t\n]*\t(?:({'|'.join(RUNS)})\t|wait\t[^\t\n]* to pass on the PR head)")
+    runs = [(RUNS[action or "merge"], datetime.fromisoformat(at).timestamp()) for log in logs
+            for at, action in row.findall(log.read_text(encoding="utf-8"))]
+    for folder in filter(Path.is_dir, (facts_file(hub, repo).parent for repo in repos)):  # else no worker ran yet
+        with review_grade.walk(folder) as at:
+            runs += [("Merge", review["reviewed_at"].timestamp()) for review in review_grade.verdicts(at).values()
+                     if review.get("verdict") == "approve"]
     runs += [("Report", path.stat().st_mtime) for path in (KIT.parent / "notes").glob("daily-????-??-??.md")]
     return [f"{step} idle" for step, last in dict(sorted(runs)).items() if time() - last > IDLE_S]
 
@@ -437,7 +446,7 @@ def idle(hub, repos):
 def small_map(hub, refresh=True):
     """The rows of the small map: names, numbers and times only. An item of an unknown step is only on the full map."""
     repos = hub_repos(hub)
-    now, _ = running(dict.fromkeys(repos, hub), launches=False)  # a launch also names issues whose worker ended
+    now, _ = running(dict.fromkeys(repos, hub), launches=False)  # a launch's worker can wait or have ended
     facts = {repo: found for repo in repos if (found := stored_facts(hub, repo, refresh))}
     items = {step: re.findall(r"(\S+) (?:issue|PR) #(\d+)", "\n".join(now[step])) for step in LOOP}
     items["Check"] = [(repo, n) for repo, found in facts.items() for n in map(str, found["checking"])

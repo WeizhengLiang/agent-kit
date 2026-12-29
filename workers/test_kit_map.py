@@ -12,12 +12,18 @@ import sys
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from pathlib import Path
 
 import pytest
 
+import autopilot_job
+import autopilot_merge
+import autopilot_review
 import kit_map
+import merge_pr
+import review_grade
 from stack_check import CODE_SUFFIXES  # kit_map.py puts checks/ on the path
 from test_review_grade import deadline  # noqa: F401 (a fixture)
 
@@ -812,8 +818,8 @@ def build(repo, issue):
 
 
 def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
-    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"), work_item(kit, quiet / "api", "pr#7", "merge"),
-              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"),
+    tools.run(work_item(kit, quiet / "api", "pr#7", "merge"),
+              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"), build(quiet / "site", 10),
               build(quiet / "api", 4), build(quiet / "api", 123456))
     steps, names, numbers, last = tail(kit, quiet)
     assert last == QUIET
@@ -829,8 +835,24 @@ def test_waiting_counts_the_approved_issues_that_nothing_works_on(kit, tools, qu
     store(quiet / "site", waiting=[10, 11, 12])
     store(quiet / "api", waiting=[10])
     assert tail(kit, quiet)[-1] == "Waiting 4 · For you 0 · Problems none"
-    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"))  # the api's issue of that number still waits
+    tools.run(build(quiet / "site", 10))  # the api's issue of that number still waits
     assert tail(kit, quiet)[-1] == "Waiting 3 · For you 0 · Problems none"
+
+
+def test_an_autopilot_launch_waits_until_its_worker_runs(kit, tools, quiet):
+    """Issue #194: with three launches and two Claude slots, the third launch only waits for a slot."""
+    store(quiet / "site", waiting=[10, 11, 12])
+    tools.run(*(work_item(kit, quiet / "site", f"issue#{n}", "launch", "started", name=f"n{n}") for n in (10, 11, 12)))
+    launches = {"Build": "octo/site issue #10, octo/site issue #11, octo/site issue #12"}
+    assert tail(kit, quiet) == [*LOOP_ROWS, "Waiting 3 · For you 0 · Problems none"]
+    assert now(kit, cwd=quiet) == launches
+    tools.run(build(quiet / "site", 10), build(quiet / "site", 11))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11"] and last == "Waiting 1 · For you 0 · Problems none"
+    assert now(kit, cwd=quiet) == launches  # the full map names each launch once, also the one that waits
+    tools.run(build(quiet / "site", 12))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11", "#12"] and last == QUIET
 
 
 def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, quiet):
@@ -887,6 +909,84 @@ def test_a_step_without_a_run_for_30_days_is_a_problem(kit, tools, quiet, action
     log("2026-01-01", "site", days=30, hours=1)
     assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {step} idle"
     log("2026-01-02", "api", days=29, hours=23)  # the hub's newest run counts, in any repo
+    assert tail(kit, quiet)[-1] == QUIET
+
+
+def merged_long_ago(repo):
+    """The log of a run whose last merge is older than 30 days."""
+    log = logs_of(repo) / "autopilot-2026-01-01.tsv"
+    log.write_text(f"{ago(days=31)}\tpr#90\tmerge\tapproved 1a2b3c, merged 1a2b3c\tevidence\n")
+    return log
+
+
+@pytest.mark.parametrize(("row", "is_run"), [
+    ("wait\tup to 900 s for ci to pass on the PR head and a clean merge state", True),
+    ("merge\tkept approval of 1a2b3c; head checks passed", True),
+    ("wait\tworker active or at capacity", False),
+    ("wait\twaiting for all head checks to end and ci to succeed, merge state BLOCKED", False),
+    ("skip\tbranch moved before checkout", False),
+    ("failure\tCommand '['git', 'fetch', '--quiet', 'origin']' timed out after 60 seconds", False)])
+def test_a_row_of_a_merge_step_that_did_not_merge_is_a_run_of_merge(kit, tools, quiet, row, is_run):
+    """Issue #194: a merge step after a review writes a merge row only when the merge succeeds."""
+    log = merged_long_ago(quiet / "site")
+    before = log.read_text()
+    for days, is_idle in ((29, not is_run), (31, True)):
+        log.write_text(f"{before}{ago(days=days)}\tpr#91\t{row}\tevidence\n")
+        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {'Merge idle' if is_idle else 'none'}"
+
+
+@pytest.mark.parametrize(("verdict", "is_run"), [("approve", True), ("changes", False), (None, False)])
+def test_an_approval_is_a_run_of_merge(kit, tools, quiet, monkeypatch, verdict, is_run):
+    """Review of PR #195: the merge step starts right after an approval, whatever row it writes first."""
+    logs = merged_long_ago(quiet / "site").parent
+    for days, is_idle in ((31, True), (29, not is_run)):
+        monkeypatch.setattr(review_grade, "stamp", partial(ago, days=days))
+        kept = review_grade.reserve(logs, 91, "c" * 40)  # it stays empty after a review without a valid verdict
+        if verdict:
+            review_grade.store(kept, {"verdict": verdict, "findings": [], "notes": []})
+        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {'Merge idle' if is_idle else 'none'}"
+
+
+@pytest.mark.parametrize(("fault", "end"), [
+    ("ls-tree", ["failure"]), ("update-branch", ["failure"]), ("ls-remote", ["skip"]),  # each runs out of time
+    ("conflict", ["skip"]),
+    ("full disk", ["updated", "wait", "skip"])])  # without a stored verdict, the wait row still shows the merge step
+def test_a_merge_step_that_fails_after_a_review_is_a_run_of_merge(kit, tools, quiet, tmp_path, monkeypatch, fault, end):
+    """Review of PR #195: the real job writes the rows and the verdict here. Only its commands and its review are
+    fake."""
+    log = merged_long_ago(quiet / "site")
+
+    def run(command, **_):
+        if fault in command:
+            raise subprocess.TimeoutExpired(command, 60)
+        return subprocess.CompletedProcess(command, int(fault == "conflict"), f"{'d' * 40}\trefs/heads/main", "")
+
+    def fails(error):
+        def fail(*_, **__):
+            raise error
+        return fail
+
+    monkeypatch.setattr(autopilot_job, "run", run)
+    monkeypatch.setattr(autopilot_merge, "run", run)
+    monkeypatch.setattr(merge_pr, "merge_pr", fails(merge_pr.CheckFailed("ci failed")))
+    monkeypatch.setattr(autopilot_review, "main_lens", lambda *_: None)
+    monkeypatch.setattr(autopilot_review, "run_review",
+                        lambda *_, **__: {"verdict": "approve", "findings": [], "notes": []})
+    monkeypatch.setattr(autopilot_job.Job, "live", lambda job, **_: (job.issue, job.pr))
+    monkeypatch.setattr(autopilot_job.Job, "checkout", lambda *_: None)
+    if fault == "full disk":
+        monkeypatch.setattr(review_grade, "reserve", fails(OSError("No space left on device")))
+    url = "https://github.com/octo/site"
+    job = autopilot_job.Job(
+        str(quiet / "site"), "octo/site", url, "codex", str(log), {"number": 10, "url": f"{url}/issues/10"}, "review",
+        {"number": 91, "url": f"{url}/pull/91", "headRefOid": "c" * 40, "mergeable": "CONFLICTING"}, engine="claude",
+        required_check="ci", main="d" * 40)
+    job.record("review", "head checks passed")  # as the queue does
+    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 0 · Problems Merge idle"
+    recorded = len(log.read_text().splitlines())
+    (tmp_path / "scratch").mkdir()
+    autopilot_job.worker(job, tmp_path / "scratch")
+    assert [row.split("\t")[2] for row in log.read_text().splitlines()[recorded:]] == end
     assert tail(kit, quiet)[-1] == QUIET
 
 

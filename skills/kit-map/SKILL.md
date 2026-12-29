@@ -20,9 +20,9 @@ Reply with the command's Markdown output, unchanged and complete, with the diagr
 
 The status line of a hub's Claude session always shows a small map. Code draws it with `python3 "$kit/workers/kit_map.py" --tail --hub "$hub"`. Do not draw it yourself.
 
-- The numbers under `Build` are the issues whose worker runs now. An issue whose worker ended without a PR counts as `Waiting` again.
+- The numbers under `Build` are the issues whose worker runs now. An issue whose launch waits for a run slot, or whose worker ended without a PR, counts as `Waiting`.
 - The numbers under `Check` are the open PRs whose checks still ran when the map last read GitHub, at most about ten minutes ago in an open session.
 - `Waiting` counts the approved issues that no worker and no open PR works on.
 - `For you` counts the open choices and topics, and the open issues and PRs with `needs-owner`.
-- `Problems` names a failed required check on `main`, each `needs-owner`, and each step that last ran more than 30 days ago (`idle`).
+- `Problems` names a failed required check on `main`, each `needs-owner`, and each step that last ran more than 30 days ago (`idle`). A merge step that failed or still waits also counts as a run.
 - A `?` means that the numbers from GitHub are not there yet. `GitHub at <time>` means that they are older than one hour.
