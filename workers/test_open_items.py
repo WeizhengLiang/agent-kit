@@ -21,8 +21,8 @@ KIT = Path(__file__).resolve().parents[1]
 MAP = """The small kit map, which code draws. The owner sees it in the status line, so do not repeat it.
 - Name each of its `Problems` in your reply. When they are `none`, or `?` before GitHub's first answer, ask nothing.
 
+Kit map · Waiting 1 · For you 2 · Problems none
 Plan → Build
-Waiting 1 · For you 2 · Problems none
 """
 FIVE = "## Choices\n" + "".join(f"{n}. Choice {n}\n" for n in range(1, 6))
 HEAD = """
@@ -126,20 +126,23 @@ def test_reads_only(hub, logs, capsys, monkeypatch, real_map):  # noqa: F811
     opened(logs, 20, REPORT)
     before = files()
     shown = show(capsys, "--hub", hub)
-    assert "octo/project" in shown and "\nWaiting 0? · For you 2? · Problems ?\n" in shown
+    assert "octo/project" in shown and "\nKit map · Waiting 0? · For you 2? · Problems ?\nPlan " in shown
     assert files() == before
 
 
 @pytest.mark.parametrize("columns", [None, "130", "84", "24"])
-def test_the_map_keeps_the_script_names_at_every_width(hub, capsys, monkeypatch, real_map, columns):
-    """Issue #196: Claude reads this map, so the width of the owner's terminal does not count."""
+def test_the_map_is_whole_and_plain_text_at_every_width(hub, capsys, monkeypatch, real_map, columns):
+    """Issue #196: Claude reads this map, so the width of the owner's terminal does not count. Issue #205: the code that
+    keeps the spaces of a row is only for the status line."""
     monkeypatch.setattr(kit_map, "small_map", real_map)
-    monkeypatch.setattr(kit_map, "running", lambda repos, **kw: (dict.fromkeys(kit_map.LOOP, ()), {}))
+    monkeypatch.setattr(kit_map, "running",
+                        lambda repos, **kw: (dict.fromkeys(kit_map.LOOP, ()) | {"Build": ["octo/other issue #10"]}, {}))
     monkeypatch.setattr(kit_map, "KIT", hub / "agent-kit")  # the real kit can have old daily reports beside it
     monkeypatch.delenv("COLUMNS", raising=False)
     if columns:
         monkeypatch.setenv("COLUMNS", columns)
-    assert show(capsys, "--hub", hub).splitlines()[-3:] == [*LOOP_ROWS, "Waiting 0? · For you 0? · Problems ?"]
+    assert show(capsys, "--hub", hub).splitlines()[-4:] == [
+        "Kit map · Waiting 0? · For you 0? · Problems ?", *LOOP_ROWS, " " * LOOP_ROWS[0].index("Build") + "#10"]
 
 
 def test_the_items_stay_when_the_map_fails_or_hangs(hub, logs, capsys, monkeypatch):  # noqa: F811

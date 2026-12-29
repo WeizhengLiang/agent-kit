@@ -465,8 +465,8 @@ def small_map(hub, refresh=True, narrow=False):
                 *[f"needs-owner {' '.join(paused)}"] * bool(paused), *idle(hub, repos)]
     read_at = min((found["read_at"] for found in facts.values()), default=time())
     old = f" · GitHub at {datetime.fromtimestamp(read_at):%m-%d %H:%M}" * (time() - read_at > OLD_S)
-    return [*filter(None, rows), f"Waiting {waiting}{unread} · For you {open_items(hub)[0] + len(paused)}{unread}{old}"
-                                 f" · Problems {', '.join(problems) or unread or 'none'}"]
+    return [f"Kit map · Waiting {waiting}{unread} · For you {open_items(hub)[0] + len(paused)}{unread}{old}"
+            f" · Problems {', '.join(problems) or unread or 'none'}", *filter(None, rows)]
 
 
 def main(argv=None):
@@ -480,7 +480,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.refresh or args.tail:
         hub = args.hub.expanduser().resolve() if args.hub else current_hub() or Path.cwd()
-        store_facts(hub, args.refresh) if args.refresh else print(*map(fit, small_map(hub, narrow=True)), sep="\n")
+        if args.refresh:
+            store_facts(hub, args.refresh)
+            return 0
+        rows = map(fit, small_map(hub, narrow=True))
+        if args.status_line:  # Claude Code removes the spaces at the start of a row, but not after a reset code
+            rows = ["\x1b[0m" * row.startswith(" ") + row for row in rows if row.strip()]
+        print(*rows, sep="\n")
         return 0
     try:
         stack = load_stack()

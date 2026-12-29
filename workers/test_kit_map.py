@@ -757,7 +757,8 @@ def test_the_issue_guide_allows_the_table_for_a_new_script():
 LOOP_ROWS = [
     "Plan        → Build       → Check        → Review           → Fix           → Merge    → Report",
     "issue_check   run_workers   autopilot_ci   autopilot_review   autopilot_fix   merge_pr   daily"]
-QUIET = "Waiting 0 · For you 0 · Problems none"
+QUIET = "Kit map · Waiting 0 · For you 0 · Problems none"
+MERGE_IDLE = "Kit map · Waiting 0 · For you 0 · Problems Merge idle"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -805,10 +806,10 @@ def quiet(product):
 
 
 def test_the_small_map_shows_the_loop_and_its_main_scripts(kit, tools, quiet):
-    assert tail(kit, quiet) == [*LOOP_ROWS, QUIET]
+    assert tail(kit, quiet) == [QUIET, *LOOP_ROWS]
     assert [name.strip() for name in LOOP_ROWS[0].split("→")] == STEPS
     assert LOOP_ROWS[1].split() == [kit_map.PLACES[step][0].removesuffix(".py") for step in STEPS]
-    assert run_map(kit, "--tail", cwd=quiet).stdout.splitlines() == [*LOOP_ROWS, QUIET]  # the current hub
+    assert run_map(kit, "--tail", cwd=quiet).stdout.splitlines() == [QUIET, *LOOP_ROWS]  # the current hub
     assert tools.calls() == []
 
 
@@ -821,8 +822,8 @@ def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
     tools.run(work_item(kit, quiet / "api", "pr#7", "merge"),
               work_item(kit, quiet / "site", "pr#90", "review", name="ef45"), build(quiet / "site", 10),
               build(quiet / "api", 4), build(quiet / "api", 123456))
-    steps, names, numbers, last = tail(kit, quiet)
-    assert last == QUIET
+    first, steps, names, numbers = tail(kit, quiet)
+    assert first == QUIET
     # The numbers are wider than their step here, so the column grows.
     assert steps.index("Check") - steps.index("Build") == len("#10 #4 #123456") + 3
     for step, shown in (("Build", "#10 #4 #123456"), ("Review", "#90"), ("Merge", "#7")):
@@ -834,9 +835,9 @@ def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
 def test_waiting_counts_the_approved_issues_that_nothing_works_on(kit, tools, quiet):
     store(quiet / "site", waiting=[10, 11, 12])
     store(quiet / "api", waiting=[10])
-    assert tail(kit, quiet)[-1] == "Waiting 4 · For you 0 · Problems none"
+    assert tail(kit, quiet)[0] == "Kit map · Waiting 4 · For you 0 · Problems none"
     tools.run(build(quiet / "site", 10))  # the api's issue of that number still waits
-    assert tail(kit, quiet)[-1] == "Waiting 3 · For you 0 · Problems none"
+    assert tail(kit, quiet)[0] == "Kit map · Waiting 3 · For you 0 · Problems none"
 
 
 def test_an_autopilot_launch_waits_until_its_worker_runs(kit, tools, quiet):
@@ -844,15 +845,15 @@ def test_an_autopilot_launch_waits_until_its_worker_runs(kit, tools, quiet):
     store(quiet / "site", waiting=[10, 11, 12])
     tools.run(*(work_item(kit, quiet / "site", f"issue#{n}", "launch", "started", name=f"n{n}") for n in (10, 11, 12)))
     launches = {"Build": "octo/site issue #10, octo/site issue #11, octo/site issue #12"}
-    assert tail(kit, quiet) == [*LOOP_ROWS, "Waiting 3 · For you 0 · Problems none"]
+    assert tail(kit, quiet) == ["Kit map · Waiting 3 · For you 0 · Problems none", *LOOP_ROWS]
     assert now(kit, cwd=quiet) == launches
     tools.run(build(quiet / "site", 10), build(quiet / "site", 11))
-    *_, numbers, last = tail(kit, quiet)
-    assert numbers.split() == ["#10", "#11"] and last == "Waiting 1 · For you 0 · Problems none"
+    first, *_, numbers = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11"] and first == "Kit map · Waiting 1 · For you 0 · Problems none"
     assert now(kit, cwd=quiet) == launches  # the full map names each launch once, also the one that waits
     tools.run(build(quiet / "site", 12))
-    *_, numbers, last = tail(kit, quiet)
-    assert numbers.split() == ["#10", "#11", "#12"] and last == QUIET
+    first, *_, numbers = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11", "#12"] and first == QUIET
 
 
 def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, quiet):
@@ -860,12 +861,12 @@ def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, q
     store(quiet / "api", waiting=[4, 5])
     launcher = python(kit / "workers/run_workers.py", "--repo", quiet / "api", "4", "5")
     tools.run(launcher, build(quiet / "api", 4), build(quiet / "api", 5))
-    *_, numbers, last = tail(kit, quiet)
-    assert numbers.split() == ["#4", "#5"] and last == QUIET
+    first, *_, numbers = tail(kit, quiet)
+    assert numbers.split() == ["#4", "#5"] and first == QUIET
     tools.listed.pop()
     tools.run()
-    *_, numbers, last = tail(kit, quiet)
-    assert numbers.split() == ["#4"] and last == "Waiting 1 · For you 0 · Problems none"
+    first, *_, numbers = tail(kit, quiet)
+    assert numbers.split() == ["#4"] and first == "Kit map · Waiting 1 · For you 0 · Problems none"
     assert now(kit, cwd=quiet) == {"Build": "octo/api issue #4, octo/api issue #5"}  # the full map names the launch
 
 
@@ -873,11 +874,11 @@ def test_the_prs_whose_checks_run_stand_under_check(kit, tools, quiet):
     """Review of PR #193: GitHub runs the checks, so no process shows them."""
     store(quiet / "site", checking=[31, 90])
     store(quiet / "api", checking=[90])
-    steps, _, numbers, last = tail(kit, quiet)
-    assert numbers[steps.index("Check"):].split() == ["#31", "#90", "#90"] and last == QUIET
+    first, steps, _, numbers = tail(kit, quiet)
+    assert numbers[steps.index("Check"):].split() == ["#31", "#90", "#90"] and first == QUIET
     # A review starts only after the checks end, so the stored number of the site's PR is old. A merge waits for them.
     tools.run(work_item(kit, quiet / "site", "pr#90", "review"), work_item(kit, quiet / "site", "pr#31", "merge", name="m"))
-    steps, _, numbers, _ = tail(kit, quiet)
+    _, steps, _, numbers = tail(kit, quiet)
     shown = [numbers[steps.index(a):steps.index(b)].split() for a, b in (("Check", "Review"), ("Review", "Fix"))]
     assert shown == [["#31", "#90"], ["#90"]] and numbers[steps.index("Merge"):].split() == ["#31"]
 
@@ -887,17 +888,17 @@ def test_for_you_adds_the_open_items_and_needs_owner(kit, tools, quiet):
     (logs / "autopilot-2026-12-27.tsv").write_text(
         f"{ago(hours=1)}\tissue#10\topened\t#10: https://github.com/octo/site/pull/20\t{logs}/10.log\n")
     (logs / "10.result.md").write_text(f"## Choices\n\n1. {TOKEN}\n2. Dots.\n")
-    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 2 · Problems none"
+    assert tail(kit, quiet)[0] == "Kit map · Waiting 0 · For you 2 · Problems none"
     store(quiet / "site", needs_owner=[8, 20])
     store(quiet / "api", needs_owner=[5])
     shown = tail(kit, quiet)
-    assert shown[-1] == "Waiting 0 · For you 5 · Problems needs-owner #8 #20 #5"
+    assert shown[0] == "Kit map · Waiting 0 · For you 5 · Problems needs-owner #8 #20 #5"
     assert TOKEN not in "".join(shown)
 
 
 def test_a_failed_main_is_a_problem(kit, tools, quiet):
     store(quiet / "api", main_failed=True, needs_owner=[5])
-    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 1 · Problems main check failed, needs-owner #5"
+    assert tail(kit, quiet)[0] == "Kit map · Waiting 0 · For you 1 · Problems main check failed, needs-owner #5"
 
 
 @pytest.mark.parametrize(("action", "step"), [("launch", "Build"), ("review", "Review"), ("merge", "Merge")])
@@ -907,9 +908,9 @@ def test_a_step_without_a_run_for_30_days_is_a_problem(kit, tools, quiet, action
             f"{ago(**time)}\titem#1\t{action}\treason\tevidence\n"
             f"{ago(minutes=1)}\titem#1\tskip\t{action}\tevidence\n")  # not a run of the step
     log("2026-01-01", "site", days=30, hours=1)
-    assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {step} idle"
+    assert tail(kit, quiet)[0] == f"Kit map · Waiting 0 · For you 0 · Problems {step} idle"
     log("2026-01-02", "api", days=29, hours=23)  # the hub's newest run counts, in any repo
-    assert tail(kit, quiet)[-1] == QUIET
+    assert tail(kit, quiet)[0] == QUIET
 
 
 def merged_long_ago(repo):
@@ -932,7 +933,7 @@ def test_a_row_of_a_merge_step_that_did_not_merge_is_a_run_of_merge(kit, tools, 
     before = log.read_text()
     for days, is_idle in ((29, not is_run), (31, True)):
         log.write_text(f"{before}{ago(days=days)}\tpr#91\t{row}\tevidence\n")
-        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {'Merge idle' if is_idle else 'none'}"
+        assert tail(kit, quiet)[0] == (MERGE_IDLE if is_idle else QUIET)
 
 
 @pytest.mark.parametrize(("verdict", "is_run"), [("approve", True), ("changes", False), (None, False)])
@@ -944,7 +945,7 @@ def test_an_approval_is_a_run_of_merge(kit, tools, quiet, monkeypatch, verdict, 
         kept = review_grade.reserve(logs, 91, "c" * 40)  # it stays empty after a review without a valid verdict
         if verdict:
             review_grade.store(kept, {"verdict": verdict, "findings": [], "notes": []})
-        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {'Merge idle' if is_idle else 'none'}"
+        assert tail(kit, quiet)[0] == (MERGE_IDLE if is_idle else QUIET)
 
 
 @pytest.mark.parametrize(("fault", "end"), [
@@ -982,24 +983,24 @@ def test_a_merge_step_that_fails_after_a_review_is_a_run_of_merge(kit, tools, qu
         {"number": 91, "url": f"{url}/pull/91", "headRefOid": "c" * 40, "mergeable": "CONFLICTING"}, engine="claude",
         required_check="ci", main="d" * 40)
     job.record("review", "head checks passed")  # as the queue does
-    assert tail(kit, quiet)[-1] == "Waiting 0 · For you 0 · Problems Merge idle"
+    assert tail(kit, quiet)[0] == MERGE_IDLE
     recorded = len(log.read_text().splitlines())
     (tmp_path / "scratch").mkdir()
     autopilot_job.worker(job, tmp_path / "scratch")
     assert [row.split("\t")[2] for row in log.read_text().splitlines()[recorded:]] == end
-    assert tail(kit, quiet)[-1] == QUIET
+    assert tail(kit, quiet)[0] == QUIET
 
 
 def test_an_old_daily_report_of_the_owner_hub_is_a_problem(kit, tools, quiet):
     notes = kit.parent / "notes"
     notes.mkdir()
     (notes / "daily-owner.md").touch()  # no report
-    assert tail(kit, quiet)[-1] == QUIET
+    assert tail(kit, quiet)[0] == QUIET
     for hours, problems in ((1, "Report idle"), (-1, "none")):
         report = notes / f"daily-{date.today() - timedelta(days=30, hours=hours)}.md"
         report.touch()
         os.utime(report, (time.time() - 30 * 86400 - 3600 * hours,) * 2)
-        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {problems}"
+        assert tail(kit, quiet)[0] == f"Kit map · Waiting 0 · For you 0 · Problems {problems}"
 
 
 def test_the_small_map_has_at_most_six_rows_with_everything_in_it(kit, tools, quiet):
@@ -1071,7 +1072,7 @@ def site(kit, tools):
 
 def test_the_small_map_starts_one_refresh_and_does_not_wait_for_it(kit, tools, site, deadline):  # noqa: F811
     (tools.folder / "wait").touch()  # GitHub does not answer yet
-    unread = [*LOOP_ROWS, "Waiting 0? · For you 0? · Problems ?"]
+    unread = ["Kit map · Waiting 0? · For you 0? · Problems ?", *LOOP_ROWS]
     assert tail(kit, site) == tail(kit, site) == unread
     sessions = [subprocess.Popen([sys.executable, str(kit / "workers/kit_map.py"), "--tail", "--hub", str(site)],
                                  stdout=subprocess.PIPE, text=True) for _ in range(4)]
@@ -1079,8 +1080,8 @@ def test_the_small_map_starts_one_refresh_and_does_not_wait_for_it(kit, tools, s
     (tools.folder / "wait").unlink()
     wait_for_refresh(site / "site")
     assert len(tools.calls()) == 3 and len({tuple(call) for call in tools.calls()}) == 3
-    assert tail(kit, site)[-2:] == [" " * LOOP_ROWS[0].index("Check") + "#31 #32 #33",
-                                    "Waiting 2 · For you 2 · Problems main check failed, needs-owner #2 #30"]
+    assert tail(kit, site) == ["Kit map · Waiting 2 · For you 2 · Problems main check failed, needs-owner #2 #30",
+                               *LOOP_ROWS, " " * LOOP_ROWS[0].index("Check") + "#31 #32 #33"]
     assert len(tools.calls()) == 3  # fresh facts
 
 
@@ -1100,24 +1101,25 @@ def test_only_the_required_check_of_main_counts(kit, tools, site, runs, is_faile
         dict(zip(("name", "status", "conclusion"), run))]} for run in runs]}})
     tail(kit, site)
     wait_for_refresh(site / "site")
-    assert tail(kit, site)[-1].endswith("Problems main check failed" if is_failed else "Problems none")
+    assert tail(kit, site)[0].endswith("Problems main check failed" if is_failed else "Problems none")
 
 
 def test_facts_older_than_ten_minutes_are_refreshed(kit, tools, site):
     store(site / "site", minutes=9, waiting=[7])
-    assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"
+    assert tail(kit, site)[0] == "Kit map · Waiting 1 · For you 0 · Problems none"
     assert not lock_of(site / "site").exists()
     store(site / "site", minutes=11, waiting=[7])
-    assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"  # the old facts until the new ones are there
+    # The old facts stay until the new ones are there.
+    assert tail(kit, site)[0] == "Kit map · Waiting 1 · For you 0 · Problems none"
     wait_for_refresh(site / "site")
-    assert tail(kit, site)[-1].startswith("Waiting 2 ·")
+    assert tail(kit, site)[0].startswith("Kit map · Waiting 2 ·")
 
 
 def test_a_failed_refresh_is_tried_again_after_ten_minutes(kit, tools, site):
     tools.github({"octo/site": SITE | {"down": ["open_issues"]}})
     store(site / "site", minutes=50, waiting=[7])
     for _ in range(2):
-        assert tail(kit, site)[-1] == "Waiting 1 · For you 0 · Problems none"
+        assert tail(kit, site)[0] == "Kit map · Waiting 1 · For you 0 · Problems none"
         wait_for_refresh(site / "site")
     assert len(tools.calls()) == 1
     lock = lock_of(site / "site")
@@ -1134,14 +1136,14 @@ def test_facts_older_than_one_hour_show_their_time(kit, tools, quiet, minutes, i
     tried_just_now(quiet / "api")
     read_at = datetime.fromtimestamp(json.loads(facts.read_text())["read_at"])
     shown = f" · GitHub at {read_at:%m-%d %H:%M}" if is_shown else ""
-    assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0{shown} · Problems none"
+    assert tail(kit, quiet)[0] == f"Kit map · Waiting 0 · For you 0{shown} · Problems none"
 
 
 def test_an_unreadable_facts_file_is_refreshed(kit, tools, site):
     store(site / "site").write_text("{")
-    assert tail(kit, site)[-1] == "Waiting 0? · For you 0? · Problems ?"
+    assert tail(kit, site)[0] == "Kit map · Waiting 0? · For you 0? · Problems ?"
     wait_for_refresh(site / "site")
-    assert tail(kit, site)[-1].startswith("Waiting 2 ·")
+    assert tail(kit, site)[0].startswith("Kit map · Waiting 2 ·")
 
 
 # Item 7: the status line
@@ -1162,7 +1164,7 @@ def status_line(kit, hub, stdin="{}"):
     return result.stdout.splitlines()
 
 
-MAP = [*LOOP_ROWS, QUIET]
+MAP = [QUIET, *LOOP_ROWS]
 
 
 def test_the_status_line_prints_the_owners_rows_above_the_map(kit, tools, quiet):
@@ -1263,7 +1265,7 @@ STEPS_ROW = "Plan → Build → Check → Review → Fix → Merge → Report"  
 def test_a_narrow_terminal_shows_every_step_without_script_names(kit, tools, quiet, monkeypatch, columns, loop_rows):
     """Issue #196: a terminal with fewer than 99 columns lost the last steps."""
     monkeypatch.setenv("COLUMNS", str(columns))
-    assert tail(kit, quiet) == [*loop_rows, QUIET]
+    assert tail(kit, quiet) == [QUIET, *loop_rows]
 
 
 def test_the_numbers_stand_under_their_steps_in_a_narrow_terminal(kit, tools, quiet, monkeypatch):
@@ -1274,19 +1276,19 @@ def test_the_numbers_stand_under_their_steps_in_a_narrow_terminal(kit, tools, qu
     monkeypatch.setenv("COLUMNS", "102")  # the numbers under Build are three characters wider than its script name
     assert tail(kit, quiet) == full
     monkeypatch.setenv("COLUMNS", "101")
-    assert tail(kit, quiet) == ["Plan → Build          → Check → Review → Fix → Merge → Report",
-                                "       #10 #4 #123456           #90            #7", QUIET]
+    assert tail(kit, quiet) == [QUIET, "Plan → Build          → Check → Review → Fix → Merge → Report",
+                                "       #10 #4 #123456           #90            #7"]
 
 
 @pytest.mark.parametrize(("columns", "is_narrow"), [(120, False), (60, True), (24, True)])
 def test_a_row_is_cut_at_the_width_of_claude_code(kit, tools, quiet, monkeypatch, columns, is_narrow):
     """Claude Code itself cuts a line that is not four columns narrower than COLUMNS, and marks it with an ellipsis.
-    Only the rows of the loop decide about the script names, not a long last row."""
+    Only the rows of the loop decide about the script names, not a long first row."""
     store(quiet / "site", needs_owner=list(range(100, 140)))
-    *loop_rows, last = tail(kit, quiet)
-    assert loop_rows == LOOP_ROWS and len(last) > 120
+    first, *loop_rows = tail(kit, quiet)
+    assert loop_rows == LOOP_ROWS and len(first) > 120
     monkeypatch.setenv("COLUMNS", str(columns))
-    assert tail(kit, quiet) == [row[:columns - 4] for row in (*([STEPS_ROW] if is_narrow else LOOP_ROWS), last)]
+    assert tail(kit, quiet) == [row[:columns - 4] for row in (first, *([STEPS_ROW] if is_narrow else LOOP_ROWS))]
 
 
 @pytest.mark.parametrize("columns", [None, "", "0", "wide"])
@@ -1296,6 +1298,29 @@ def test_without_a_width_in_columns_a_row_stays_whole(monkeypatch, columns):
     if columns is not None:
         monkeypatch.setenv("COLUMNS", columns)
     assert kit_map.fit("x" * 200) == "x" * 200
+
+
+@pytest.mark.parametrize("columns", [None, 60])
+def test_the_status_line_keeps_the_spaces_before_a_number(kit, tools, quiet, monkeypatch, columns):
+    """Issue #205: Claude Code removes the spaces at the start of a row, so the first number stood under Plan. It keeps
+    the spaces after a reset code."""
+    tools.run(build(quiet / "site", 10))
+    if columns:
+        monkeypatch.setenv("COLUMNS", str(columns))
+    loop_rows = [STEPS_ROW] if columns else LOOP_ROWS
+    numbers = " " * loop_rows[0].index("Build") + "#10"
+    assert status_line(kit, quiet) == [QUIET, *loop_rows, f"\x1b[0m{numbers}"]
+    assert tail(kit, quiet) == [QUIET, *loop_rows, numbers]  # plain text
+
+
+def test_the_reset_code_does_not_count_for_the_width(kit, tools, quiet, monkeypatch):
+    tools.run(build(quiet / "site", 1234))
+    for columns in range(5, 20):
+        monkeypatch.setenv("COLUMNS", str(columns))
+        *others, numbers = [row[:columns - 4] for row in (QUIET, STEPS_ROW, " " * STEPS_ROW.index("Build") + "#1234")]
+        assert tail(kit, quiet) == [*others, numbers]
+        # When the cut leaves only spaces, the code would show an empty row.
+        assert status_line(kit, quiet) == [*others, *[f"\x1b[0m{numbers}"] * bool(numbers.strip())]
 
 
 def test_the_owners_rows_are_not_cut(kit, tools, quiet, monkeypatch):

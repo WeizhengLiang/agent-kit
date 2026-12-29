@@ -1214,8 +1214,8 @@ def test_the_status_line_runs_in_a_shell_below_the_owners_rows(offline):
     logs = offline / "product-wt/logs"
     logs.mkdir(parents=True)
     (logs / "kit-map.lock").write_text("A refresh began.")  # so none starts here
-    mine, steps, _, last = shown()
-    assert mine == "mine" and steps.startswith("Plan ") and last == "Waiting 0? · For you 0? · Problems ?"
+    mine, first, steps, _ = shown()
+    assert mine == "mine" and first == "Kit map · Waiting 0? · For you 0? · Problems ?" and steps.startswith("Plan ")
     (offline / "hub.toml").unlink()
     mine, problem = shown()
     assert mine == "mine" and problem.startswith("kit_map: ") and "hub.toml is missing" in problem
@@ -1244,7 +1244,8 @@ def test_the_open_items_hook_runs_in_a_shell_and_never_stops_the_message(offline
     shown = submit()
     assert (shown.returncode, shown.stderr) == (0, "")
     assert "\nteam/product\npr20#c1\t**Tabs.**" in shown.stdout
-    assert "\nWaiting 0? · For you 2? · Problems ?\n" in shown.stdout and not (logs / "kit-map.lock").exists()
+    assert "\nKit map · Waiting 0? · For you 2? · Problems ?\nPlan " in shown.stdout
+    assert not (logs / "kit-map.lock").exists()
     assert not any("pull" in cmd or "issue" in cmd for cmd in calls(offline))
     (KIT / "workers/open_items.py").unlink()  # python3 ends with status 2 for a missing script
     gone = submit()
