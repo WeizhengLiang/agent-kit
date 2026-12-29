@@ -315,6 +315,24 @@ def permission_rules(hub, kit, hubs, check=False):
         save(manifest, sorted(pending - stale))
 
 
+def open_items_hook(hub, check=False):
+    """Add the hook that gives the hub's Claude sessions the open items, unless the settings have its command."""
+    settings = hub / ".claude/settings.json"
+    # Status 2 would stop the owner's message, and python3 ends with it when the script is missing.
+    command = shlex.join(["python3", str(KIT / "workers/open_items.py"), "--hub", str(hub)]) + " || true"
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    try:
+        entries = data.setdefault("hooks", {}).setdefault("UserPromptSubmit", [])
+        if any(hook.get("command") == command for entry in entries for hook in entry["hooks"]):
+            return
+        entries.append({"hooks": [{"type": "command", "command": command}]})
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError(f"invalid hooks in {settings}") from exc
+    if check:
+        raise ValueError(f"missing hook in {settings}. Run new_hub.py with --repo to add it")
+    write_changed(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
 @contextmanager
 def registry_lock():
     fd = os.open(KIT.parent, os.O_RDONLY)
@@ -576,6 +594,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
 
     if not dry:
         register(hub, hubs)
+        open_items_hook(hub)
 
 
 class MissingRepoSetup(ValueError):
@@ -830,6 +849,10 @@ def check_hub(hub, create_labels):
         with report.item(name):
             home.require_ready_home()
     check_claude_pstack(hub)
+    try:
+        open_items_hook(hub, check=True)
+    except ERRORS as exc:
+        print(f"WARN open items in Claude sessions: {detail(exc)}")
     if not links_to(user_skill_link(), NEW_PROJECT):
         print("WARN /new-project: ~/.claude/skills/new-project should link to this kit's skills/new-project "
               "(install with --install-user-skills)")

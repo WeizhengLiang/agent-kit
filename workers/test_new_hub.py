@@ -7,12 +7,14 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import yaml
 
 import review_lens
+from test_review_grade import NOW, REPORT, opened
 from test_setup_codex_home import isolate_machine_settings, ready_worker_home
 
 KIT = Path(__file__).resolve().parents[1]
@@ -1024,7 +1026,8 @@ def test_registry_and_managed_permissions(offline, capsys):
     generated = {f"{tool}(/{root}/**)" for tool in ("Write", "Edit", "NotebookEdit")
                  for root in (owner, KIT, other)}
     data = json.loads(settings.read_text())
-    assert data == custom | {"permissions": {"allow": ["Read"], "deny": data["permissions"]["deny"]}}
+    assert data == custom | {"permissions": {"allow": ["Read"], "deny": data["permissions"]["deny"]},
+                             "hooks": {"UserPromptSubmit": [open_items_entry(project)]}}
     assert set(data["permissions"]["deny"]) == generated | set(custom["permissions"]["deny"])
     owner_rules = json.loads((owner / ".claude/settings.json").read_text())["permissions"]["deny"]
     assert set(owner_rules) == {f"{tool}(/{root}/**)" for root in (project, other)
@@ -1041,6 +1044,121 @@ def test_registry_and_managed_permissions(offline, capsys):
     project.rename(project.with_name("moved"))
     assert run(owner, "--check") == 1
     assert any(str(project) in line and "FAIL" in line for line in capsys.readouterr().out.splitlines())
+
+
+def open_items_entry(hub):
+    command = f"python3 {KIT}/workers/open_items.py --hub '{hub}' || true"  # only the hub's path has a space
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+def hook_warnings(out):
+    return [line for line in out.splitlines() if line.startswith("WARN") and "open items" in line]
+
+
+OWNER_HOOKS = {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+               "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": "date", "timeout": 3},
+                                                              {"type": "http", "url": "http://localhost:1"}]}]}
+
+
+@pytest.mark.parametrize("hooks", [None, {}, OWNER_HOOKS], ids=["none", "empty", "owner"])
+def test_install_adds_one_open_items_hook_and_keeps_the_owners_settings(offline, hooks):
+    settings = offline / ".claude/settings.json"
+    settings.parent.mkdir(parents=True)
+    custom = {"theme": "dark", **({} if hooks is None else {"hooks": hooks})}
+    settings.write_text(json.dumps(custom))
+    assert run(offline, "--adopt", "--repo", "team/product") == 0
+    data = json.loads(settings.read_text())
+    own = (hooks or {}).get("UserPromptSubmit", [])
+    assert data == {"theme": "dark", "permissions": data["permissions"],
+                    "hooks": {**(hooks or {}), "UserPromptSubmit": [*own, open_items_entry(offline)]}}
+    before = settings.read_bytes(), settings.stat().st_mtime_ns
+    for options in ([], ["--adopt"]):
+        assert run(offline, *options, "--repo", "team/product") == 0
+        assert (settings.read_bytes(), settings.stat().st_mtime_ns) == before
+
+
+def test_a_hook_that_the_owner_moved_or_gave_options_is_not_added_again(offline):
+    assert run(offline, "--repo", "team/product") == 0
+    settings = offline / ".claude/settings.json"
+    data = json.loads(settings.read_text())
+    entry, = data["hooks"]["UserPromptSubmit"]
+    entry["hooks"] = [{"type": "command", "command": "date"}, entry["hooks"][0] | {"timeout": 9}]
+    settings.write_text(json.dumps(data, indent=2) + "\n")
+    before = settings.read_bytes()
+    assert run(offline, "--repo", "team/product") == 0
+    assert settings.read_bytes() == before
+
+
+def test_install_adds_the_open_items_hook_only_to_its_own_hub(offline):
+    owner_hub()
+    settings = KIT.parent / ".claude/settings.json"
+    data = json.loads(settings.read_text())
+    del data["hooks"]
+    settings.write_text(json.dumps(data))
+    assert run(offline, "--repo", "team/product") == 0
+    assert "hooks" not in json.loads(settings.read_text())
+
+
+def test_dry_run_adds_no_open_items_hook(offline):
+    settings = offline / ".claude/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{}")
+    assert run(offline, "--adopt", "--repo", "team/product", "--dry-run") == 0
+    assert settings.read_text() == "{}"
+
+
+@pytest.mark.parametrize("hooks", [[], None, {"UserPromptSubmit": "date"}, {"UserPromptSubmit": ["date"]},
+                                   {"UserPromptSubmit": [{"command": "date"}]}])
+def test_install_and_check_name_invalid_hooks_and_keep_them(offline, capsys, hooks):
+    assert run(offline, "--repo", "team/product") == 0
+    settings = offline / ".claude/settings.json"
+    settings.write_text(json.dumps(json.loads(settings.read_text()) | {"hooks": hooks}, indent=2) + "\n")
+    before = settings.read_bytes()
+    capsys.readouterr()
+    assert run(offline, "--repo", "team/product") == 1
+    assert f"invalid hooks in {settings}" in capsys.readouterr().err
+    assert run(offline, "--check") == 0
+    warning, = hook_warnings(capsys.readouterr().out)
+    assert f"invalid hooks in {settings}" in warning
+    assert settings.read_bytes() == before
+
+
+def test_check_warns_about_a_missing_open_items_hook_without_failing(offline, capsys):
+    assert run(offline, "--repo", "team/product") == 0
+    capsys.readouterr()
+    assert run(offline, "--check") == 0
+    assert hook_warnings(capsys.readouterr().out) == []
+    settings = offline / ".claude/settings.json"
+    data = json.loads(settings.read_text())
+    data["hooks"] = OWNER_HOOKS
+    settings.write_text(json.dumps(data))
+    before = settings.read_bytes()
+    assert run(offline, "--check") == 0
+    out = capsys.readouterr().out
+    warning, = hook_warnings(out)
+    assert "missing" in warning and "new_hub.py" in warning and "FAIL" not in out
+    assert settings.read_bytes() == before
+
+
+def test_the_open_items_hook_runs_in_a_shell_and_never_stops_the_message(offline):
+    """Claude Code runs the command with sh -c. Status 2 would stop the owner's message."""
+    assert run(offline, "--repo", "team/product") == 0
+    logs = offline / "product-wt/logs"
+    logs.mkdir(parents=True)
+    opened(logs, 20, REPORT, days_ago=(NOW - datetime.now(timezone.utc)) / timedelta(days=1))
+    entry, = json.loads((offline / ".claude/settings.json").read_text())["hooks"]["UserPromptSubmit"]
+    hook, = entry["hooks"]
+
+    def submit():
+        return subprocess.run(["sh", "-c", hook["command"]], cwd=offline, capture_output=True, text=True)
+
+    shown = submit()
+    assert (shown.returncode, shown.stderr) == (0, "")
+    assert "\nteam/product\npr20#c1\t**Tabs.**" in shown.stdout
+    assert not any("pull" in cmd or "issue" in cmd for cmd in calls(offline))
+    (KIT / "workers/open_items.py").unlink()  # python3 ends with status 2 for a missing script
+    gone = submit()
+    assert (gone.returncode, gone.stdout) == (0, "")
 
 
 def test_source_label_created_only_in_kit(offline):
