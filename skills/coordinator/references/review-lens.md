@@ -73,6 +73,11 @@ So give the folder's real path: the tool refuses a symlink anywhere on it, as on
 2. Run `lessons` and show the owner what it prints. Each line starts with an id:
    - `pr<N>#c<n>` is a design choice that the issue did not cover. It comes from `## Choices` in the worker's report. The list holds the ten newest choices of the last seven days.
    - `t<n>` is a topic with comments on two or more PRs, with those PR numbers and the proposed line.
+
+   In a hub's Claude session, a hook adds these items to each message of the owner, so you need not run `lessons`.
+   The owner sees the list at the end of your first reply of each day. Each later reply ends with the number of open items.
+   The owner answers in the chat, in their own words. You store the answer with the command in step 3.
+   A Codex session has no such hook.
 3. Only the owner gives the answers, when they have time. Never answer for them. Autopilot never waits for an answer.
    Store each answer with `answer ID keep|change|always|skip`. A topic takes only `always` or `skip`.
    `keep` accepts a choice. `change` asks for another one. `always` makes a rule of a choice or a topic. `skip` drops the item.
