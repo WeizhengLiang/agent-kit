@@ -22,6 +22,10 @@ Read the [review lens](review-lens.md) on `main`, when the repo has one. Turn it
 
 Give repo-relative globs under **Allowed paths**. Separate them with spaces or commas. Put globs containing either in backticks. Under **Blocked by**, give issue numbers such as `#12 #15`, or `none`.
 
+In a kit issue, add the section `### Used by`. The kit starts no worker without it.
+For a new feature, give two lines: `- Started by: <path>`, the kit file that starts it (never a `.md` guide), and `- First use: <project>`.
+For a fix, a removal or a text change, give the one line `Adds no feature`.
+
 For real-data acceptance, name the local check and expected measurements. Share only measurements and synthetic inputs with workers. Keep personal names, recordings and screenshots in local gitignored folders, outside issues, worker worktrees and logs.
 
 ```sh

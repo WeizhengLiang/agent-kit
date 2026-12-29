@@ -15,6 +15,7 @@ from test_new_hub import runner_hubs, write_inventory
 import autopilot as ap
 import autopilot_github
 import autopilot_merge
+import issue_check
 import merge_pr
 from test_setup_claude_home import held_slots, ready_claude_home
 from test_setup_codex_home import break_worker_home, ready_worker_home, write_test_stack
@@ -76,6 +77,7 @@ class World:
     def __init__(self, tmp, monkeypatch):
         self.repo = tmp / "project"
         self.repo.mkdir(exist_ok=True)
+        self.kit_repo = "team/agent-kit"  # the origin of the kit's own checkout
         self.issues = [issue()]
         self.prs = [pr()]
         self.checks = [check(name=REQUIRED)]
@@ -202,7 +204,7 @@ class World:
             elif cmd[1:3] == ["worktree", "add"]:
                 Path(cmd[-2]).mkdir(parents=True)
             elif "get-url" in cmd:
-                out = URL + ".git"
+                out = f"https://github.com/{self.kit_repo if kw['cwd'] == issue_check.KIT else REPO}.git"
             elif cmd[1] == "ls-remote":
                 assert cmd[-2:] == ["origin", "refs/heads/main"]
                 out = f"{self.mains[-1]}\trefs/heads/main\n"
@@ -876,6 +878,39 @@ def test_run_goes_on_while_no_slot_is_free_for_an_overlapping_issue(world):
     assert rows == [LAUNCH_OVERLAP] * 4 + [["queue", "stop", "time limit"]]
 
 
+def test_kit_issue_without_a_used_by_section_gets_a_skip_row_and_no_worker(world):
+    """Four polls, because #76's worker runs. The skip row of #1 counts as no failure, or the third would end the run."""
+    world.prs = []
+    world.kit_repo = REPO
+    world.issues = [issue(1), issue(76, "workers/**")]
+    running_worker(world, 76)
+    assert ap.main(["--repo", str(world.repo), "--interval", "1", "--hours", "0.001"],
+                   start_job=lambda job, scratch: pytest.fail(f"started {job.item}")) == 0
+    rows = [r[1:4] for r in world.rows() if r[2] != "create-label"]
+    assert rows == [["issue#1", "skip", issue_check.USED_BY], ["issue#76", "wait", "worker already running"]] * 4 + [
+        ["queue", "stop", "time limit"]]
+    assert not world.has("git", "fetch") and not world.has("git", "worktree", "add")
+
+
+@pytest.mark.parametrize(("kit_repo", "used_by"), [
+    (REPO, "Adds no feature"), (REPO, "- Started by: src/new.py\n- First use: project"), ("team/agent-kit", None)],
+    ids=["no-feature", "feature", "other-repo"])
+def test_issue_with_a_used_by_section_or_of_another_repo_launches(world, capsys, kit_repo, used_by):
+    world.prs = []
+    world.kit_repo = kit_repo
+    if used_by:
+        world.issues[0]["body"] += f"\n### Used by\n{used_by}"
+    assert ["issue#1", *LAUNCH] in dry_rows(world, capsys)
+
+
+def test_open_pr_of_a_kit_issue_without_a_used_by_section_gets_its_fix_round_review_and_merge(world):
+    world.kit_repo = REPO
+    world.checks = [check(conclusion="failure", name=REQUIRED)]
+    assert world.execute() == 0
+    assert [r[2] for r in world.rows() if r[1] == "pr#20" and r[2] in {"fix", "review", "skip"}] == ["fix", "review"]
+    assert world.prs[0]["state"] == "MERGED"
+
+
 def test_autopilots_own_worker_takes_one_slot_although_ps_shows_it_too(world):
     """Two ticks with two workers. #1's launch still runs in the second one, when the owner has approved #2."""
     world.prs = []
@@ -894,15 +929,18 @@ def test_autopilots_own_worker_takes_one_slot_although_ps_shows_it_too(world):
 
 def test_check_of_worker_processes_runs_no_command_past_the_run_deadline(world, capsys, monkeypatch):
     """Codex review of PR #119, round 2: the check of a worker process read its worktree's origin with a git command
-    that the run's deadline did not bound, so a git that blocked kept the poll past --hours."""
-    world.issues.append(issue(76, "workers/**"))
+    that the run's deadline did not bound, so a git that blocked kept the poll past --hours. The Used by check of #77
+    reads the origin of the kit's checkout in the same way."""
+    world.issues += [issue(76, "workers/**"), issue(77, "docs/**")]
     running_worker(world, 76)
 
     def run(cmd, **kw):
         assert "timeout" in kw or autopilot_github.DEADLINE.get() == float("inf"), f"{cmd} outlasts the deadline"
         return world.run(cmd, **kw)
     monkeypatch.setattr(subprocess, "run", run)
-    assert ["issue#76", "wait", "worker already running"] in dry_rows(world, capsys) and world.has("ps")
+    rows = dry_rows(world, capsys)
+    assert ["issue#76", "wait", "worker already running"] in rows and world.has("ps")
+    assert ["issue#77", *LAUNCH] in rows
 
 
 def test_autopilot_refuses_foreign_checkout_before_log_or_gh(runner_hubs, monkeypatch, capsys):

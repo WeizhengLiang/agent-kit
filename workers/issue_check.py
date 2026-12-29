@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 if __package__:
@@ -17,6 +18,9 @@ else:
     from new_hub import ERRORS, KIT, LIST_LIMIT, detail, github_repo, repo_name
 
 FORM = KIT / "templates/github/ISSUE_TEMPLATE/task.yml"
+USED_BY = ("a kit issue needs one section `### Used by`. It holds the two lines `- Started by: <path>` and "
+           "`- First use: <project>`, or the one line `Adds no feature` for a fix, a removal or a text change. "
+           "<path> is one repo-relative file that is in the kit or matches Allowed paths, and no .md guide")
 
 
 def validate(body):
@@ -45,6 +49,30 @@ def validate(body):
     blocked = re.split(r"(?m)^#{1,6}[ \t]", fields["blocked by"], maxsplit=1)[0].strip()
     if blocked.lower() != "none" and not re.fullmatch(r"#[1-9][0-9]*(?:(?:\s*,\s*|\s+)#[1-9][0-9]*)*", blocked):
         raise ValueError("Blocked by must contain #N references or none")
+
+
+def check_used_by(repo, body, run=run):
+    """Refuse an issue of the kit's own repo that does not say what starts its feature and who uses it first."""
+    try:
+        origin = run(["git", "remote", "get-url", "origin"], cwd=KIT, check=True).stdout.strip()
+        if github_repo(origin).casefold() != repo.casefold():
+            return
+    except (subprocess.CalledProcessError, ValueError):
+        return  # the kit's checkout names no GitHub repo
+    parts = re.split(r"(?im)^### Used by[ \t]*\r?$", body)
+    section = re.split(r"(?m)^#{1,6}[ \t]", parts[1], maxsplit=1)[0] if len(parts) == 2 else ""
+    lines = [line.strip() for line in section.splitlines() if line.strip()]
+    if lines == ["Adds no feature"]:
+        return
+    feature = re.fullmatch(r"- Started by: *([\w./-]+)\n- First use: *\S.*", "\n".join(lines))
+    path = feature[1] if feature else ""
+    repo_relative = {"", ".", ".."}.isdisjoint(path.split("/"))
+    if repo_relative and not path.lower().endswith(".md") and not (KIT / path).is_dir():
+        with suppress(ValueError):  # a new file outside Allowed paths, or Allowed paths that cannot be read
+            if not (KIT / path).is_file():
+                launcher._check_changed_paths([path], launcher._allowed_paths(body))
+            return
+    raise ValueError(USED_BY)
 
 
 # The launcher's commands name their worktree: codex_cmd with -C, claude_cmd with --name.
@@ -115,6 +143,7 @@ def main(argv=None):
         repo_name(args.repo)
         body = args.file.read_text(encoding="utf-8")
         validate(body)
+        check_used_by(args.repo, body)
         warn_overlaps(args.repo, body)
     except ERRORS as exc:
         print(f"issue_check: {detail(exc)}", file=sys.stderr)

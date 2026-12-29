@@ -272,6 +272,7 @@ class Queue:
                                    "branch by hand")
                 continue
             try:
+                issue_check.check_used_by(remote, issue["body"])
                 dependencies = blockers(issue["body"])
             except ValueError as exc:
                 job.record("skip", str(exc))
