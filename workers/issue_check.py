@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from contextlib import suppress
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from importlib import import_module
 from pathlib import Path
 
@@ -157,7 +157,7 @@ def plan(repo, body):
         query = 'query={{ repository(owner: "{}", name: "{}") {{ {} }} }}'.format(*repo.split("/"), files)
         files = gh(None, "api", "graphql", "-f", query)["data"]["repository"]
     for i, (path, name) in enumerate(old):
-        if not files[f"f{i}"] or name not in {names.WHOLE, *names.split(path, files[f"f{i}"]["text"] or "")}:
+        if not files[f"f{i}"] or name not in {names.WHOLE, *(names.split(path, files[f"f{i}"]["text"] or "") or ())}:
             print(f"warning: {path}: {name} does not exist on main and is not marked `new`")
 
     open_issues, active = active_work(repo)
@@ -165,21 +165,30 @@ def plan(repo, body):
                 "number,state,labels,body")
     texts = {i["number"]: i["body"] for i in listed if approved(i) or i["number"] in dict(active.items())}
     lists = {n: names.listed(texts[n]) for n in sorted(texts)}
-    for n, other in lists.items():
-        advice = f"follow-up of #{n}", f"agree on the connection with #{n} first"
-        for text, found in zip(advice, names.meet(draft, other)):
+    for n, own in lists.items():
+        for text, found in zip(("follow-up of #{}", "agree on the connection with #{} first"), names.meet(draft, own)):
             if found:
-                print(f"warning: {text}: {', '.join(found)}")
+                print(f"warning: {text.format(n)}: {', '.join(found)}")
 
     by_files = {a: {b for b in lists if any(launcher.active_overlaps(a, texts[a], {b: ("", texts[b])}))} for a in lists}
-    # An issue without a list can change each name in its Allowed paths.
-    by_names = {a: {b for b in lists if (b != a and any(names.meet(lists[a], lists[b])) if lists[a].changes
-                                         and lists[b].changes else b in by_files[a])} for a in lists}
+    # An issue without a list can change each name in its Allowed paths, so it changes `*` of the listed files in them.
+    files = {file for own in lists.values() for part in own for file, _ in part}
+    locks = {n: own if own.changes else own._replace(changes={(file, names.WHOLE): False for file in files if any(
+        launcher.active_overlaps(0, f"### Allowed paths\n`{file}`", {n: ("", texts[n])}))}) for n, own in lists.items()}
+    by_names = {a: {b for b in lists if a != b and any(names.meet(locks[a], locks[b]))
+                    or b in by_files[a] and not (lists[a].changes or lists[b].changes)} for a in lists}
     blocked = {n: {int(ref) for ref in blockers(texts[n]) if ref.isdigit()} & open_issues for n in lists}
     names_most, files_most = (names.at_once(way, {n for n in lists if not blocked[n]}) for way in (by_names, by_files))
-    chains = {}
-    for n in TopologicalSorter({n: blocked[n] & lists.keys() for n in lists}).static_order():
-        chains[n] = max((chains[m] for m in chains if m in by_names[n] | blocked[n]), key=len, default=[]) + [n]
+    # Of two issues that meet, the one that uses a new name waits for the other one. Else the higher number waits.
+    waits, chains = {n: blocked[n] & lists.keys() for n in lists}, {}
+    needs = {a: {b for b in by_names[a] if names.meet(names.Lists({}, {
+        key: new for key, new in lists[a].uses.items() if new}), locks[b])[1]} for a in lists}
+    for a, b in [(a, b) for first in (needs, by_names) for a in reversed(lists) for b in first[a]]:
+        with suppress(CycleError):  # b already waits for a
+            TopologicalSorter({**waits, a: waits[a] | {b}}).prepare()
+            waits[a].add(b)
+    for n in TopologicalSorter(waits).static_order():
+        chains[n] = max((chains[m] for m in waits[n]), key=len, default=[]) + [n]
     chain = max(chains.values(), key=len, default=[])
     return (f"plan: {len(lists)} approved issues are open. At once: {names_most} by names, {files_most} by files. "
             f"Longest chain: {len(chain)}" + f" ({' → '.join(f'#{n}' for n in chain)})" * bool(chain))

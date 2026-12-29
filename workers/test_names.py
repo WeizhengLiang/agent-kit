@@ -189,6 +189,22 @@ def test_another_type_or_an_unreadable_file_is_one_name(checkout, path, before, 
     assert names.changed_names(checkout, gone, second) == {path: {"*": True}}
 
 
+@pytest.mark.parametrize("broken", ["def one(:\n", b"def one():\n    return '\xff'\n"])
+def test_a_script_that_one_commit_cannot_read_is_one_name(checkout, broken):
+    good, bad, fixed = (commit(checkout, {"a.py": text}) for text in ("def one():\n    pass\n", broken, "def two():\n    pass\n"))
+    assert names.changed_names(checkout, good, bad) == names.changed_names(checkout, bad, fixed) == {"a.py": {"*": False}}
+    assert names.changed_names(checkout, good, fixed) == {"a.py": {"one": False, "two": True}}
+
+
+@pytest.mark.parametrize(("path", "before", "after"), [
+    ("a.py", "def one():\n    pass\n", "def one():\n    pass\n\n\none()\n"), ("a.py", "", "one()\n"),
+    ("a.md", "# Title\n", "Intro.\n\n# Title\n"), ("a.toml", "", "x = 1\n")])
+def test_the_first_line_outside_every_name_is_new_only_in_a_new_file(checkout, path, before, after):
+    first, second = commit(checkout, {path: before, "b": ""}), commit(checkout, {path: after})
+    assert names.changed_names(checkout, first, second) == {path: {"*": False}}
+    assert names.changed_names(checkout, commit(checkout, {path: None}), second)[path]["*"] is True
+
+
 def test_a_moved_file_and_a_removed_file_change_every_name(checkout):
     first = commit(checkout, {"a.py": "import os\n\ndef one():\n    pass\n", "b.md": "# B\n"})
     second = commit(checkout, {"a.py": None, "b.md": None, "c.py": "import os\n\ndef one():\n    pass\n"})
@@ -207,7 +223,8 @@ def lists(changes, uses=""):
     ("one", "one", ["a.py: one"]), ("one", "two", []), ("one", "one_more", []), ("Tool", "Tool.run", ["a.py: Tool.run"]),
     ("Tool.run", "Tool.stop", []), ("*", "one", ["a.py: one"]), ("*", "new *", ["a.py: new *"]),
     ("new plan", "new plan", ["a.py: plan"]), ("new plan", "plan", ["a.py: plan"]),
-    ("new *", "new *", []), ("new *", "new plan", []), ("new *", "one", [])])
+    ("new *", "new plan", ["a.py: plan"]), ("new *", "new Tool.run", ["a.py: Tool.run"]),
+    ("new *", "new *", []), ("new *", "one", [])])
 def test_two_issues_meet_in_the_same_name(mine, other, both):
     a, b = f"- a.py: {mine}", f"- a.py: {other}"
     assert names.meet(lists(a), lists(b)) == names.meet(lists(b), lists(a)) == (both, [])
@@ -332,6 +349,19 @@ def test_neighbours_that_can_run_at_once_count_only_as_issues(checkout, monkeypa
     out = capsys.readouterr().out.splitlines()
     assert "- #11, then #12: right to run at once" in out
     assert out[-1] == "right to wait 0 · waited for nothing 0 · missed a conflict 0 · 2 of 15 issues"
+
+
+def test_new_names_wait_for_each_other(checkout, monkeypatch, capsys):
+    """Both PRs add a function at the end of the file. Only the second issue gives the name. #13 calls it outside every
+    name, which `new *` does not hold."""
+    one, two = (f"\n\ndef {name}():\n    pass\n" for name in ("three", "four"))
+    use_github(monkeypatch, *merge_history(checkout, [
+        (11, {1: changes("new *")}, tool(rest=one)), (12, {2: changes("new four")}, tool(rest=one + two)),
+        (13, {3: changes("new *")}, tool(rest=one + two + "\n\nfour()\n"))]))
+    names.main(["--repo", str(checkout)])
+    out = capsys.readouterr().out.splitlines()
+    assert "- #11, then #12: right to wait (tool.py: four)" in out
+    assert "- #13 changed names that its issue does not list: tool.py: *" in out
 
 
 def test_a_file_with_only_other_imports_is_shared(checkout, monkeypatch, capsys):

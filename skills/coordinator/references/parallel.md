@@ -50,12 +50,20 @@ plan: 4 approved issues are open. At once: 3 by names, 1 by files. Longest chain
 
 An issue counts as approved when it has the label `autopilot` without `needs-owner`, or when it has active work.
 
-- **By names:** the largest group that could run at once with a lock on names. An issue without a list can change each name in its Allowed paths.
+- **By names:** the largest group that could run at once with a lock on names. An issue without a `Changes` list can change each file in its Allowed paths. Its `Uses` list still counts.
 - **By files:** the largest group that can run at once with today's lock.
 - **Longest chain:** the longest row in which each issue waits for the one before it, because of a name or **Blocked by**.
 
 An issue that waits for an open blocker is in neither group.
-Nobody knows yet which names `new *` stands for. So two issues that both list `new *` for a file do not wait for each other.
+
+Three rules give the order of the chain. An earlier rule wins:
+
+1. An issue waits for the issues under **Blocked by**.
+2. An issue that uses a `new` name waits for the issue that adds or changes this name.
+3. Of two other issues that meet in a name, the one with the higher number waits.
+
+`new *` meets each name that another issue marks with `new`.
+Two issues that both list `new *` for a file do not wait for each other, because nobody knows yet whether they add the same name.
 
 ## Read the watch report
 
@@ -64,6 +72,8 @@ python3 "$kit/workers/names.py" --repo "$checkout"
 ```
 
 The report reads the merged PRs whose issues have a `Changes` list. For each PR, it shows the names that changed but were not listed.
+A line outside every name counts as `*`. `new *` covers such a line only in a new file.
+When one of the two commits has a script that Python cannot read, the whole file counts as one name.
 
 Two PRs are neighbours when their commits follow each other on `main`. For neighbours that share a file, the report compares the lock with Git.
 It applies the later change without the earlier one, and Git shows whether that conflicts:

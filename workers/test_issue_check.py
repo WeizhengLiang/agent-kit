@@ -296,7 +296,7 @@ def plan(check, tmp_path):
 
 
 def test_warns_of_a_follow_up_and_of_a_connection(plan):
-    """Issue 3 is free. Issues 4 and 5 are not approved. A PR of the repo's own makes 6 active, and one of a fork not 7."""
+    """The draft does not meet issue 3. Issues 4 and 5 are not approved. A PR of the repo's own makes 6 active, and one of a fork not 7."""
     follows = named("- tool.py: main, Tool")
     warnings, last = plan(
         named("- tool.py: main", "- tool.py: LIMIT\n- docs/a b.md: # Title"),
@@ -307,8 +307,17 @@ def test_warns_of_a_follow_up_and_of_a_connection(plan):
     assert warnings == ["warning: follow-up of #1: tool.py: main",
                         "warning: agree on the connection with #2 first: tool.py: main, tool.py: LIMIT",
                         "warning: follow-up of #6: tool.py: main"]
-    assert last == ("plan: 4 approved issues are open. At once: 2 by names, 2 by files. "
-                    "Longest chain: 3 (#1 → #2 → #6)")
+    assert last == ("plan: 4 approved issues are open. At once: 1 by names, 2 by files. "
+                    "Longest chain: 4 (#1 → #2 → #3 → #6)")
+
+
+def test_a_new_name_meets_every_name_that_does_not_exist_yet(plan):
+    every, one = named("- tool.py: new *"), named("- tool.py: new helper")
+    assert plan(every, filed(1, one, "autopilot"))[0] == ["warning: follow-up of #1: tool.py: helper"]
+    assert plan(one, filed(1, every, "autopilot"))[0] == ["warning: follow-up of #1: tool.py: helper"]
+    assert plan(named("- x.toml: *", "- tool.py: new helper"), filed(1, every, "autopilot"))[0] == [
+        "warning: agree on the connection with #1 first: tool.py: helper"]
+    assert plan(every, filed(1, every, "autopilot"), filed(2, named("- tool.py: main"), "autopilot"))[0] == []
 
 
 def test_warns_of_a_name_that_main_does_not_have(plan, tmp_path):
@@ -353,6 +362,43 @@ def test_the_plan_compares_names_with_files(plan):
     # An issue that only uses a name waits for it, also when their files differ.
     assert plan(BODY, filed(1, one, "autopilot"), filed(2, named("- x.toml: *", "- tool.py: main", "x.toml"), "autopilot"))[
         1] == "plan: 2 approved issues are open. At once: 1 by names, 2 by files. Longest chain: 2 (#1 → #2)"
+
+
+@pytest.mark.parametrize(("one", "two", "most", "files"), [
+    (named(paths="a.py"), named("- b.py: x", "- a.py: helper", "b.py"), 1, 2),  # a use of a reserved file
+    (named(paths="src/**"), named("- b.py: x", "- src/deep/a b.py: helper", "b.py"), 1, 2),
+    (named("", "- b.py: x", "a.py"), named("- b.py: x", paths="b.py"), 1, 2),  # an issue with only Uses
+    (named("", "- b.py: x", "a.py"), named(paths="b.py"), 1, 2),
+    (named("", "- c.py: x", "a.py"), named("", "- c.py: x", "b.py"), 2, 2),  # both only use it
+    (named(paths="src/*.py"), named(paths="src/a.*"), 1, 1), (named(paths="a.py"), named(paths="b.py"), 2, 2),
+    (named(paths="../a.py"), named("- b.py: x", paths="b.py"), 1, 1),  # unreadable paths reserve every file
+    (named(paths="a.py"), named("- b.py: x", paths="a.py, b.py"), 2, 1),  # the list says that a.py stays the same
+])
+def test_an_issue_without_a_list_changes_every_file_of_its_allowed_paths(plan, one, two, most, files):
+    for first, second in ((one, two), (two, one)):
+        last = plan(BODY, filed(1, first, "autopilot"), filed(2, second, "autopilot"))[1]
+        assert f"At once: {most} by names, {files} by files. Longest chain: {3 - most} " in last
+
+
+@pytest.mark.parametrize(("adds", "needs", "chain"), [
+    ("- a.py: new helper", "- a.py: new helper", "4 (#1 → #2 → #3 → #4)"),
+    ("- a.py: new *", "- a.py: new helper", "4 (#1 → #2 → #3 → #4)"),
+    ("- a.py: helper", "- a.py: helper", "4 (#1 → #2 → #3 → #4)"),
+    ("- a.py: helper", "- a.py: other", "2 (#1 → #2)")])
+def test_the_longest_chain_goes_through_names_and_blockers(plan, adds, needs, chain):
+    issues = [named("- 1.py: *"), named(adds, blocked="#1"), named("- 3.py: *", needs), named("- 4.py: *", blocked="#3")]
+    last = plan(BODY, *[filed(n, body, "autopilot") for n, body in enumerate(issues, 1)])[1]
+    assert last.endswith(f"Longest chain: {chain}")
+
+
+def test_the_issue_that_adds_a_name_comes_before_the_one_that_uses_it(plan):
+    """The numbers decide only for a name that exists. No name turns around a blocker or another new name."""
+    def chain(first, second, **other):
+        return plan(BODY, filed(1, first, "autopilot"), filed(2, named(*second, **other), "autopilot"))[1].split(": ")[-1]
+    assert chain(named("- b.py: *", "- a.py: new x"), ["- a.py: new x"]) == "2 (#2 → #1)"
+    assert chain(named("- b.py: *", "- a.py: x"), ["- a.py: x"]) == "2 (#1 → #2)"
+    assert chain(named("- b.py: *", "- a.py: new x"), ["- a.py: new x"], blocked="#1") == "2 (#1 → #2)"
+    assert chain(named("- b.py: new y", "- a.py: new x"), ["- a.py: new x", "- b.py: new y"]) == "2 (#1 → #2)"
 
 
 def test_a_blocked_issue_waits_for_its_blocker(plan):
