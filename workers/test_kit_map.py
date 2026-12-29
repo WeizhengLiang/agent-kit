@@ -812,8 +812,8 @@ def build(repo, issue):
 
 
 def test_the_numbers_of_running_work_stand_under_their_steps(kit, tools, quiet):
-    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"), work_item(kit, quiet / "api", "pr#7", "merge"),
-              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"),
+    tools.run(work_item(kit, quiet / "api", "pr#7", "merge"),
+              work_item(kit, quiet / "site", "pr#90", "review", name="ef45"), build(quiet / "site", 10),
               build(quiet / "api", 4), build(quiet / "api", 123456))
     steps, names, numbers, last = tail(kit, quiet)
     assert last == QUIET
@@ -829,8 +829,24 @@ def test_waiting_counts_the_approved_issues_that_nothing_works_on(kit, tools, qu
     store(quiet / "site", waiting=[10, 11, 12])
     store(quiet / "api", waiting=[10])
     assert tail(kit, quiet)[-1] == "Waiting 4 · For you 0 · Problems none"
-    tools.run(work_item(kit, quiet / "site", "issue#10", "launch"))  # the api's issue of that number still waits
+    tools.run(build(quiet / "site", 10))  # the api's issue of that number still waits
     assert tail(kit, quiet)[-1] == "Waiting 3 · For you 0 · Problems none"
+
+
+def test_an_autopilot_launch_waits_until_its_worker_runs(kit, tools, quiet):
+    """Issue #194: with three launches and two Claude slots, the third launch only waits for a slot."""
+    store(quiet / "site", waiting=[10, 11, 12])
+    tools.run(*(work_item(kit, quiet / "site", f"issue#{n}", "launch", "started", name=f"n{n}") for n in (10, 11, 12)))
+    launches = {"Build": "octo/site issue #10, octo/site issue #11, octo/site issue #12"}
+    assert tail(kit, quiet) == [*LOOP_ROWS, "Waiting 3 · For you 0 · Problems none"]
+    assert now(kit, cwd=quiet) == launches
+    tools.run(build(quiet / "site", 10), build(quiet / "site", 11))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11"] and last == "Waiting 1 · For you 0 · Problems none"
+    assert now(kit, cwd=quiet) == launches  # the full map names each launch once, also the one that waits
+    tools.run(build(quiet / "site", 12))
+    *_, numbers, last = tail(kit, quiet)
+    assert numbers.split() == ["#10", "#11", "#12"] and last == QUIET
 
 
 def test_an_issue_whose_worker_ended_waits_while_its_launcher_runs(kit, tools, quiet):
@@ -888,6 +904,27 @@ def test_a_step_without_a_run_for_30_days_is_a_problem(kit, tools, quiet, action
     assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {step} idle"
     log("2026-01-02", "api", days=29, hours=23)  # the hub's newest run counts, in any repo
     assert tail(kit, quiet)[-1] == QUIET
+
+
+@pytest.mark.parametrize(("row", "is_run"), [
+    ("wait\tup to 900 s for ci to pass on the PR head and a clean merge state", True),
+    ("skip\tbranch conflicts with main", True),  # the step failed before it could wait
+    ("merge\tkept approval of 1a2b3c; head checks passed", True),
+    ("wait\tworker active or at capacity", False),
+    ("wait\twaiting for all head checks to end and ci to succeed, merge state BLOCKED", False),
+    ("skip\tbranch moved before checkout", False)])
+def test_a_merge_step_that_did_not_merge_is_a_run_of_merge(kit, tools, quiet, row, is_run):
+    """Issue #194: a merge step after a review writes a merge row only when the merge succeeds."""
+    log = logs_of(quiet / "site") / "autopilot-2026-01-01.tsv"
+    merged_long_ago = f"{ago(days=31)}\tpr#90\tmerge\tapproved 1a2b3c, merged 1a2b3c\tevidence\n"
+    for days, is_idle in ((29, not is_run), (31, True)):
+        log.write_text(f"{merged_long_ago}{ago(days=days)}\tpr#91\t{row}\tevidence\n")
+        assert tail(kit, quiet)[-1] == f"Waiting 0 · For you 0 · Problems {'Merge idle' if is_idle else 'none'}"
+
+
+def test_the_merge_step_writes_the_reasons_that_the_map_finds():
+    script = (KIT / "workers/autopilot_merge.py").read_text(encoding="utf-8")
+    assert " s for {check} to pass on the PR head " in script and 'Stale("branch conflicts with main")' in script
 
 
 def test_an_old_daily_report_of_the_owner_hub_is_a_problem(kit, tools, quiet):
