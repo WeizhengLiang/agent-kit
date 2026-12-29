@@ -194,8 +194,9 @@ def test_warns_only_for_overlapping_active_work(check, tmp_path):
     subprocess.run(["git", "-C", str(wt), "remote", "add", "origin", "git@github.com:org/project.git"], check=True)
     (tmp_path / "processes").write_text(f"/bin/codex exec -C {wt} -o {wt.parent}/logs/8.result.md -\n")
     (tmp_path / "pr").write_text(json.dumps([
-        {"number": 20 + n, "closingIssuesReferences": [{"number": n, "url": f"https://github.com/{repo}/issues/{n}"}]}
-        for n, repo in [(6, "org/project"), (7, "other/project"), (9, "org/project")]]))
+        {"number": 20 + n, "isCrossRepository": n == 5,  # #5's PR comes from a fork, so it reserves no paths
+         "closingIssuesReferences": [{"number": n, "url": f"https://github.com/{repo}/issues/{n}"}]}
+        for n, repo in [(5, "org/project"), (6, "org/project"), (7, "other/project"), (9, "org/project")]]))
     (tmp_path / "issue").write_text(json.dumps([
         {"number": n, "body": "Allowed paths: " + ("docs/**" if n == 9 else "tests/test_x.py")}
         for n in range(5, 10)]))

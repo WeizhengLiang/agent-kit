@@ -13,10 +13,13 @@
 2. For each approved issue, run `gh issue edit "$n" --repo "$repo" --add-label autopilot`. The label admits work to the queue.
    When the issue also has the `pstack` label, its worker and each fix round start in pstack's poteto-mode. The [issues reference](issues.md) says when to suggest that label.
    Preview the queue and read the reasons for skipped issues before dispatch.
-   Autopilot launches an issue only when its Allowed paths overlap none of these: an issue with a running step, an issue that an open PR closes, and an issue with a launch worktree.
+   Autopilot launches an issue only when its Allowed paths overlap none of these: an issue with a running step, an issue that an open PR from a branch of the repo closes, and an issue with a launch worktree.
+   A launch worktree is one directly in `<repo>-wt/`, on a branch that starts with an issue number. The owner's checkout and each other worktree reserve no paths, whatever their branch is.
+   A PR from a fork reserves no paths. The issue that it closes still gets no worker, and the issue's `skip` row names the PR.
    A closed issue counts too, until its step ends, its PR closes and its worktree is gone. A running step keeps the paths it started with until it ends, also if its issue is edited. The open PR counts also while it waits or is paused.
    An issue that cannot be read or has no readable Allowed paths reserves every path. The `skip` row names the other issue, also when no worker slot is free.
-   An issue with a launch worktree and no open PR is not launched again. Unless its worker still runs, its `skip` row names the folder. `workers/cleanup_worktrees.py` removes the worktree if its PR closed. Otherwise, remove the worktree and its branch by hand.
+   An issue with a launch worktree and no open PR is not launched again. Its `skip` row names the folder, also when the issue has `needs-owner`. `workers/cleanup_worktrees.py` removes the worktree if its PR closed. Otherwise, remove the worktree and its branch by hand.
+   While its worker still runs, the issue gets a `wait` row. With `needs-owner` it gets a `skip` row that says so. Keep that worktree until the worker ends.
    Autopilot's own running jobs and the workers that `workers/issue_check.py` finds count against `--max-workers`. A worktree without a running worker does not.
    Autopilot skips a PR from a fork and starts no step for it. The owner reviews and merges that PR by hand.
    The steps of open PRs do not wait for each other's Allowed paths. Two overlapping PRs can cost one more branch update or conflict fix.

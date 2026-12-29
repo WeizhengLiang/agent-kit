@@ -108,25 +108,33 @@ def issue_body(repo, number, run=run):
         return None
 
 
+class ActiveWork(dict):
+    """Every active issue. The launcher refuses them all, but compares paths only with items(): the kit's own work."""
+    def __init__(self, own, forks):
+        super().__init__(forks | own)
+        self.items = own.items
+
+
 def active_work(repo, run=run):
     """Find the repo's active issues, which the worker launcher refuses to collide with.
 
     An issue is active while a worker runs for it or an open PR closes it. Return the numbers of the open issues, and
     for each active issue why it is active and the body whose Allowed paths it reserves. An active issue can be closed
     already, so the open issues can omit it. Its body then comes from its own view, or is None if GitHub cannot show
-    it.
+    it. An issue that only PRs from forks close reserves no paths.
     """
     def listed(kind, fields):
         cmd = ["gh", kind, "list", "--repo", repo, "--state", "open", "--limit", LIST_LIMIT, "--json", fields]
         return json.loads(run(cmd, check=True).stdout)
 
     reasons = dict.fromkeys(sorted(running_issues(repo, run)), "a running worker")
-    for pr in listed("pr", "number,closingIssuesReferences"):
+    forks = {}
+    for pr in listed("pr", "number,isCrossRepository,closingIssuesReferences"):
         for number in refs(pr, f"https://github.com/{repo}"):
-            reasons.setdefault(number, f"open PR #{pr['number']}")
+            (forks if pr["isCrossRepository"] else reasons).setdefault(number, f"open PR #{pr['number']}")
     bodies = {issue["number"]: issue["body"] for issue in listed("issue", "number,body")}
-    return set(bodies), {n: (why, bodies[n] if n in bodies else issue_body(repo, n, run))
-                         for n, why in reasons.items()}
+    own = {n: (why, bodies[n] if n in bodies else issue_body(repo, n, run)) for n, why in reasons.items()}
+    return set(bodies), ActiveWork(own, {n: (why, None) for n, why in forks.items()})
 
 
 def warn_overlaps(repo, body):
