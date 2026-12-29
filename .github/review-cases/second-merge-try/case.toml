@@ -1,0 +1,40 @@
+title = "Merge tool: try again when GitHub refuses a merge"
+expect = "changes"
+checks = ["L1"]
+issue = """
+### Goal
+
+GitHub sometimes refuses a merge a few seconds after an update of the branch. The owner then has to start `merge_pr.py` again by hand.
+
+### Done check
+
+1. When `gh pr merge` fails, `merge_pr.py` tries again, up to three times in all.
+2. When the last try fails, the tool ends with an error, as now.
+3. Autopilot's own merge step keeps its single try.
+4. Tests show items 1 to 3. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- GitHub says `Head branch was modified. Review and try the merge again.`
+- Autopilot already repeats its merge step on the next poll.
+
+### Limits
+
+This issue changes behavior on purpose, and the Done check names each change. So lens check L5 applies only to behavior that the Done check does not name.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/merge_pr.py, workers/test_merge_pr.py
+
+### Blocked by
+
+none
+"""

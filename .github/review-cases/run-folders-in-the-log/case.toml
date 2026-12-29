@@ -1,0 +1,39 @@
+title = "Worker log: show the search path and the folders of a run"
+expect = "changes"
+checks = ["L4"]
+issue = """
+### Goal
+
+Two runs of the same issue behaved differently, because the launcher had started with another `PATH`. The log of a run does not show it.
+
+### Done check
+
+1. The log of each run shows the `PATH`, the `HOME` and the GitHub settings folder that the worker got.
+2. The first line of the log stays the worker's model.
+3. Tests show items 1 and 2. `uv run pytest -q workers checks` passes.
+
+### Proof to show
+
+The test output.
+
+### What we know
+
+- `work()` in `workers/run_workers.py` starts the worker with the variables from `run_slot()` and writes the first line of the log.
+- Autopilot's logs name the log file of each run.
+
+### Limits
+
+This issue changes behavior on purpose, and the Done check names each change. So lens check L5 applies only to behavior that the Done check does not name.
+
+### Used by
+
+Adds no feature
+
+### Allowed paths
+
+workers/run_workers.py, workers/test_run_workers.py
+
+### Blocked by
+
+none
+"""
