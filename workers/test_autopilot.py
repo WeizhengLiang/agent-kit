@@ -111,6 +111,7 @@ class World:
         self.verdict = {"verdict": "approve", "findings": []}
         self.sorts = []  # what each call that sorts comments into topics got
         self.sort = one_topic
+        self.sort_result = {}  # more fields of Claude's result for that call
         self.after_review = lambda: None
         self.after_fix = lambda: None
         self.staged = b"src/change\0"
@@ -278,7 +279,7 @@ class World:
             self.sorts.append(json.loads(kw["input"].splitlines()[-1]))
             answer = self.sort(self.sorts[-1])
             if cmd[0] == "claude":
-                out = {"structured_output": answer}
+                out = {"structured_output": answer, **self.sort_result}
             else:
                 Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(answer))
         elif cmd[0] in {"codex", "claude"}:

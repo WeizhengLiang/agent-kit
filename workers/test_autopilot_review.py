@@ -1225,6 +1225,25 @@ def test_failed_sorting_call_writes_one_row_and_the_next_run_sorts_the_same_comm
         {"1": "The tests did not run.", "2": "No test ran."}] * (1 if fault == "home" else 2)
 
 
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"subtype": "success", "result": "API Error:\noverloaded"}, "API Error: overloaded"),
+    ({"subtype": "error_during_execution"}, "error_during_execution"),
+], ids=["result", "subtype"])
+def test_claude_result_marked_as_an_error_sorts_nothing(world, fields, reason):
+    """Review of PR #190: Claude can exit with 0 and report is_error beside a valid structured_output."""
+    idle(world)
+    keep_review(world, notes=["No test ran.", "The tests did not run."])
+    world.sort_result = {"type": "result", "is_error": True, **fields}
+    assert world.execute("--reviewer", "claude") == 0
+    [row] = lens_rows(world, "lessons")
+    assert row[3] == f"sorting the review comments into topics failed: Claude reported an error: {reason}"
+    assert not topic_rows(world)
+    world.sort_result = {"type": "result", "is_error": False}
+    assert world.execute("--reviewer", "claude") == 0
+    assert len(topic_rows(world)) == 2 and len(lens_rows(world, "lessons")) == 1
+    assert [data["comments"] for data in world.sorts] == [{"1": "The tests did not run.", "2": "No test ran."}] * 2
+
+
 def test_sorting_call_with_claude_holds_a_run_slot(claude_world):
     idle(claude_world)
     keep_review(claude_world, notes=["No test ran."])

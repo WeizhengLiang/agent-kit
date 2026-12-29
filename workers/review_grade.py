@@ -275,10 +275,13 @@ def ungraded(logs, file=GRADES, days=None):
 
 
 def topics(at):
-    """Each topic by its name, in the order they came up: its id, its proposed line, and when each PR first got it."""
-    found = {}
+    """Each topic by its name, in the order they came up: its id, its proposed line, and two times for each PR: when the
+    topic first got a comment on it, and when a review made the newest one."""
+    found, reviews = {}, verdicts(at)
     for when, item, name, line in rows(at, TOPICS):
-        found.setdefault(name, (f"t{len(found) + 1}", line, {}))[2].setdefault(int(item[2:].split("-")[0]), when)
+        pr, made = int(item[2:].split("-")[0]), reviews.get(item.split("#")[0], {}).get("reviewed_at", when)
+        times = found.setdefault(name, (f"t{len(found) + 1}", line, {}))[2].setdefault(pr, [when, made])
+        times[1] = max(times[1], made)
     return found
 
 
@@ -299,13 +302,13 @@ def choices(at):
 
 def lessons(at):
     """A line for each choice of the last seven days, and one for each topic with comments on two PRs, but none for an
-    answered one. A topic that the owner skipped comes back after a comment on another PR."""
+    answered one. A topic that the owner skipped comes back after a newer comment on a PR that it did not have then."""
     answers = {item: (when, kind) for when, item, kind, _ in rows(at, ANSWERS)}
     made = [f"{item}\t{text}" for when, item, text in choices(at)
             if item not in answers and when >= now() - timedelta(days=7)]
     return made, [f"{item}\t{name} | {', '.join(f'#{pr}' for pr in sorted(prs))} | {line}"
-                  for name, (item, line, prs) in topics(at).items() if len(prs) > 1 and (
-                      item not in answers or answers[item][1] == "skip" and max(prs.values()) > answers[item][0])]
+                  for name, (item, line, prs) in topics(at).items() if len(prs) > 1 and (item not in answers or (
+                      answers[item][1] == "skip" and any(min(times) > answers[item][0] for times in prs.values())))]
 
 
 def answer(logs, item, kind, issue):
@@ -440,9 +443,7 @@ def main(argv=None):
         elif args.command == "lessons":
             with walk(logs) as at:
                 made, repeated = lessons(at)
-            if len(made) > 10:
-                made[10:] = [f"{len(made) - 10} more choices"]
-            for line in made + repeated:
+            for line in made[:10] + [f"{len(made) - 10} more choices"] * (len(made) > 10) + repeated:
                 print(line)
         else:
             print(summary(logs, args.days))

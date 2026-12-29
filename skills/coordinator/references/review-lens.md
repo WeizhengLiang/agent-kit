@@ -77,7 +77,7 @@ So give the folder's real path: the tool refuses a symlink anywhere on it, as on
    Store each answer with `answer ID keep|change|always|skip`. A topic takes only `always` or `skip`.
    `keep` accepts a choice. `change` asks for another one. `always` makes a rule of a choice or a topic. `skip` drops the item.
    For `change` and `always`, file the issue that makes the change or adds the rule first. Add its number with `--issue <number>`. The tool does not check the number.
-   Without an answer, a choice stands as the worker made it, and a topic stays on the list. A skipped topic comes back after a comment on another PR.
+   Without an answer, a choice stands as the worker made it, and a topic stays on the list. A skipped topic comes back after a new comment on another PR. An older comment that gets its topic later does not bring it back.
    A proposed line changes nothing by itself. The owner approves each rule, and an issue adds it to the lens.
 4. `list` prints each finding and note without a grade, with its id. Grade one with `grade ID useful|noise|wrong --why "<reason>"`.
    `useful` found a real problem. `noise` is true but does not matter to the judge. `wrong` is false. A second grade of the same id replaces the first.

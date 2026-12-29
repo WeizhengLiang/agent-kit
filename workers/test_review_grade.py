@@ -613,6 +613,35 @@ def test_a_topic_stays_until_an_answer_and_a_skipped_one_comes_back_with_another
     assert cli(logs, "answer", "t1", "skip") == 0 and lessons(logs, capsys) == []
 
 
+def test_an_older_comment_that_is_sorted_after_a_skip_does_not_bring_the_topic_back(logs, monkeypatch, capsys):
+    """Review of PR #190: one call sorts at most 100 comments, so an older one can get its topic after the owner's skip.
+    The time of its review counts, not the time of the sorting."""
+    def sort(*reviews):
+        with review_grade.walk(logs) as folder:
+            for path in reviews:
+                review_grade.append(folder, "review-topics.tsv", f"{path.name}#n1", TESTS, "Ignore: Tests.")
+    at(monkeypatch, 9)
+    older = keep(logs, review(pr=22, notes=["No test ran."]))
+    shown = [keep(logs, review(pr=pr, notes=["No test ran."])) for pr in (20, 21)]
+    at(monkeypatch, 8)
+    sort(*shown)
+    at(monkeypatch, 7)
+    assert cli(logs, "answer", "t1", "skip") == 0
+    at(monkeypatch, 6)
+    sort(older)
+    assert lessons(logs, capsys) == [] and "open topics" not in summary(logs, capsys)
+    at(monkeypatch, 5)
+    again = keep(logs, review(pr=20, notes=["No test ran."]))
+    at(monkeypatch, 4)
+    sort(again)
+    assert lessons(logs, capsys) == []  # a new comment, but on a PR that the owner saw
+    at(monkeypatch, 3)
+    newer = keep(logs, review(pr=22, notes=["No test ran."]))
+    at(monkeypatch, 2)
+    sort(newer)  # the owner never saw #22 under the topic, and this comment is newer than the answer
+    assert lessons(logs, capsys) == [f"t1\t{TESTS} | #20, #21, #22 | Ignore: Tests."]
+
+
 def test_a_topic_with_the_answer_always_does_not_come_back(logs, monkeypatch, capsys):
     at(monkeypatch, 2)
     sort_into(logs, TESTS, 20, 21)

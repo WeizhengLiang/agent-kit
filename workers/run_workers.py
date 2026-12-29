@@ -64,11 +64,10 @@ HomeNotReady = codex_home.HomeNotReady
 HEADER = """Read any documents the issue names. Edit only its allowed paths.
 Do not seek GitHub access, commit, push, merge or open pull requests.
 Write tests first where practical. Run the project's tests and lint if available.
-Briefly report changes, commands and results. \
-While you work, keep a list of the taste and design choices that the issue did not cover. End your report with the \
-section `## Choices`. Give at most five: the ones that the owner would notice, or that are hard to change later. For \
-each one, give your choice, the other options and your reason, as one numbered item. A question to the owner is a \
-choice too: say what you did for now. Write `None` when there are none.
+Briefly report changes, commands and results. While you work, keep a list of the taste and design choices that the \
+issue did not cover. End your report with the section `## Choices`. Give at most five: the ones that the owner would \
+notice, or that are hard to change later. For each one, give your choice, the other options and your reason, as one \
+numbered item. A question to the owner is a choice too: say what you did for now. Write `None` when there are none.
 
 The owner explicitly requests and allows one Codex usage-limit reset per task, when Codex reports that 1% or less
 of the weekly limit is left. Use it only in that case, never more than once per task. Report its use in your

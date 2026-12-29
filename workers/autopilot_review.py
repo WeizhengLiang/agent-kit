@@ -274,6 +274,8 @@ def parse_topics(raw, comments, known):
     found = {}
     try:
         answer = json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
+        if answer.get("is_error"):  # Claude can exit with 0 and add this to a valid answer
+            raise ValueError(f"Claude reported an error: {answer.get('result') or answer.get('subtype')}")
         for row in answer.get("structured_output", answer)["topics"]:  # Claude's output holds the answer
             topic, line = (" ".join(row[key].split()) for key in ("topic", "line"))
             if topic not in known and not (topic and line.startswith(("Check: ", "Ignore: "))):
@@ -285,10 +287,9 @@ def parse_topics(raw, comments, known):
 
 
 def sort_comments(logs, repo, reviewer):
-    """Have the reviewer sort the findings and notes without a topic, and store its answer beside the grades.
-
-    The comments can quote a PR, so the call has a review's restrictions, home and slot. Its folder is an empty
-    repository, so that the reviewer takes no project settings from a folder above."""
+    """Have the reviewer sort the findings and notes without a topic, and store its answer beside the grades. The
+    comments can quote a PR, so the call has a review's restrictions, home and slot. Its folder is an empty repository,
+    so that the reviewer takes no project settings from a folder above."""
     comments = review_grade.ungraded(logs, review_grade.TOPICS, days=30)[::-1][:100]
     if not comments:
         return
