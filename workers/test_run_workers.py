@@ -516,9 +516,9 @@ def only_reads(calls) -> bool:
     return all(cmd[:3] in READS or cmd[0] == "ps" for cmd in calls)
 
 
-def open_pr(number: int, *issues: int, repo: str = "octo/repo") -> dict:
-    """An open PR, as `gh pr list --json number,closingIssuesReferences` prints it."""
-    return {"number": number, "closingIssuesReferences": [
+def open_pr(number: int, *issues: int, repo: str = "octo/repo", fork: bool = False) -> dict:
+    """An open PR, as `gh pr list --json number,isCrossRepository,closingIssuesReferences` prints it."""
+    return {"number": number, "isCrossRepository": fork, "closingIssuesReferences": [
         {"number": n, "url": f"https://github.com/{repo}/issues/{n}"} for n in issues]}
 
 
@@ -558,10 +558,39 @@ def test_overlap_with_an_open_pr_is_refused(tmp_path, capsys, dry):
     assert capsys.readouterr().out == (
         "#1: failed: allowed path workers/run_workers.py overlaps #9's workers/** (#9 has open PR #15)\n")
     assert only_reads(calls)
-    for kind, fields in [("pr", "number,closingIssuesReferences"), ("issue", "number,body")]:
+    for kind, fields in [("pr", "number,isCrossRepository,closingIssuesReferences"), ("issue", "number,body")]:
         [listed] = [cmd for cmd in calls if cmd[:3] == ["gh", kind, "list"]]
         assert listed.count("--repo") == 1 and listed[listed.index("--repo") + 1] == "octo/repo"
         assert listed[listed.index("--state") + 1] == "open" and listed[listed.index("--json") + 1] == fields
+
+
+@pytest.mark.parametrize("body", [TASK, "### Goal\n\nx"], ids=["readable", "unreadable"])
+@pytest.mark.parametrize("launched", [TASK, "### Goal\n\nx"], ids=["with-paths", "without-paths"])
+def test_open_pr_from_a_fork_reserves_no_paths(tmp_path, capsys, body, launched):
+    """#188: a stranger's issue without readable Allowed paths and a PR for it from a fork stopped every launch."""
+    run, _ = fake(bodies={1: launched, 9: body}, prs=[open_pr(15, 9, fork=True)])
+    assert launch(tmp_path, run, 1) == 0
+    assert capsys.readouterr().out.startswith("#1: would run")
+
+
+@DRY_AND_REAL
+@pytest.mark.parametrize("flags", [(), ("--allow-overlap",)])
+def test_issue_with_an_open_pr_from_a_fork_is_refused(tmp_path, capsys, dry, flags):
+    run, calls = fake(bodies={9: TASK}, prs=[open_pr(15, 9, fork=True)])
+    assert launch(tmp_path, run, 9, dry=dry, flags=flags) == 1
+    assert capsys.readouterr().out == "#9: failed: #9 already has open PR #15\n"
+    assert only_reads(calls)
+
+
+@pytest.mark.parametrize("why", ["a running worker", "open PR #14"])
+def test_own_work_beside_a_pr_from_a_fork_reserves_its_paths(tmp_path, capsys, why):
+    """GitHub lists the newer PR, which comes from the fork, first. The refusal names the kit's own work."""
+    prs = [open_pr(15, 9, fork=True), *([open_pr(14, 9)] if why.startswith("open PR") else [])]
+    run, _ = fake(bodies={1: TASK, 9: "Allowed paths: workers/**"}, prs=prs,
+                  processes=running_worker(tmp_path, 9, "codex") if why == "a running worker" else "")
+    assert launch(tmp_path, run, 1) == 1
+    assert capsys.readouterr().out == (
+        f"#1: failed: allowed path workers/run_workers.py overlaps #9's workers/** (#9 has {why})\n")
 
 
 def test_disjoint_active_work_lets_an_issue_run(tmp_path, capsys):
@@ -825,7 +854,7 @@ def github(cmd, **kw):
         out = [{"number": n, "body": body} for n, body in bodies.items()]
     else:
         assert cmd[:3] == ["gh", "pr", "list"], cmd
-        out = [{"number": 15, "closingIssuesReferences": [
+        out = [{"number": 15, "isCrossRepository": False, "closingIssuesReferences": [
             {"number": 9, "url": "https://github.com/octo/repo/issues/9"}]}]
     return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
 

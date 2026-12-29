@@ -399,7 +399,7 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
                     issue(6, "y", tags=("autopilot", "needs-owner")), issue(7, "z"),
                     issue(8, "a"), issue(9, "a/x"), issue(10, "b"), issue(90), issue(91, tags=())]
     world.issues[-2]["state"] = "CLOSED"
-    world.worktrees = "worktree /tmp/elsewhere\nbranch refs/heads/8-task-8\n\n"
+    world.worktrees = f"worktree {world.repo.parent}/project-wt/8-task-8\nbranch refs/heads/8-task-8\n\n"
     world.prs = [pr(closes=7, labels=labels("needs-owner"))]
     assert world.dry() == 0
     rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
@@ -674,28 +674,47 @@ def test_unapproved_items_stay_idle_with_spare_capacity(world):
     assert not world.has("gh", "pr", "edit") and not world.has("gh", "issue", "edit")
 
 
+FORK_PR = "open closing PR #20 from a fork"
+
+
 @pytest.mark.parametrize(("state", "conclusion", "approval"), [
     ({}, "success", ("autopilot",)), ({}, "failure", ("autopilot",)),
     ({"mergeStateStatus": "BEHIND"}, "success", ("autopilot",)),
     ({"labels": labels("autopilot-fix-2")}, "failure", ("autopilot",)),
-    ({"labels": labels("needs-owner")}, "success", ("autopilot",)), ({}, "success", ()),
-], ids=["passed", "failed", "behind", "fixes-used", "paused", "issue-not-approved"])
+    ({"labels": labels("needs-owner")}, "success", ("autopilot",)), ({}, "success", ("autopilot", "needs-owner")),
+    ({}, "success", ()),
+], ids=["passed", "failed", "behind", "fixes-used", "paused", "issue-paused", "issue-not-approved"])
 def test_pr_from_a_fork_gets_only_a_skip_row_each_poll(world, state, conclusion, approval):
     """#173: a stranger's PR that closed an approved issue got a review and a merge once its checks passed. The owner
-    reviews and merges it. It stays an open PR of its issue, which gets no worker and keeps its paths from #2."""
+    reviews and merges it. It stays an open PR of its issue, which gets no worker. The issue's row names the PR."""
     world.issues = [issue(1, tags=approval)]
-    if approval:
-        world.issues.append(issue(2, "src/file.py"))
     world.prs = [pr(isCrossRepository=True, **state)]
     world.checks = [check(name=REQUIRED, conclusion=conclusion)]
     assert ap.main(["--repo", str(world.repo), "--interval", "1"],
                    start_job=lambda job, scratch: pytest.fail(f"started {job.item} {job.action}")) == 0
     poll = [["pr#20", "skip", "PR comes from a fork; the owner reviews and merges it"]]
     if approval:
-        poll += [["issue#1", "skip", "open closing PR"],
-                 ["issue#2", "skip", "allowed path src/file.py overlaps #1's src/**"]]
+        poll += [["issue#1", "skip", f"issue has needs-owner; {FORK_PR}" if "needs-owner" in approval else FORK_PR]]
     assert [r[1:4] for r in world.rows() if r[1] != "queue"] == poll * 2  # the run stops after two empty ticks
     assert all(c[0] in {"git", "ps"} or c[2] in {"list", "view"} or c[1:3] == ["label", "create"] for c in world.calls)
+
+
+@pytest.mark.parametrize("held_by", ["", "pr", "worktree", "worker"])
+@pytest.mark.parametrize(("paths", "kept"), [("src/**", "src/**"), ("_No response_", "**")],
+                         ids=["readable", "unreadable"])
+def test_pr_from_a_fork_reserves_no_paths(world, capsys, paths, kept, held_by):
+    """#188: a stranger's issue without readable Allowed paths and a PR for it from a fork stopped every launch. The
+    kit's own work on the same issue still reserves its paths."""
+    world.issues = [issue(1, paths, tags=()), issue(2, "src/file.py")]
+    world.prs = [pr(isCrossRepository=True)]
+    if held_by == "pr":
+        world.prs.append(pr(21, headRefName="1-task-1"))
+    elif held_by:
+        running_worker(world, 1)
+        world.processes *= held_by == "worker"
+    rows = dry_rows(world, capsys)
+    assert [r for r in rows if r[0] == "issue#2"] == [
+        ["issue#2", "skip", f"allowed path src/file.py overlaps #1's {kept}"] if held_by else ["issue#2", *LAUNCH]]
 
 
 def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
@@ -704,13 +723,14 @@ def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
     world.prs = []
     world.issues = [issue(1, "src/changed.py"), issue(2, "docs/**"), issue(3, "other"), issue(4, "other"),
                     issue(5, "docs/file.md"), issue(9, "src/**")]
-    world.worktrees = "worktree /tmp/existing\nbranch refs/heads/9-task-9\n\n"
+    folder = world.repo.parent / "project-wt/9-task-9"
+    world.worktrees = f"worktree {folder}\nbranch refs/heads/9-task-9\n\n"
     rows = dry_rows(world, capsys, "--max-workers", "1")
     assert [r for r in rows if r[0].startswith("issue#")] == [
         ["issue#1", "skip", "allowed path src/changed.py overlaps #9's src/**"], ["issue#2", *LAUNCH],
         ["issue#3", *AT_CAPACITY], ["issue#4", *AT_CAPACITY],
         ["issue#5", "skip", "allowed path docs/file.md overlaps #2's docs/**"],
-        ["issue#9", "skip", left_in("/tmp/existing")]]
+        ["issue#9", "skip", left_in(folder)]]
 
 
 @pytest.mark.parametrize("state", ["waiting", "paused", "issue-not-approved"])
@@ -924,6 +944,40 @@ def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_stops_a_second_l
     assert [r for r in rows if r[0] != "queue"] == [
         REVIEW, *([["issue#76", "skip", left_in(folder)]] if first != "issue-not-approved" else []),
         ["issue#89", "skip", "open closing PR"], LAUNCH_OVERLAP, ["issue#111", *LAUNCH]]
+
+
+@pytest.mark.parametrize("folder", ["project", "other-wt/76-task-76", "project-wt/old/76-task-76", "76-task-76"])
+def test_worktree_outside_the_worktree_folder_reserves_no_paths(world, capsys, folder):
+    """#188: a branch such as 2026-december in the owner's checkout reserved every path, as #2026 does not exist."""
+    world.prs = []
+    world.issues = [issue(76, "workers/**"), issue(110, "docs/**")]
+    kept = world.repo.parent / "project-wt/76-task-76"
+
+    def listed(path, branch):
+        return f"worktree {path}\nHEAD {HEAD}\nbranch refs/heads/{branch}\n\n"
+    outside = "".join(listed(world.repo.parent / folder, branch) for branch in ("2026-december", "76-task-76"))
+    world.worktrees = outside
+    assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [["issue#76", *LAUNCH], ["issue#110", *LAUNCH]]
+    world.worktrees = listed(kept, "76-task-76") + outside  # the row names the launch worktree, not a later one
+    assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [
+        ["issue#76", "skip", left_in(kept)], ["issue#110", *LAUNCH]]
+
+
+@pytest.mark.parametrize("state", ["left", "running", "open-pr", "no-worktree"])
+def test_paused_issue_with_a_launch_worktree_names_its_folder(world, capsys, state):
+    """#188: the row said only that the issue has needs-owner, while its worktree kept its paths from other launches.
+    The row never asks the owner to remove the worktree of a worker that still runs."""
+    world.issues = [issue(76, "workers/**", tags=("autopilot", "needs-owner"))]
+    world.prs = [pr(107, 76)] if state == "open-pr" else []
+    if state != "no-worktree":
+        running_worker(world, 76)
+    if state != "running":
+        world.processes = ""
+    folder = world.repo.parent / "project-wt/76-task-76"
+    left = {"left": f"; {left_in(folder)}",
+            "running": f"; no open PR, but a launch worktree is left in {folder}: worker already running"}
+    assert [r for r in dry_rows(world, capsys) if r[0] == "issue#76"] == [
+        ["issue#76", "skip", "issue has needs-owner" + left.get(state, "")]]
 
 
 def running_worker(world, n):

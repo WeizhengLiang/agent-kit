@@ -126,10 +126,12 @@ class Queue:
 
         issues = {i["number"]: i for i in listed("issue", ISSUE_FIELDS)}
         prs = listed("pr", PR_FIELDS)
-        linked = {n for p in prs for n in refs(p, url)}
+        linked = {n for p in prs if not p["isCrossRepository"] for n in refs(p, url)}
+        forks = {n: p["number"] for p in prs if p["isCrossRepository"] for n in refs(p, url)}  # they reserve no paths
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
         folders = {int(n): path for path, n in  # git lists a worktree's HEAD, then its branch
-                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)}
+                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)
+                   if Path(path).parent == worktree_root(Path(self.repo))}  # any other worktree is not a launch's
         busy = self.running.keys() | issue_check.running_issues(remote)  # the issues that take a worker slot
         # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree, also
         # of a closed one, which the open issues omit. One that GitHub cannot show has no body and reserves every path.
@@ -260,17 +262,21 @@ class Queue:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, issue, "launch",
                       engine=self.args.engine)
-            if not approved(issue) or n in linked:
-                job.record("skip", "issue has needs-owner" if "needs-owner" in tags(issue) else "open closing PR")
+            skips = [] if approved(issue) else ["issue has needs-owner"]
+            if n in forks:
+                skips.append(f"open closing PR #{forks[n]} from a fork")
+            elif n in linked:
+                skips = skips or ["open closing PR"]
+            elif n in folders and (skips or n not in busy):
+                skips.append(f"no open PR, but a launch worktree is left in {folders[n]}: " + (
+                    "worker already running" if n in busy else "workers/cleanup_worktrees.py removes it if its PR "
+                    "closed, else remove it and its branch by hand"))
+            if skips:
+                job.record("skip", "; ".join(skips))
                 continue
             if n in busy:
                 active = True
                 job.record("wait", "worker already running")
-                continue
-            if n in folders:
-                job.record("skip", f"no open PR, but a launch worktree is left in {folders[n]}: "
-                                   "workers/cleanup_worktrees.py removes it if its PR closed, else remove it and its "
-                                   "branch by hand")
                 continue
             try:
                 issue_check.check_used_by(remote, issue["body"])
