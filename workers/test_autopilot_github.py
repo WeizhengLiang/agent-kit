@@ -12,6 +12,7 @@ import autopilot as ap
 import autopilot_github
 import issue_check
 import kit_map
+import run_workers
 import setup_claude_home
 import setup_codex_home
 from test_setup_claude_home import ready_claude_home
@@ -68,8 +69,9 @@ def network(monkeypatch):
         net.waits.append(seconds)
         net.clock += seconds
     monkeypatch.setattr(subprocess, "run", command)
-    monkeypatch.setattr(autopilot_github, "monotonic", lambda: net.clock)
-    monkeypatch.setattr(autopilot_github, "sleep", sleep)
+    for module in (autopilot_github, run_workers):
+        monkeypatch.setattr(module, "monotonic", lambda: net.clock)
+    monkeypatch.setattr(run_workers, "sleep", sleep)
     return net
 
 
@@ -143,6 +145,18 @@ def test_wait_that_would_pass_the_deadline(network, deadline, timeouts):
     finally:
         ap.DEADLINE.reset(token)
     assert network.timeouts == timeouts and network.waits == [5, 15][:len(timeouts) - 1]
+
+
+def test_new_try_can_run_another_step(network):
+    """A write needs a check before each new try. A network failure of that check counts as a failed try."""
+    network.errors = [HANDSHAKE, HANDSHAKE]
+
+    def again():
+        autopilot_github.run(["git", "status"])  # a check, which does not run again by itself
+        return "found"
+    assert run_workers.retry(lambda: autopilot_github.run(["gh", "pr", "create"]), again=again) == "found"
+    assert network.calls == [["gh", "pr", "create"], ["git", "status"], ["git", "status"]]
+    assert network.waits == [5, 15]
 
 
 def test_command_that_reaches_its_own_time_limit_runs_once(network, monkeypatch):

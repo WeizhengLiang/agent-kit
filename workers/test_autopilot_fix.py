@@ -1,4 +1,5 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
+import json
 import os
 import shutil
 import stat
@@ -568,3 +569,109 @@ def test_claude_run_frees_its_slot_before_it_removes_its_temp_folder(claude_worl
     seen = watch_temp_folders(claude_world.claude_home, monkeypatch)
     assert claude_world.execute() == 0 and claude_world.slots == [1]
     assert seen == [0]
+
+
+IO_TIMEOUT = 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout'
+NO_HOST = "fatal: unable to access 'https://github.com/octo/project.git/': Could not resolve host: github.com"
+
+
+@pytest.fixture
+def bad_network(world, monkeypatch):
+    """The world's commands on a bad network. fail(prefix, errors, arrives) makes the next runs of a command fail with
+    these errors, and arrives says whether GitHub still does what the failed run asked. waits are the launcher's."""
+    faults, world.waits, world.during_wait = [], [], lambda: None
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "pr", "list"] and "--head" in cmd:
+            world.calls.append(list(cmd))
+            found = [p for p in world.prs if p["state"] == "OPEN" and p["headRefName"] == cmd[cmd.index("--head") + 1]]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(found), "")
+        prefix, errors, arrives = next((f for f in faults if cmd[:len(f[0])] == f[0] and f[1]), (None, [], True))
+        if arrives:
+            done = world.run(cmd, **kw)
+            if cmd[:3] == ["gh", "pr", "create"]:
+                world.prs[-1]["headRefName"] = cmd[cmd.index("--head") + 1]
+        else:
+            world.calls.append(list(cmd))
+        if errors:
+            raise subprocess.CalledProcessError(1, cmd, stderr=errors.pop(0))
+        return done
+
+    def sleep(seconds):
+        world.waits.append(seconds)
+        world.clock += seconds
+        world.during_wait()
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(run_workers, "monotonic", lambda: world.clock)
+    monkeypatch.setattr(run_workers, "sleep", sleep)
+    world.fail = lambda prefix, errors, arrives=False: faults.append((prefix.split(), errors, arrives))
+    world.count = lambda prefix: sum(c[:len(prefix.split())] == prefix.split() for c in world.calls)
+    return world
+
+
+@pytest.mark.parametrize("arrives", [True, False], ids=["GitHub made the PR", "GitHub made no PR"])
+def test_launch_whose_pr_answer_is_lost_records_one_pr(bad_network, arrives):
+    w = bad_network
+    w.prs = []
+    w.fail("git push", [NO_HOST])
+    w.fail("gh pr create", [IO_TIMEOUT], arrives)
+    assert w.execute() == 0
+    assert w.waits == [5, 5] and w.count("git push") == 2 and w.count("gh pr create") == 2 - arrives
+    assert len(w.prs) == 1 and w.prs[0]["state"] == "MERGED"
+    rows = [r[2:4] for r in w.rows() if r[1] == "issue#1"]
+    assert [r for r in rows if r[0] in ("opened", "failure")] == [["opened", f"#1: {w.prs[0]['url']}"]], rows
+
+
+@pytest.mark.parametrize("step", ["git push", "gh pr create"])
+def test_owner_can_pause_a_launch_between_two_tries(bad_network, step):
+    w = bad_network
+    w.prs = []
+    w.fail(step, [IO_TIMEOUT])
+    w.during_wait = lambda: w.issues[0]["labels"].extend(labels("needs-owner"))
+    w.execute()
+    assert w.count(step) == 1 and not w.prs
+    assert ["skip", "issue closed, paused or edited"] in [r[2:4] for r in w.rows()]
+
+
+@pytest.mark.parametrize(("seconds", "waits"), [(4, []), (12, [5]), (30, [5, 15])])
+@pytest.mark.parametrize("step", ["git push", "gh pr create", "fix"])
+def test_no_new_try_passes_the_time_limit_of_the_run(bad_network, step, seconds, waits):
+    w = bad_network
+    if step == "fix":  # the last round, so no second round pushes in the time left
+        w.prs[0]["labels"] = labels(ap.FIX_LABELS[0])
+        w.checks = [check(conclusion="failure")]
+    else:
+        w.prs = []
+    command = "git push" if step == "fix" else step
+    w.fail(command, [IO_TIMEOUT] * 9)
+    w.execute("--hours", str(seconds / 3600))
+    assert w.waits == waits and w.count(command) == len(waits) + 1
+    assert any(r[2] == "failure" and "i/o timeout" in r[3] for r in w.rows())
+
+
+@pytest.mark.parametrize("round_", [1, 2])
+@pytest.mark.parametrize("arrives", [True, False], ids=["origin took the push", "origin got no push"])
+def test_push_of_a_fix_round_runs_again_after_a_network_failure(bad_network, arrives, round_):
+    w = bad_network
+    pull = w.prs[0]
+    pull["labels"] = labels(*ap.FIX_LABELS[:round_ - 1])
+    w.checks = [check(conclusion="failure")]
+    w.fail("git push", [NO_HOST, "Connection reset by peer"], arrives)
+    assert w.execute() == 0
+    pushes = [c for c in w.calls if c[:2] == ["git", "push"]]
+    assert w.waits == [5, 15] and pushes == [["git", "push", "origin", f"{COMMIT}:refs/heads/topic-20"]] * 3
+    rows = [r[2:4] for r in w.rows() if r[1] == "pr#20"]
+    assert [r[1].split(",")[0] for r in rows if r[0] == "push"] == [f"{ap.FIX_LABELS[round_ - 1]} {COMMIT}"]
+    assert not any(r[0] == "failure" for r in rows) and pull["state"] == "MERGED"
+    assert ap.tags(pull) == set(ap.FIX_LABELS[:round_])
+
+
+def test_owner_can_pause_a_fix_round_between_two_pushes(bad_network):
+    w = bad_network
+    w.checks = [check(conclusion="failure")]
+    w.fail("git push", [NO_HOST])
+    w.during_wait = lambda: w.prs[0]["labels"].extend(labels("needs-owner"))
+    w.execute()
+    assert w.waits == [5] and w.count("git push") == 1 and w.prs[0]["headRefOid"] == HEAD
+    assert ["skip", "PR has needs-owner"] in [r[2:4] for r in w.rows()]
+    assert ap.tags(w.prs[0]) == {ap.FIX_LABELS[0], "needs-owner"}
