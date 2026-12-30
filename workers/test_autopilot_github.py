@@ -1,9 +1,13 @@
-"""Exercise the run deadline that worker-home checks share, and the retry of a read after a network failure.
+"""Exercise the run deadline that worker-home checks and pushes keep, and the retry of a read after a network failure.
 
 The queue tests in test_autopilot.py cover the GitHub reads and issue parsing in autopilot_github.py.
 """
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -182,3 +186,71 @@ def test_other_scripts_get_the_retry(network, monkeypatch, read):
     reads = [cmd for cmd in network.calls if cmd[0] == "gh"]
     assert reads and all(reads.count(cmd) == 2 for cmd in reads)
     assert network.waits == [5] * (len(reads) // 2)
+
+
+# An SSH that fails at its first run. From then on it hangs with a child, and only SIGKILL ends the two.
+HANGING_SSH = """#!/bin/sh
+trap '' HUP INT TERM PIPE
+if mkdir "$0.failed" 2>/dev/null; then
+    echo "ssh: connect to host github.com port 22: Operation timed out" >&2
+    exit 255
+fi
+sleep 60 &
+echo "$$ $!" > "$0.new" && mv "$0.new" "$0.pids"
+wait
+"""
+# An item's process whose push runs again at once.
+PUSHING_ITEM = """
+import sys
+from time import monotonic
+import autopilot_github, run_workers
+run_workers.RETRY_WAITS = (0, 0, 0)
+deadline = monotonic() + float(sys.argv[1])
+autopilot_github.DEADLINE.set(deadline)
+run_workers.retry(lambda: autopilot_github.run(["git", "push", "origin", "main"]), deadline)
+"""
+
+
+def wait_for(condition, seconds=20):
+    end = monotonic() + seconds
+    while not (result := condition()) and monotonic() < end:
+        sleep(.02)
+    return result
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("end", ["deadline", "stop"])
+def test_no_process_of_a_hanging_push_outlives_its_item(tmp_path, end):
+    """Codex review of PR #228: at the deadline only Git ended, and its SSH could still push after the item's exit. The
+    coordinator can also stop the item first, and then the item itself cannot end its push."""
+    ssh, pids, log = tmp_path / "ssh", tmp_path / "ssh.pids", tmp_path / "item.log"
+    ssh.write_text(HANGING_SSH)
+    ssh.chmod(0o755)
+    env = os.environ | {"GIT_SSH": str(ssh), "GIT_SSH_VARIANT": "simple", "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_NOSYSTEM": "1", "PYTHONPATH": str(Path(ap.__file__).parent)}
+    env.pop("GIT_SSH_COMMAND", None)  # Git prefers it
+    for args in ("init -q -b main", "remote add origin ssh://git@github.invalid/octo/project.git",
+                 "-c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x"):
+        subprocess.run(["git", *args.split()], cwd=tmp_path, env=env, check=True)
+    with log.open("w") as out:
+        item = subprocess.Popen([sys.executable, "-c", PUSHING_ITEM, "3" if end == "deadline" else "60"], cwd=tmp_path,
+                                env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    push = []
+    try:
+        assert wait_for(pids.exists), log.read_text()
+        push = [int(pid) for pid in pids.read_text().split()]
+        if end == "deadline":
+            assert item.wait(timeout=20) == 1 and "TimeoutExpired" in log.read_text()
+        ap.stop_job(item)
+        assert wait_for(lambda: not any(map(alive, push)), 5), "the push still runs"
+    finally:
+        ap.stop_job(item)
+        for pid in filter(alive, push):
+            os.kill(pid, 9)

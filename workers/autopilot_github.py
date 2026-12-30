@@ -55,9 +55,14 @@ def run(cmd, **kw):
     kw.setdefault("check", True)
     limit = kw.pop("timeout", 60)
 
-    def step():
-        return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw)
-    return launcher.retry(step, DEADLINE.get()) if is_read(cmd) else step()
+    def step(**group):
+        return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw, **group)
+    if cmd[:2] != ["git", "push"]:
+        return launcher.retry(step, DEADLINE.get()) if is_read(cmd) else step()
+    # Git's transport outlives a killed Git. So a push runs in the process group of a guard, which kills the group when
+    # its stdin closes: after the push, at the time limit, or when the coordinator kills this process.
+    with subprocess.Popen(["/bin/sh", "-c", "read _; kill -9 0"], stdin=subprocess.PIPE, process_group=0) as guard:
+        return step(process_group=guard.pid)
 
 
 def gh(repo, *args):
