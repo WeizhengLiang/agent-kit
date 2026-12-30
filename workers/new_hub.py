@@ -629,7 +629,7 @@ class MissingRepoSetup(ValueError):
 class Report:
     def __init__(self):
         self.failed = False
-        self.failures = []
+        self.unanswered = []  # each failed read of GitHub, with its error. It shows no missing part.
         self.needs_setup = {}
 
     @contextmanager
@@ -639,10 +639,11 @@ class Report:
         except ERRORS as exc:
             print(f"FAIL {name}: {detail(exc)}")
             self.failed = True
-            self.failures.append((name, exc))
             if setup and isinstance(exc, MissingRepoSetup):
                 repo, item = setup
                 self.needs_setup.setdefault(repo, set()).add(item)
+            elif setup or "gh" in getattr(exc, "cmd", ()):
+                self.unanswered.append(f"{name}: {detail(exc)}")
         else:
             print(f"OK {name}")
 
@@ -722,15 +723,15 @@ def check_repo(report, hub, repo, check, create_labels):
             raise
         if form.get("type") != "file":
             raise MissingRepoSetup("expected .github/ISSUE_TEMPLATE/task.yml")
-    with report.item(f"{repo} test run on main", setup=(repo, "form")):  # the same first PR adds both
+    with report.item(f"{repo} test run on main", setup=(repo, "workflow")):
         query = ('query={ repository(owner: "%s", name: "%s") { object(expression: "refs/heads/main:.github/workflows"'
-                 ") { ... on Tree { entries { object { ... on Blob { text } } } } } } }") % tuple(repo.split("/"))
-        texts = command("gh", "api", "graphql", "-f", query, "--jq",
-                        ".data.repository.object.entries[]?.object.text // empty")
+                 ") { ... on Tree { entries { name object { ... on Blob { text } } } } } } }") % tuple(repo.split("/"))
+        texts = command("gh", "api", "graphql", "-f", query, "--jq",  # GitHub runs no file with another ending
+                        '.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty')
         if not any(re.fullmatch(pattern, check) for pattern in check_names(texts)):
             raise MissingRepoSetup(f"no job in .github/workflows reports the check {check!r}")
     labels = None
-    with report.item(f"{repo} autopilot label list"):
+    with report.item(f"{repo} autopilot label list", setup=(repo, "labels")):
         labels = repo_labels(repo)
     if labels is not None:
         for name in LABELS:
@@ -746,7 +747,7 @@ def is_kit(repo):
         return False
 
 
-def check_agent_guide(repo):
+def check_agent_guide(report, repo):
     """Warn when a worker would start without the repo's agent guide. Codex reads AGENTS.md, and Claude Code reads it
     only through the import in CLAUDE.md. The warning is no setup item, so it changes no exit status."""
     if is_kit(repo):
@@ -757,7 +758,9 @@ def check_agent_guide(repo):
             text = command("gh", "api", "-H", "Accept: application/vnd.github.raw+json",
                            f"repos/{repo}/contents/{name}?ref=main")
         except ERRORS as exc:
-            return f"{name} is missing" if "HTTP 404" in detail(exc) else f"could not read {name}: {detail(exc)}"
+            missing = "HTTP 404" in detail(exc)
+            report.unanswered += [f"{repo} agent guide on main, {name}: {detail(exc)}"] * (not missing)
+            return f"{name} is missing" if missing else f"could not read {name}: {detail(exc)}"
         lines = [line.strip() for line in text.splitlines()]
         if name == "AGENTS.md" and any(line.startswith("<!-- agent-kit template:") for line in lines):
             return "AGENTS.md still has its template line"
@@ -774,7 +777,7 @@ def print_setup_steps(hub, repo, check, missing, public):
     print(f"First setup for {repo}")
     if "settings" in missing:
         print(f"  1. Configure repo settings with {shlex.join(merge_settings(repo))}")
-    if "form" in missing:
+    if {"form", "workflow"} & missing:  # one first PR adds both
         # A public repo runs the code of every PR branch, so no CI_RUNS_ON variable may send its jobs to a
         # self-hosted runner.
         runner = (f"{repo} is public, so set each job's runs-on to ubuntu-latest in the copied workflow. "
@@ -849,8 +852,7 @@ def needs_codex_home():
     return "codex" in engines.split(",") if engines else has_codex_home()
 
 
-def check_hub(hub, create_labels, codex_skills=False):  # with codex_skills, a missing one fails as one for Claude does
-    report = Report()
+def check_hub(report, hub, create_labels, codex_skills=False):  # with codex_skills, a missing one fails too
     with report.item("gh auth status"):
         command("gh", "auth", "status")
     repos = {}
@@ -888,7 +890,7 @@ def check_hub(hub, create_labels, codex_skills=False):  # with codex_skills, a m
     for repo, check in repos.items():
         if check_repo(report, hub, repo, check, create_labels) == "public":
             public.add(repo)
-        check_agent_guide(repo)
+        check_agent_guide(report, repo)
     # Builds use either engine (the stack's build row picks the default), and autopilot reviews with
     # Codex by default, so both worker homes must be ready. A kit user who builds with Claude only has no Codex home.
     homes = [("worker Claude home", setup_claude_home)]
@@ -976,7 +978,7 @@ def main(argv=None):
             return 0
         hub = args.hub.expanduser().resolve()
         if args.check:
-            return check_hub(hub, args.create_labels)
+            return check_hub(Report(), hub, args.create_labels)
         with registry_lock():
             install(hub, args.repo, args.kit_owner, args.adopt, args.dry_run, args.required_check, args.create_repo,
                     args.public)

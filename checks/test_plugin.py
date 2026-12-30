@@ -638,9 +638,12 @@ def test_setup_names_the_steps_on_github_before_it_starts_with_an_existing_repo(
     assert "First setup for team/product" in next_step(started)
 
 
-def test_setup_lists_the_test_run_when_its_job_reports_another_check(tmp_path):
-    """A job with the ID `ci` and the name `Tests` reports the check `Tests`, so autopilot would wait for `ci`."""
-    home, setup = existing_repo(tmp_path, **DONE | {"workflow": "jobs:\n  ci:\n    name: Tests\n"})
+@pytest.mark.parametrize("workflow", ["jobs:\n  ci:\n    name: Tests\n", {"ci.yml.disabled": DONE["workflow"]}],
+                         ids=["another-check", "no-workflow-file"])
+def test_setup_lists_the_test_run_when_no_workflow_reports_its_check(tmp_path, workflow):
+    """A job with the ID `ci` and the name `Tests` reports the check `Tests`, so autopilot would wait for `ci`. GitHub
+    runs only a file whose name ends with .yml or .yaml."""
+    home, setup = existing_repo(tmp_path, **DONE | {"workflow": workflow})
     asked = next_step(setup())
     assert asked.startswith("answer yes or no: ") and [
         part for part, text in STEPS.items() if text in asked] == ["workflow"]
@@ -666,13 +669,16 @@ def test_a_part_that_github_does_not_show_is_a_step_too(tmp_path):
 # Issue #224, item 2: GitHub does not answer a read
 
 
-@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "new-repo"])
-@pytest.mark.parametrize(("read", "name", "error"), [
+READS = [
     (PROTECTION, "main protection (ci, strict)", "gh: Service Unavailable (HTTP 503)"),
     (PROTECTION, "main protection (ci, strict)", "gh: API rate limit exceeded for user ID 1. (HTTP 403)"),
     ("task.yml", "issue form on main", "error connecting to api.github.com"),
     ("graphql", "test run on main", "gh: Bad Gateway (HTTP 502)"),
-    ("label list", "autopilot label list", "HTTP 504: Gateway Timeout (https://api.github.com/graphql)")])
+    ("label list", "autopilot label list", "HTTP 504: Gateway Timeout (https://api.github.com/graphql)")]
+
+
+@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "new-repo"])
+@pytest.mark.parametrize(("read", "name", "error"), READS)
 def test_a_read_that_github_does_not_answer_is_an_error_and_no_missing_part(tmp_path, parts, read, name, error):
     home, setup = existing_repo(tmp_path, **parts | {"errors": {read: error}})
     failed = setup()
@@ -706,6 +712,41 @@ def test_a_yes_starts_nothing_when_github_does_not_answer_a_read(tmp_path):
     failed = say_yes(setup)
     assert "test run on main: gh: Bad Gateway (HTTP 502)" in next_step(failed) and "yes or no" not in failed.stdout
     assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize(("read", "name", "error"), [
+    *READS, ("contents/AGENTS.md", "agent guide on main, AGENTS.md", "gh: Service Unavailable (HTTP 503)")])
+def test_setup_clones_nothing_when_github_does_not_answer_a_read_of_the_hub_check(
+        tmp_path, registered, read, name, error):
+    """The hub exists and its checkout is gone. Without a list of the projects, no update runs before the check. GitHub
+    then answers the second check, which would hide the error."""
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    shutil.rmtree(hub / "product")
+    if not registered:
+        (home / ".agent-kit/hubs.toml").unlink()
+    gh_state(tmp_path, errors={read: error}, errors_once=not registered)
+    before, count = snapshot(hub), len(calls(tmp_path))
+    failed = setup()
+    assert failed.returncode == 1 and next_step(failed).startswith(
+        f"fix {project_label(hub)}:\n  could not check team/product {name}: {error}")
+    assert "misses parts" not in failed.stdout and "missing clone" not in next_step(failed)
+    assert snapshot(hub) == before and not any(cmd[:2] == ["repo", "clone"] for cmd in calls(tmp_path)[count:])
+    gh_state(tmp_path, errors={})
+    assert setup().returncode == 0 and (hub / "product/.git").is_dir()
+
+
+def test_a_missing_part_on_github_does_not_stop_the_clone_of_a_registered_project(tmp_path):
+    """An answer that the plan has no branch protection is a missing part, and no failed read."""
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    shutil.rmtree(hub / "product")
+    refusal = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+    gh_state(tmp_path, errors={PROTECTION: refusal})
+    done = setup()
+    assert (hub / "product/.git").is_dir() and "team/product misses parts on GitHub" in next_step(done)
+    assert refusal in next_step(done) and "could not check" not in done.stdout
 
 
 def test_an_existing_repo_that_misses_nothing_starts_without_a_question(tmp_path):
@@ -1004,6 +1045,23 @@ def test_setup_finishes_the_update_that_a_worker_home_stopped(tmp_path):
     assert "The update stopped at the worker homes: codex debug models failed: synthetic: offline\n" in done.stdout
     assert done.returncode == 0 and f"  {second}: updated\n" in done.stdout and "\nSetup is complete. " in done.stdout
     assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
+
+
+def test_the_update_shows_a_failed_model_list_command_of_a_home_that_it_repaired(tmp_path):
+    """Issue #224, item 5. An old command guard starts the command, and the saved list of models is still right."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    guard, codex = home / ".codex-workers/rules/codex-guard.rules", tmp_path / "bin/codex"
+    guard.write_text("# an older guard\n")
+    codex.rename(tmp_path / "ready-codex")
+    codex.write_text(f"""#!/bin/sh
+[ "$1" = debug ] || exec "{tmp_path}/ready-codex" "$@"
+echo 'synthetic: HTTP 401 for the model list'; echo 'synthetic: login expired' >&2; exit 7
+""")
+    codex.chmod(0o755)
+    done = setup()
+    assert ("\nThe Codex worker home is ready, but codex debug models failed: synthetic: login expired\n"
+            "synthetic: HTTP 401 for the model list\nProjects:\n") in done.stdout
+    assert done.returncode == 0 and guard.read_bytes() == (KIT / "hooks/codex-guard.rules").read_bytes()
 
 
 @pytest.mark.parametrize("missing", ["hook", "hook and checkout"])

@@ -76,15 +76,17 @@ elif args[:2] == ["auth", "status"] and "--json" in args:
                "scopes": state.get("scopes", "gist, read:org, repo, workflow")}
     print(json.dumps({"hosts": {"github.com": [account]} if state["login"] else {}}))
 elif args[:3] == ["api", "graphql", "-f"] and args[4:] == [
-        "--jq", ".data.repository.object.entries[]?.object.text // empty"]:
-    # The text of each workflow: the one that --create-repo pushed, else the state's.
+        "--jq", '.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty']:
+    # The text of each workflow file: the one that --create-repo pushed, else the state's, by name or only the text.
     query = args[3]
     assert query.startswith('query={ repository(owner: "') and query.count("{") == query.count("}"), query
     assert 'object(expression: "refs/heads/main:.github/workflows")' in query, query
+    assert "entries { name object {" in query, query
     if remote.exists():
         print(subprocess.check_output(["git", "--git-dir", remote, "show", "main:.github/workflows/ci.yml"], text=True))
-    elif state.get("workflow"):
-        print(state["workflow"])
+    elif workflow := state.get("workflow"):
+        files = workflow if isinstance(workflow, dict) else {"ci.yml": workflow}
+        print(*[text for name, text in files.items() if name.endswith((".yml", ".yaml"))], sep="\\n")
 elif args[0] == "api" and args[1:-1] in ([], ["-H", "Accept: application/vnd.github.raw+json"]):
     endpoint = args[-1]
     if endpoint.endswith("/branches/main/protection"):
@@ -586,6 +588,37 @@ def test_check_names_a_test_run_that_is_missing_beside_the_issue_form(offline, c
 def test_check_finds_the_job_of_the_required_check(offline, capsys, check, workflow):
     """The name of a job replaces its ID. A matrix and a called workflow add to the name."""
     assert failures_of_check(offline, capsys, check, workflow=workflow) == ([], [])
+
+
+@pytest.mark.parametrize(("names", "found"), [
+    (["ci.yml"], True), (["ci.yaml"], True), (["ci.yml.disabled", "ci.yml"], True), (["ci.yml.disabled"], False),
+    (["ci.yaml.bak", "ci.yml~", "README.md", "ciyml", "yml"], False)])
+def test_only_a_file_that_github_runs_counts_as_a_test_run(offline, capsys, names, found):
+    failures, steps = failures_of_check(offline, capsys, workflow={
+        "lint.yml": "jobs:\n  lint:\n", **dict.fromkeys(names, "jobs:\n  ci:\n")})
+    assert (failures, steps) == (([], []) if found else (
+        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."]))
+
+
+def test_the_report_of_a_hub_check_keeps_the_reads_that_github_did_not_answer(offline, capsys):
+    """Setup starts nothing after such a read. A missing part and a problem on this Mac are no failed read."""
+    import new_hub
+    owner_hub()
+    assert run(offline, "--repo", "team/product") == 0
+    repo_state(offline, protection=None, kit_labels=[])
+    shutil.rmtree(offline / "product")
+    (offline / "CLAUDE.md").unlink()
+
+    def unanswered():
+        new_hub.check_hub(report := new_hub.Report(), offline, create_labels=False)
+        assert report.failed and report.needs_setup["team/product"] >= {"protection"}
+        return report.unanswered
+    assert unanswered() == []
+    error = "gh: Bad Gateway (HTTP 502)"
+    repo_state(offline, errors={"label list": error, "contents/AGENTS.md": error, "graphql": error})
+    assert unanswered() == [f"{name}: {error}" for name in (
+        f"kit issue label from:{offline.name}", "team/product test run on main", "team/product autopilot label list",
+        "team/product agent guide on main, AGENTS.md")]
 
 
 def test_an_unanswered_read_of_the_workflows_is_no_missing_test_run(offline, capsys):

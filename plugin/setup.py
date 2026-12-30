@@ -38,15 +38,15 @@ QUESTIONS = {
                   "Default: public",
 }
 READERS = {"public": "everyone", "private": "only people with access"}
-# What only the user can do in a repository that exists, by the name of the part in the hub check of new_hub.py
+# What only the user can do in a repository that exists, by the name of the part in the report of new_hub.py
 GITHUB_STEPS = {
-    "squash merges only": "Allow only squash merges in the settings of the repository.",
-    "issue form on main": "Merge one pull request with the kit's files: the issue form and the guides.",
-    "test run on main": "Merge the test run, the workflow that tests each change. "
-                        "It can be in one pull request with the kit's other files.",
-    "main protection": "Protect the main branch, so that only tested changes get in. "
-                       "For a private repository, this needs a paid GitHub plan.",
-    "label": "Create the kit's labels, such as autopilot.",
+    "settings": "Allow only squash merges in the settings of the repository.",
+    "form": "Merge one pull request with the kit's files: the issue form and the guides.",
+    "workflow": "Merge the test run, the workflow that tests each change. "
+                "It can be in one pull request with the kit's other files.",
+    "protection": "Protect the main branch, so that only tested changes get in. "
+                  "For a private repository, this needs a paid GitHub plan.",
+    "labels": "Create the kit's labels, such as autopilot.",
 }
 FIRST_SENTENCE = "Help me plan the first piece of work for this project."  # README.md has it too
 MINIMUMS = {"python3": "3.11", "git": "2.38"}  # the hub commands run these by name from the person's shell
@@ -282,12 +282,11 @@ def step_items(answers, agreed, new_hub, claude, codex):
     ]
     if answers.get("engines") == "claude,codex":
         codex_home, build = codex.worker_home(stack), codex.engine_row(stack, "codex")
-        exact = build["version"].removeprefix("v")
+        exact = build["version"].removeprefix("v")  # the saved list of models does not show a newer or older Codex
         auth = codex_home / "auth.json"
         guard = codex.KIT / "hooks/codex-guard.rules"  # setup_codex_home.py installs it in the home's rules
         installed_guard = codex_home / "rules" / guard.name
 
-        # The saved list of models does not show a Codex at another version.
         found = attempt(partial(version_text, "codex", "--version")) if shutil.which("codex") else exact
         wrong_codex = None if exact in found.split() else found if isinstance(found, Failed) else (
             f"workers need exactly Codex {exact}, and you have another version. To install it, {install_hint(build)}\n"
@@ -339,7 +338,6 @@ def hub_item(answers, agreed, new_hub):
                     ask=[QUESTIONS[key].format(owner=owner) for key in missing])
     repo, want = answers["repo"], answers["visibility"]
     hub = Path(answers["hubs"]) / new_hub.repo_name(repo)
-    worker = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub)]
     registered = (KIT.parent / "hubs.toml").is_file() and hub.resolve() in new_hub.registered_hubs(KIT)
 
     def confirm():
@@ -370,27 +368,24 @@ def hub_item(answers, agreed, new_hub):
                              f"Answer {answer}, or change the repository on GitHub.")
         return actual
 
+    def checked(check, *args):
+        """A check's report and output. A read that GitHub does not answer shows no missing part, so it stops setup."""
+        with redirect_stdout(io.StringIO()) as out:
+            check(report := new_hub.Report(), hub.resolve(), *args, create_labels=False)
+        if report.unanswered:
+            raise ValueError("\n".join(f"could not check {read}" for read in report.unanswered))
+        return report, out.getvalue()
+
     def problem():
         confirm()
         if not (hub / "hub.toml").is_file():
             return "not set up yet"
-        done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
+        report, out = checked(new_hub.check_hub)
         parts = "open items|small kit map" + r"|Codex.* \.agents/skills/" * new_hub.uses_codex(hub)  # each only warns
-        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", done.stdout)
-        if "First setup for" in done.stdout:  # the hub check gives a command or a step for each part
+        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", out)
+        if report.needs_setup:  # the hub check gives a command or a step for each part
             lines.insert(0, f"{repo} misses parts on GitHub that the kit needs. The last lines say how to add them")
-        return "\n".join(lines) or (done.stderr.strip() or f"exit {done.returncode}" if done.returncode else None)
-
-    def github_steps():
-        """What the user must do on GitHub before the kit can work in the repo: each part that the hub check does not
-        see there. A read that GitHub does not answer shows no missing part, so its error stops setup."""
-        with redirect_stdout(io.StringIO()):
-            new_hub.check_repo(report := new_hub.Report(), hub, repo, new_hub.default_check(repo), create_labels=False)
-        for name, exc in report.failures:
-            if not isinstance(exc, new_hub.MissingRepoSetup) and name != f"{repo} clone":  # the yes clones it
-                raise ValueError(f"could not check {name}: {detail(exc)}") from exc
-        return [step for part, step in GITHUB_STEPS.items()
-                if any(name.startswith(f"{repo} {part}") for name, _ in report.failures)]
+        return "\n".join(lines) or None
 
     def create():
         """Set up the project, or return the Question that the user must answer first."""
@@ -400,11 +395,12 @@ def hub_item(answers, agreed, new_hub):
                 raise ValueError(f"{hub / 'hub.toml'} names another kit, {kit}. Setup changes nothing in that project")
             run("gh", "repo", "clone", repo, str(hub / hub.name))
             return None
-        install, steps = [*worker, "--repo", repo], []
+        install, steps = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--repo", repo], []
         if exists:
             question = f"Shall setup start with your {want} repository {repo}, which is on GitHub already?"
-            if not (hub / "hub.toml").is_file():
-                steps = github_steps()
+            if not (hub / "hub.toml").is_file():  # each part that is not on GitHub is a step for the user
+                report, _ = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                steps = [step for part, step in GITHUB_STEPS.items() if part in report.needs_setup.get(repo, ())]
         else:
             question = f"Shall setup create the {want} repository {repo} on GitHub, which {READERS[want]} can read?"
             install += ["--create-repo", "--public"] if want == "public" else ["--create-repo"]
