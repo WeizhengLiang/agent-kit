@@ -88,7 +88,8 @@ HOMES = {
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
 # A kit script in a Python process, and its arguments.
-SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr|review_eval)\.py (.+)")
+SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?"
+                    r"(autopilot|run_workers|merge_pr|review_eval|new_hub|cleanup_worktrees)\.py (.+)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
 # The loop's step of a PR's running autopilot item, by the last of these actions in the audit log. A merge waits for the
 # PR's checks under "wait". The items that hand a PR to its owner come after its fix rounds.

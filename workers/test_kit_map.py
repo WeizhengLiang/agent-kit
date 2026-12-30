@@ -486,12 +486,15 @@ def test_now_names_the_pr_that_the_merge_tool_works_on(kit, tools, product):
     assert now(kit, cwd=product) == {"Merge": "octo/site PR #31"}
 
 
-def test_a_review_eval_is_kit_work_but_no_step_of_the_loop(kit, tools, product):
+@pytest.mark.parametrize(("script", "options"), [
+    ("review_eval", lambda hub: ("--repo", hub / "site", "--case", "90")),
+    ("new_hub", lambda hub: ("--hub", hub, "--repo", "octo/site")), ("cleanup_worktrees", lambda hub: ("--hub", hub))])
+def test_other_kit_work_is_no_step_of_the_loop(kit, tools, product, script, options):
     """update_kit.py waits for it. It works on no item of the project, so the map stays as it is."""
     before = run_map(kit, cwd=product).stdout
-    tools.run(python(kit / "workers/review_eval.py", "--repo", product / "site", "--case", "90"))
+    tools.run(python(kit / f"workers/{script}.py", *options(product)))
     scripts, worktrees = kit_map.kit_processes()
-    assert [script for _, _, script, _ in scripts] == ["review_eval"] and worktrees == []
+    assert [found for _, _, found, _ in scripts] == [script] and worktrees == []
     assert run_map(kit, cwd=product).stdout == before
 
 

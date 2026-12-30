@@ -1,7 +1,6 @@
 """Update the kit and every project on this machine, and say in plain words what changed.
 
-/kit-update, /agent-kit:setup and the daily job run this. While kit work runs, it changes nothing. The exit status is 0
-when nothing needs the user, 1 when it could not update the kit, and 3 when a home or a project needs the user."""
+While kit work runs, it changes nothing. The exit status is 1 without an update, and 3 when something needs the user."""
 
 import argparse
 import io
@@ -24,10 +23,11 @@ def git(*args, kit=KIT):
 
 
 def working(hubs):
-    """The projects in which kit work runs now. A command line can hold a credential, so none is shown."""
+    """The projects in which kit work runs now. A command line can hold a credential, so only its --hub is shown."""
     scripts, worktrees = kit_processes()
     work, found = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)]), []
-    for hub in hubs:
+    new = map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))  # an installation is not in the list yet
+    for hub in dict.fromkeys([*hubs, *new]):
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
             names += read_hub(hub / "hub.toml")["repos"]
@@ -36,15 +36,16 @@ def working(hubs):
 
 
 def prepare_homes():
-    """Prepare each worker home again when its check asks for it."""
+    """Prepare each worker home again when its check asks for it, or when the command guard in the Codex home is old."""
     for home in (setup_claude_home, *[setup_codex_home] * needs_codex_home()):
-        try:
-            home.require_ready_home()
-        except ValueError:
-            if home is setup_codex_home:  # a new Codex version needs a new model list. prepare() says if there is none
-                subprocess.run(["codex", "debug", "models"], env=home.environ(home.worker_home()), capture_output=True)
-            home.prepare(setup_codex_home.load_stack())
-            home.require_ready_home()
+        with suppress(ValueError, FileNotFoundError):
+            guard = home.require_ready_home() / "rules/codex-guard.rules"
+            if home is setup_claude_home or guard.read_bytes() == setup_claude_home.GUARD.read_bytes():
+                continue
+        if home is setup_codex_home:  # a new Codex version needs a new model list. prepare() says if there is none
+            subprocess.run(["codex", "debug", "models"], env=home.environ(home.worker_home()), capture_output=True)
+        home.prepare(setup_codex_home.load_stack())
+        home.require_ready_home()
 
 
 def add_parts(hub, hubs, changed):
@@ -67,16 +68,15 @@ def add_parts(hub, hubs, changed):
 
 def finish(old):
     """Say what the pull changed. Then update the homes and the projects with the pulled code, until a step fails."""
-    new, hubs, changed, needs, choices = git("rev-parse", "HEAD"), registered_hubs(KIT), [], {}, []
-    before, after = (git("log", "-1", "--format=%h (%cs)", commit) for commit in (old, new))
-    titles = [f"  {title}" for title in git("log", "--first-parent", "--format=%s", f"{old}..{new}").splitlines()]
+    step, hubs, changed, needs, choices = "the worker homes", registered_hubs(KIT), [], {}, []
+    before, after = (git("log", "-1", "--format=%h (%cs)", commit) for commit in (old, "HEAD"))
+    titles = [f"  {title}" for title in git("log", "--first-parent", "--format=%s", f"{old}..HEAD").splitlines()]
     titles[10:] = [f"  and {len(titles) - 10} more"] * (len(titles) > 10)
-    print(f"Kit: {before} → {after}" if old != new else f"Kit: already up to date at {after}", *titles, sep="\n")
-    step = "the worker homes"
+    print(f"Kit: {before} → {after}" if before != after else f"Kit: already up to date at {after}", *titles, sep="\n")
     try:
         prepare_homes()
         with registry_lock(), redirect_stdout(io.StringIO()):
-            for step in filter(Path.is_dir, hubs):
+            for step in filter(Path.is_dir, hubs := registered_hubs(KIT)):  # read again: an installation can add one
                 add_parts(step, hubs, changed)
         step = None
     except (*ERRORS, KeyError) as exc:
@@ -95,10 +95,9 @@ def finish(old):
             needs |= {hub: line[5:] for line in reversed(lines) if re.match("FAIL (?!hub registry:)", line)}
         done = "updated" if hub in changed else "already up to date"
         print(f"  {hub}: {f'needs you: {needs[hub]}' if hub in needs else done}")
-    if git("diff", "--name-only", old, new, "--", "skills"):  # a session keeps the skills that it started with
+    if git("diff", "--name-only", old, "HEAD", "--", "skills"):  # a session keeps the skills that it started with
         changed = [hub for hub in hubs if hub.is_dir()]
-    nothing = "No Claude session needs a restart. Do what the lines above say." if needs else "Nothing to do"
-    last = f"Restart the Claude sessions of: {', '.join(map(str, dict.fromkeys(changed)))}" if changed else nothing
+    last = f"Restart the Claude sessions of: {', '.join(map(str, dict.fromkeys(changed)))}" if changed else "Nothing to do"
     print(*["Only you can decide:", *choices] * bool(choices), last, sep="\n")
     return 3 if needs else 0
 

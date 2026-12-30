@@ -76,10 +76,17 @@ class Machine:
         return done.returncode, done.stdout.splitlines()
 
 
+def install_guard(home, text=None):
+    """The command guard of a worker Codex home, by default the kit's."""
+    (home / "rules").mkdir(exist_ok=True)
+    (home / "rules/codex-guard.rules").write_text(text or (SOURCE / "hooks/codex-guard.rules").read_text())
+
+
 @pytest.fixture
 def machine(offline, tmp_path, kit, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setenv("TZ", "UTC")
+    install_guard(setup_codex_home.worker_home())
     return Machine(tmp_path, kit)
 
 
@@ -126,6 +133,10 @@ def test_three_projects_get_one_line_each(machine):
     assert files(current) == before
     assert settings(old)["hooks"] == {"UserPromptSubmit": [open_items_entry(old)]}
     assert settings(old)["statusLine"] == small_map_line(old)
+
+    # The line of the project that is gone stays, and the last line is only about the Claude sessions.
+    status, again = machine.update()
+    assert (status, again) == (3, [*lines[:4], f"  {old}: already up to date", "Nothing to do"])
 
     # The registry is the list that the line names. Then the rules for the project that is gone go too.
     machine.registry.write_text("hubs = " + json.dumps([str(current), str(old)]))
@@ -280,7 +291,7 @@ def test_a_project_that_cannot_get_its_parts_stops_the_update(machine, content, 
     status, lines = machine.update()
     assert status == 3 and lines[2].startswith(f"  {bad}: needs you: ") and problem in lines[2]
     assert lines[3:] == [f"  {good}: needs you: fix {bad} first, then run the update again",
-                         "No Claude session needs a restart. Do what the lines above say."]
+                         "Nothing to do"]
     assert files(good) == before
 
 
@@ -316,7 +327,7 @@ def test_a_problem_of_the_check_is_the_one_thing_that_the_user_must_do(machine):
     assert status == 3 and len(lines) == 4
     assert lines[2].startswith(f"  {hub}: needs you: team/site main protection (ci, strict): missing strict protection")
     assert "Owner command: gh api --method PUT repos/team/site/branches/main/protection" in lines[2]
-    assert lines[3] == "No Claude session needs a restart. Do what the lines above say."
+    assert lines[3] == "Nothing to do"
 
 
 def test_a_users_own_skill_in_the_place_of_a_kit_skill_stays_and_is_named(machine):
@@ -370,6 +381,8 @@ def python(script, *args):
     (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True),
     (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True),
     (lambda kit, hub: python(kit / "workers/review_eval.py", "--repo", hub / "site", "--reviewer", "claude"), True),
+    (lambda kit, hub: python(kit / "workers/new_hub.py", "--hub", hub, "--repo", "team/site", "--adopt"), True),
+    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py", "--hub", hub), True),
     (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
 ])
 def test_running_work_of_any_project_changes_nothing(machine, work, named):
@@ -385,6 +398,34 @@ def test_running_work_of_any_project_changes_nothing(machine, work, named):
     assert (files(other, hub, machine.kit), machine.head()) == before
     machine.processes("/sbin/launchd")
     assert machine.update()[0] == 3 and machine.head() != before[1]
+
+
+@pytest.mark.parametrize("options", [("--repo", "team/new", "--create-repo"), ()])
+def test_the_installation_of_a_new_project_stops_the_update_and_is_named(machine, options):
+    """The project is not registered yet, so only the command names it."""
+    hub, new = machine.project("site"), machine.folder / "new project"
+    change(hub, hooks=None)
+    machine.merge("Newer kit (#2)")
+    machine.processes(python(machine.kit / "workers/new_hub.py", "--hub", new, *options))
+    before = files(hub, machine.kit), machine.head()
+    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {new}. Try again later, when it "
+                                    "has ended"])
+    assert (files(hub, machine.kit), machine.head()) == before
+
+
+def test_a_project_that_is_installed_during_the_update_counts_too(machine):
+    """An installation can begin after the look at running work. A list from before it would remove its deny rules."""
+    hub, late = machine.project("site"), machine.folder / "late project"
+    claude, ready = machine.folder / "claude", machine.folder / "ready-claude"
+    claude.rename(ready)  # the check of the worker homes calls it, before the update takes the registry's lock
+    install = shlex.join([sys.executable, str(machine.kit / "workers/new_hub.py"), "--hub", str(late), "--repo",
+                          "team/late"])
+    claude.write_text(f"#!/bin/sh\n[ -d {shlex.quote(str(late))} ] || {install} >&2 || exit\n"
+                      f'exec {shlex.quote(str(ready))} "$@"\n')
+    claude.chmod(0o755)
+    status, lines = machine.update()
+    assert status == 0 and lines[2:] == [f"  {late}: already up to date", f"  {hub}: already up to date", "Nothing to do"]
+    assert f"Edit(/{late}/**)" in settings(hub)["permissions"]["deny"]
 
 
 def test_similar_names_and_a_credential_stay_out_of_the_line(machine):
@@ -435,7 +476,7 @@ def test_a_worker_home_that_is_not_ready_stops_the_update_before_the_projects(ma
     assert status == 3 and lines[1].startswith("The update stopped at the worker homes: ")
     assert files(hub) == before and calls(hub)[count:] == []  # each check of a project asks GitHub
     assert lines[-3:] == ["Projects:", f"  {hub}: needs you: fix the worker homes first, then run the update again",
-                          "No Claude session needs a restart. Do what the lines above say."]
+                          "Nothing to do"]
 
     # The next run cannot see that this pull changed a skill, so this run says it.
     text = (machine.work / "skills/kit-map/SKILL.md").read_text()
@@ -446,8 +487,8 @@ def test_a_worker_home_that_is_not_ready_stops_the_update_before_the_projects(ma
 
 
 @pytest.fixture
-def homes(monkeypatch):
-    """Two worker homes that note each call. A home is ready when its name is in the set."""
+def homes(monkeypatch, tmp_path):
+    """Two worker homes that note each call. A home is ready when its name is in the set. Both are in tmp_path."""
     import update_kit
     noted, ready = [], set()
 
@@ -456,6 +497,7 @@ def homes(monkeypatch):
             noted.append(f"check {name}")
             if name not in ready:
                 raise setup_codex_home.HomeNotReady(f"{name} is not ready")
+            return tmp_path
 
         def prepare(stack):
             noted.append(f"prepare {name}")
@@ -469,9 +511,10 @@ def homes(monkeypatch):
     return update_kit, noted, ready
 
 
-def test_only_a_home_whose_check_asks_for_it_is_prepared_again(homes, ready_worker_home, monkeypatch):  # noqa: F811
+def test_only_a_home_whose_check_asks_for_it_is_prepared_again(homes, ready_worker_home, monkeypatch, tmp_path):  # noqa: F811
     update_kit, noted, ready = homes
     ready |= {"claude", "codex"}
+    install_guard(tmp_path)
     update_kit.prepare_homes()
     assert noted == ["check claude", "check codex"]
     ready.clear()
@@ -484,6 +527,17 @@ def test_only_a_home_whose_check_asks_for_it_is_prepared_again(homes, ready_work
     noted.clear()
     update_kit.prepare_homes()
     assert noted == ["check claude", "prepare claude", "check claude"]
+
+
+@pytest.mark.parametrize("fault", ["changed", "deleted"])
+def test_a_codex_home_without_the_kits_command_guard_is_prepared_again(homes, ready_worker_home, tmp_path, fault):  # noqa: F811
+    """No launch checks the guard, so the home counts as ready without it."""
+    update_kit, noted, ready = homes
+    ready |= {"claude", "codex"}
+    if fault == "changed":
+        install_guard(tmp_path, "# an older guard\n")
+    update_kit.prepare_homes()
+    assert noted == ["check claude", "check codex", "codex debug models", "prepare codex", "check codex"]
 
 
 # Item 3: what the pull changed

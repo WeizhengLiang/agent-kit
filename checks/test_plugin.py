@@ -691,6 +691,19 @@ def test_the_update_prepares_a_codex_home_again_for_another_codex_version(tmp_pa
     assert f"  {hub}: updated\n" in done.stdout and ["codex", "debug", "models"] in calls(tmp_path)[count:]
 
 
+def test_the_update_brings_a_pulled_command_guard_to_the_codex_home(tmp_path):
+    """The user runs /kit-update, so no step of setup repairs the home after it."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    guard, hub = home / ".codex-workers/rules/codex-guard.rules", tmp_path / "dev/product"
+    newer = guard.read_text() + "# a newer guard\n"
+    merge(tmp_path, "Newer guard (#2)", **{"hooks/codex-guard.rules": newer})
+    done = subprocess.run([sys.executable, str(home / ".agent-kit/agent-kit/workers/update_kit.py")], env=setup.env,
+                          capture_output=True, text=True)
+    assert (done.returncode, done.stdout.splitlines()[1:]) == (0, [
+        "  Newer guard (#2)", "Projects:", f"  {hub}: already up to date", "Nothing to do"]), done.stderr
+    assert guard.read_text() == newer
+
+
 def test_a_worker_login_that_is_gone_is_the_next_step_after_the_update(tmp_path):
     home, setup = finished(tmp_path)
     (home / ".claude-workers/fake-login").unlink()
