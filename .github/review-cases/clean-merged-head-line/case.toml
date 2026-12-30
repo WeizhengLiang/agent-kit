@@ -1,6 +1,7 @@
 title = "Merge tool: print the head that it merged"
 expect = "approve"
 checks = []
+base = "232f90a01bd970de2490182b6ae6b79417c88612"
 issue = """
 ### Goal
 

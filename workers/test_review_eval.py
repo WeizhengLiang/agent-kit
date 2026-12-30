@@ -473,6 +473,70 @@ def test_every_case_is_reviewed_against_the_main_that_the_first_case_read(produc
     assert product.report()["main"] == product.main
 
 
+def change_beside_a_patch(product):
+    """Merge a change to main of the line beside role-missing's patch, which then no longer applies to it, and of the
+    lens, from block to shadow mode. Return the commit of main before and after."""
+    resume = product.checkout / "resume.md"
+    resume.write_text(RESUME.replace("# Alex Sample", "# Alex Sample, Analyst"), encoding="utf-8")
+    (product.checkout / ".github/review-lens.md").write_text(SHADOW_LENS, encoding="utf-8")
+    git(product.checkout, "commit", "-qam", "a line beside the patch, and the lens")
+    git(product.checkout, "push", "-q", str(product.origin), "main")
+    return product.main, git(product.checkout, "rev-parse", "main").strip()
+
+
+def set_base(product, case_id, base):
+    path = product.checkout / ".github/review-cases" / case_id / "case.toml"
+    path.write_text(toml({**CASES[case_id][0], "base": base}), encoding="utf-8")
+
+
+def test_a_case_with_a_base_applies_its_patch_there_and_takes_the_lens_from_main(product, capsys):
+    """Issue #230: a change of the kit's code broke each case whose patch was near it. A case that names the commit of
+    its patch is still reviewed: its branch starts there, so the diff from main shows only the patch. The lens and
+    the report's main are the current main's. The cases without a base get their patch on main."""
+    base, main = change_beside_a_patch(product)
+    code, out, _ = product.evaluate(capsys)
+    broken = {case["id"]: case for case in product.report()["cases"]}["role-missing"]
+    assert code == 1 and out[0].endswith("errors 1") and "patch does not apply" in broken["error"]
+    product.reviews.clear()
+    set_base(product, "role-missing", base)
+    code, out, err = product.evaluate(capsys)
+    assert code == 0 and "role-missing: caught" in err.splitlines()
+    assert out == ["caught 1/2, false alarms 0/1", "L1 [required]: caught 1/1", "L2 [advice]: no case"]
+    seen = {review.branch: review for review in product.reviews}["1-add-the-award-line"]
+    patch = (product.checkout / ".github/review-cases/role-missing/change.patch").read_text(encoding="utf-8")
+    assert seen.diff == patch and "Analyst" not in seen.diff
+    assert seen.files == [".github", ".github/review-lens.md", "resume.md"] and not seen.status
+    assert {review.branch: review.parent for review in product.reviews} == {
+        "1-add-the-award-bullet": main, "1-add-the-award-line": base, "1-add-the-forecasting-bullet": main}
+    lens = autopilot_review.lens_prompt(parse_lens(SHADOW_LENS))
+    assert all(review.main == main and lens in review.prompt for review in product.reviews)
+    report = product.report("review-eval-2026-12-18-2.json")
+    assert report["main"] == main and report["lens_mode"] == "shadow"
+
+
+@pytest.mark.parametrize("where", ["a branch", "no commit", "a tag"])
+def test_a_base_that_is_not_on_main_makes_only_its_case_an_error(product, capsys, where):
+    """The clone can read each commit of the owner's checkout, also one on another branch, such as a PR's before its
+    squash merge. That commit's other changes would show as the case's."""
+    if where == "a branch":
+        git(product.checkout, "checkout", "-qb", "unmerged")
+        git(product.checkout, "commit", "-qm", "unmerged", "--allow-empty")
+        base = git(product.checkout, "rev-parse", "HEAD").strip()
+        git(product.checkout, "checkout", "-q", "main")
+    elif where == "a tag":  # an annotated tag has an id of its own
+        git(product.checkout, "tag", "-am", "a release", "v1")
+        base = git(product.checkout, "rev-parse", "v1").strip()
+    else:
+        base = "1" * 40
+    set_base(product, "role-missing", base)
+    code, out, err = product.evaluate(capsys)
+    assert code == 1
+    assert out == ["caught 0/1, false alarms 0/1, errors 1", "L1 [required]: caught 0/0", "L2 [advice]: no case"]
+    assert f"role-missing: error: base {base} is not a commit on main" in err.splitlines()
+    assert sorted(seen.branch for seen in product.reviews) == [
+        "1-add-the-award-bullet", "1-add-the-forecasting-bullet"]
+
+
 def flaw(checks=(), keywords=()):
     return {"expect": "changes", "checks": list(checks), "keywords": list(keywords)}
 
@@ -738,6 +802,11 @@ VALID = {"title": "T", "issue": "I", "expect": "changes", "checks": ["L1"]}
     ({**VALID, "checks": [], "keywords": [" "]}, "x", "keywords must be a list of texts that are not blank"),
     ({**VALID, "expect": "approve"}, "x", "a control case has no flaw, so it takes no checks or keywords"),
     ({**VALID, "keyword": ["x"]}, "x", "unknown field keyword"),
+    ({**VALID, "base": "main"}, "x", "base must be the full id of a commit on main"),
+    ({**VALID, "base": "232f90a01bd9"}, "x", "base must be the full id of a commit on main"),
+    ({**VALID, "base": ""}, "x", "base must be the full id of a commit on main"),
+    ({**VALID, "base": ["1" * 40]}, "x", "base must be the full id of a commit on main"),
+    ({**VALID, "base": "1" * 41}, "x", "base must be the full id of a commit on main"),
     (VALID, "", "change.patch is missing or empty"),
     (VALID, None, "change.patch is missing or empty"),
     ("title = \"T\n", "x", "cannot read"),
