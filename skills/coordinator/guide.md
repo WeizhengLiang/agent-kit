@@ -36,7 +36,8 @@ A kit user installs the agent-kit plugin and runs `/agent-kit:setup`. Setup keep
 
 - Kit changes, kit PRs, kit merges and the daily production report belong to the kit owner. The [hub setup](/workers/new_hub.py) and [daily report](/workers/daily.py) refuse the owner-only steps with a message.
 - File a kit request as a plain issue in the kit's repository, without a `from:<hub>` label. The hub check skips that label. Each user hub's `CLAUDE.md` states this rule, so the coordinator reads it in every session.
-- The hub check follows the engines chosen in setup. With Claude only, it skips the Codex worker home. Run autopilot with `--reviewer claude`.
+- The hub check and autopilot follow the engines chosen in setup. With Claude only, the check skips the Codex worker home, and autopilot reviews with Claude. With both engines, autopilot reviews with Codex. `--reviewer` chooses another reviewer for one run.
+- Setup asks before it creates a repository, and before it starts with one that still needs steps on GitHub. The same `--repo` and `--visibility` flags again mean yes.
 
 | Hub path | Contents |
 | --- | --- |

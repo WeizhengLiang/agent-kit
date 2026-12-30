@@ -408,6 +408,20 @@ def test_claude_reviewer_shows_its_home_model(kit, tools):
     assert models(kit)["Review"] == "settings.json unreadable"
 
 
+@pytest.mark.parametrize(("engines", "reviewer", "model"), [
+    ("claude", "claude reviewer", "claude-test"), ("claude,codex", "codex reviewer", "gpt-test, low effort"),
+    (None, "codex reviewer", "gpt-test, low effort")])
+def test_the_reviewer_follows_the_engines_saved_by_setup(kit, tools, product, engines, reviewer, model):
+    """A kit user's machine has no kit-owner hub. An autopilot that runs without --reviewer shows the same reviewer."""
+    (kit.parent / "hub.toml").unlink()
+    if engines:
+        (kit.parent / "setup.json").write_text(json.dumps({"engines": engines}))
+    for _ in range(2):
+        assert (loop(kit, "Who", cwd=product)["Review"], loop(kit, "Model", cwd=product)["Review"]) == (reviewer, model)
+        tools.run(python(kit / "workers/autopilot.py", "--repo", product / "site", "--hours", "8"))
+    assert "It runs now for octo/site." in run_map(kit, cwd=product).stdout
+
+
 @pytest.mark.parametrize(("config", "option", "review"), [
     (None, "latest", "home default"),
     ('model_reasoning_effort = "low"\n', "latest", "home default, low effort"),

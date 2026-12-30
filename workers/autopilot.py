@@ -24,11 +24,21 @@ from autopilot_job import Job, worker
 from autopilot_merge import MERGE_WAIT_S
 from autopilot_review import sort_comments
 import issue_check
-from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, LIST_LIMIT, current_hub, detail, owned_repo, read_hub,
-                     worktree_root)
+from new_hub import (FIX_LABELS, INVALID_REVIEW_LABELS, KIT, LIST_LIMIT, current_hub, detail, needs_codex_home,
+                     owned_repo, read_hub, worktree_root)
 import run_workers as launcher
 
-DEFAULT_REVIEWER = "codex"  # kit_map.py shows it too
+DEFAULT_REVIEWER = "codex"  # unless the machine builds with Claude only
+
+
+def default_reviewer():
+    """The reviewer of a run without --reviewer, which kit_map.py shows too. Only the answers that /agent-kit:setup
+    saved can say that a machine builds with Claude only: a machine without them keeps DEFAULT_REVIEWER."""
+    answers = KIT.parent / "setup.json"
+    try:
+        return "claude" if answers.is_file() and not needs_codex_home() else DEFAULT_REVIEWER
+    except ERRORS as exc:
+        raise ValueError(f"cannot read {answers}: {detail(exc)}") from exc
 
 
 def reserved(n, body):
@@ -312,7 +322,8 @@ def main(argv=None, *, start_job=start_job):
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--hours", type=float, default=8, help="maximum run time in hours (default: 8)")
     parser.add_argument("--max-workers", type=int, default=3, help="maximum concurrent workers (default: 3)")
-    parser.add_argument("--reviewer", choices=("codex", "claude"), default=DEFAULT_REVIEWER)
+    parser.add_argument("--reviewer", choices=("codex", "claude"),
+                        help=f"default: {DEFAULT_REVIEWER}, or claude when setup saved Claude as the only engine")
     parser.add_argument("--engine", choices=sorted(launcher.ENGINES),
                         help="engine for launches and fix rounds (default: the stack's build row)")
     parser.add_argument("--interval", type=float, default=180, help="seconds between ticks (default: 180)")
@@ -329,6 +340,7 @@ def main(argv=None, *, start_job=start_job):
         args.check = read_hub(current_hub() / "hub.toml")["repos"][args.remote]
         directory = worktree_root(repo) / "logs"
         args.engine = args.engine or launcher.default_engine()
+        args.reviewer = args.reviewer or default_reviewer()
     except ERRORS as exc:
         print(detail(exc), file=sys.stderr)
         return 1

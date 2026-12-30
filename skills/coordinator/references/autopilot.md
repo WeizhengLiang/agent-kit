@@ -1,6 +1,7 @@
 # Run autopilot
 
 1. Confirm the repo, approved issue numbers, hours, engine and reviewer with the owner. Use `codex` or `claude` for the reviewer.
+   Without `--reviewer`, Codex reviews. On a machine where `/agent-kit:setup` saved Claude as the only engine, Claude reviews. The kit map shows the reviewer.
    Launches and fix rounds use one engine. The default is the stack's `build` row, Claude Code.
    Add `--engine codex` to both commands below to build with Codex.
    Autopilot stops when the worker home of the engine or the reviewer is not ready.
