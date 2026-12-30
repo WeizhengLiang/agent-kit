@@ -38,13 +38,15 @@ QUESTIONS = {
                   "Default: public",
 }
 READERS = {"public": "everyone", "private": "only people with access"}
-# What only the user can do in a repository that exists, by the name of the part in the hub check of new_hub.py
+# What only the user can do in a repository that exists, by the name of the part in the report of new_hub.py
 GITHUB_STEPS = {
-    "squash merges only": "Allow only squash merges in the settings of the repository.",
-    "issue form on main": "Merge one pull request with the kit's files: the issue form, the test run and the guides.",
-    "main protection": "Protect the main branch, so that only tested changes get in. "
-                       "For a private repository, this needs a paid GitHub plan.",
-    "label": "Create the kit's labels, such as autopilot.",
+    "settings": "Allow only squash merges in the settings of the repository.",
+    "form": "Merge one pull request with the kit's files: the issue form and the guides.",
+    "workflow": "Merge the test run, the workflow that tests each change. "
+                "It can be in one pull request with the kit's other files.",
+    "protection": "Protect the main branch, so that only tested changes get in. "
+                  "For a private repository, this needs a paid GitHub plan.",
+    "labels": "Create the kit's labels, such as autopilot.",
 }
 FIRST_SENTENCE = "Help me plan the first piece of work for this project."  # README.md has it too
 MINIMUMS = {"python3": "3.11", "git": "2.38"}  # the hub commands run these by name from the person's shell
@@ -81,7 +83,7 @@ class Item:
 
 
 class Failed(str):
-    """The error of a step that raised, which the item's command does not fix."""
+    """The error of a step that raised, which the item's command does not fix. Nor does the first project's fix run."""
 
 
 class Question(str):
@@ -280,14 +282,21 @@ def step_items(answers, agreed, new_hub, claude, codex):
     ]
     if answers.get("engines") == "claude,codex":
         codex_home, build = codex.worker_home(stack), codex.engine_row(stack, "codex")
-        exact = build["version"].removeprefix("v")
+        exact = build["version"].removeprefix("v")  # the saved list of models does not show a newer or older Codex
         auth = codex_home / "auth.json"
         guard = codex.KIT / "hooks/codex-guard.rules"  # setup_codex_home.py installs it in the home's rules
         installed_guard = codex_home / "rules" / guard.name
 
+        found = attempt(partial(version_text, "codex", "--version")) if shutil.which("codex") else exact
+        wrong_codex = None if exact in found.split() else found if isinstance(found, Failed) else (
+            f"workers need exactly Codex {exact}, and you have another version. To install it, {install_hint(build)}\n"
+            "The codex line of the checklist checks only the program, so it accepts a later version.\n"
+            f"Workers also need the list of AI models that Codex writes. The kit accepts only the list of {exact}.\n"
+            f"After the installation, your own Codex sessions use {exact} too.")
+
         def codex_home_problem():
-            if not auth.is_file():
-                return "waiting for the login in the line above"
+            if wrong_codex or not auth.is_file():
+                return wrong_codex or "waiting for the login in the line above"
             stale = not installed_guard.is_file() or installed_guard.read_bytes() != guard.read_bytes()
             return "\n".join(codex.check_config(codex_home, build) + codex.check_pstack(codex_home, pstack)
                              + ([f"{installed_guard} differs from {guard}"] if stale else [])) or None
@@ -297,18 +306,6 @@ def step_items(answers, agreed, new_hub, claude, codex):
                 codex.accepted_models(build, codex_home)
             except ValueError:  # the model cache is missing or stale. Its refresh needs the login.
                 run("codex", "debug", "models", env={"CODEX_HOME": str(codex_home)})
-                try:
-                    codex.accepted_models(build, codex_home)
-                except ValueError as exc:
-                    if "client_version" not in str(exc):
-                        raise
-                    raise ValueError(
-                        f"workers need exactly Codex {exact}, and you have another version. "
-                        f"To install it, {install_hint(build)}\n"
-                        "The codex line of the checklist checks only the program, so it accepts a later version.\n"
-                        "Workers also need the list of AI models that Codex writes. "
-                        f"The kit accepts only the list of {exact}.\n"
-                        f"After the installation, your own Codex sessions use {exact} too.") from exc
             kit_script("workers/setup_codex_home.py")
 
         # A new Codex home takes the login, then the model cache refresh, then setup_codex_home.py.
@@ -320,8 +317,8 @@ def step_items(answers, agreed, new_hub, claude, codex):
                  command=codex.login_command(codex_home),
                  why="Codex workers have their own settings folder too, and Codex keeps one login for each folder. "
                      "Use the ChatGPT account that has your plan."),
-            Item(f"Codex worker home {codex_home}, the settings folder for workers that use Codex. "
-                 f"It needs exactly Codex {exact}", codex_home_problem, fix=prepare_codex_home),
+            Item(f"Codex worker home {codex_home}, the settings folder for workers that use Codex. It needs exactly "
+                 f"Codex {exact}", codex_home_problem, fix=None if wrong_codex else prepare_codex_home),
         ]
     link = new_hub.user_skill_link()
     items.append(Item("/new-project, the command that adds your next project",
@@ -341,7 +338,6 @@ def hub_item(answers, agreed, new_hub):
                     ask=[QUESTIONS[key].format(owner=owner) for key in missing])
     repo, want = answers["repo"], answers["visibility"]
     hub = Path(answers["hubs"]) / new_hub.repo_name(repo)
-    worker = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub)]
     registered = (KIT.parent / "hubs.toml").is_file() and hub.resolve() in new_hub.registered_hubs(KIT)
 
     def confirm():
@@ -372,24 +368,24 @@ def hub_item(answers, agreed, new_hub):
                              f"Answer {answer}, or change the repository on GitHub.")
         return actual
 
+    def checked(check, *args):
+        """A check's report and output. A read that GitHub does not answer shows no missing part, so it stops setup."""
+        with redirect_stdout(io.StringIO()) as out:
+            check(report := new_hub.Report(), hub.resolve(), *args, create_labels=False)
+        if report.unanswered:
+            raise ValueError("\n".join(f"could not check {read}" for read in report.unanswered))
+        return report, out.getvalue()
+
     def problem():
         confirm()
         if not (hub / "hub.toml").is_file():
             return "not set up yet"
-        done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
+        report, out = checked(new_hub.check_hub)
         parts = "open items|small kit map" + r"|Codex.* \.agents/skills/" * new_hub.uses_codex(hub)  # each only warns
-        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", done.stdout)
-        if "First setup for" in done.stdout:  # the hub check gives a command or a step for each part
+        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", out)
+        if report.needs_setup:  # the hub check gives a command or a step for each part
             lines.insert(0, f"{repo} misses parts on GitHub that the kit needs. The last lines say how to add them")
-        return "\n".join(lines) or (done.stderr.strip() or f"exit {done.returncode}" if done.returncode else None)
-
-    def github_steps():
-        """What the user must do on GitHub before the kit can work in the repo: each part that the hub check does not
-        see there. A part that GitHub does not show, as on a plan without it, is a step too."""
-        with redirect_stdout(io.StringIO()) as out:
-            new_hub.check_repo(new_hub.Report(), hub, repo, new_hub.default_check(repo), create_labels=False)
-        failed = re.findall(rf"(?m)^FAIL {re.escape(repo)} (.+)", out.getvalue())
-        return [step for part, step in GITHUB_STEPS.items() if any(line.startswith(part) for line in failed)]
+        return "\n".join(lines) or None
 
     def create():
         """Set up the project, or return the Question that the user must answer first."""
@@ -399,11 +395,12 @@ def hub_item(answers, agreed, new_hub):
                 raise ValueError(f"{hub / 'hub.toml'} names another kit, {kit}. Setup changes nothing in that project")
             run("gh", "repo", "clone", repo, str(hub / hub.name))
             return None
-        install, steps = [*worker, "--repo", repo], []
+        install, steps = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--repo", repo], []
         if exists:
             question = f"Shall setup start with your {want} repository {repo}, which is on GitHub already?"
-            if not (hub / "hub.toml").is_file():
-                steps = github_steps()
+            if not (hub / "hub.toml").is_file():  # each part that is not on GitHub is a step for the user
+                report, _ = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                steps = [step for part, step in GITHUB_STEPS.items() if part in report.needs_setup.get(repo, ())]
         else:
             question = f"Shall setup create the {want} repository {repo} on GitHub, which {READERS[want]} can read?"
             install += ["--create-repo", "--public"] if want == "public" else ["--create-repo"]
@@ -459,11 +456,11 @@ def main(argv=None):
     try:
         answers, agreed = record(args, new_hub)
         stack = setup_codex_home.load_stack()
-        items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
-                 *step_items(answers, agreed, new_hub, setup_claude_home, setup_codex_home),
-                 *[Item("update of every project", fix=partial(refresh_kit, args.kit_url), check=lambda: (
-                     None if os.environ.get(UPDATED) == "0" else "do what the update above says"))]
-                 * (os.environ.get(UPDATED) == "3")]
+        *steps, project = step_items(answers, agreed, new_hub, setup_claude_home, setup_codex_home)
+        update = Item("update of every project", fix=partial(refresh_kit, args.kit_url), check=lambda: (
+            None if os.environ.get(UPDATED) == "0" else "do what the update above says"))
+        items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"), *steps, project,
+                 *[update] * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
         return 1
@@ -471,8 +468,10 @@ def main(argv=None):
     blocker = Item("answers", lambda: None, ask=[QUESTIONS[key] for key in unanswered]) if unanswered else None
     problems = {}
     for item in items:
-        problem = attempt(item.check)
-        if problem and item.fix and blocker is None:
+        # A worker home that setup repaired can have stopped the update, which adds what the first project misses.
+        again = item is project and update in items and blocker is None and UPDATED not in os.environ
+        problem = again and attempt(update.fix) or attempt(item.check)
+        if problem and item.fix and blocker is None and not (item is project and isinstance(problem, Failed)):
             problem = attempt(item.fix) or attempt(item.check)
             os.environ.pop(UPDATED, None)  # a repair can complete a project, so the last item's fix updates again
         if problem and item.blocks and blocker is None:

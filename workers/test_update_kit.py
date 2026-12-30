@@ -706,13 +706,30 @@ def test_the_update_shows_why_the_model_list_of_a_codex_home_that_is_not_ready_f
     assert lines[-2] == f"  {hub}: needs you: fix the worker homes first, then run the update again"
 
 
-@pytest.mark.parametrize(("status", "ready_after", "shown"), [(7, False, True), (7, True, False), (0, False, False)])
-def test_the_model_list_command_is_named_only_when_it_failed_and_the_home_is_not_ready(
-        homes, ready_worker_home, monkeypatch, status, ready_after, shown):  # noqa: F811
+def test_the_update_shows_what_a_failed_model_list_command_wrote_to_both_streams(machine):
+    """Issue #224, item 5."""
+    machine.project("site")
+    codex = machine.folder / "codex"
+    codex.write_text("#!/bin/sh\necho 'synthetic: HTTP 401 for the model list'\n"
+                     "echo 'synthetic: login expired' >&2\nexit 7\n")
+    (setup_codex_home.worker_home() / "models_cache.json").unlink()
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert status == 3 and lines[1:3] == [
+        "The update stopped at the worker homes: codex debug models failed: synthetic: login expired",
+        "synthetic: HTTP 401 for the model list"]
+
+
+@pytest.mark.parametrize("ready_after", [False, True])
+@pytest.mark.parametrize("status", [7, 0])
+def test_the_model_list_command_is_named_only_when_it_failed(
+        homes, ready_worker_home, monkeypatch, capsys, status, ready_after):  # noqa: F811
+    """The repair does not hide the failure: the update shows both output streams when the home is ready again too."""
     update_kit, _, ready = homes
     ready.add("claude")
     monkeypatch.setattr(update_kit.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, status, "", "synthetic: login expired\n"))
+        cmd, status, "synthetic: HTTP 401\n", "synthetic: login expired\n"))
+    failed = "codex debug models failed: synthetic: login expired\nsynthetic: HTTP 401\n" * bool(status)
 
     def prepare(stack):
         if not ready_after:
@@ -721,11 +738,12 @@ def test_the_model_list_command_is_named_only_when_it_failed_and_the_home_is_not
     monkeypatch.setattr(setup_codex_home, "prepare", prepare)
     if ready_after:
         update_kit.prepare_homes()
+        assert capsys.readouterr().out == (f"The Codex worker home is ready, but {failed}" if failed else "")
         return
     with pytest.raises((ValueError, subprocess.CalledProcessError)) as failure:
         update_kit.prepare_homes()
     found = getattr(failure.value, "stderr", None) or str(failure.value)  # as finish() shows it
-    assert found == "codex debug models failed: synthetic: login expired\n" * shown + "synthetic: no marketplace"
+    assert found == failed + "synthetic: no marketplace" and capsys.readouterr().out == ""
 
 
 # Item 3: what the pull changed

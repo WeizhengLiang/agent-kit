@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from kit_map import kit_processes
-from new_hub import (ERRORS, KIT, check_hub, command, detail, link_skills, needs_codex_home, open_items_hook,
+from new_hub import (ERRORS, KIT, Report, check_hub, command, detail, link_skills, needs_codex_home, open_items_hook,
                      permission_rules, read_hub, registered_hubs, registry_lock, status_line, uses_codex)
 import setup_claude_home
 import setup_codex_home
@@ -49,15 +49,17 @@ def prepare_homes():
                 continue
         models = home is setup_codex_home and subprocess.run(  # a new Codex version needs a new model list
             ["codex", "debug", "models"], env=home.environ(home.worker_home()), capture_output=True, text=True)
+        failed = models and models.returncode and "codex debug models failed: " + (
+            f"{models.stderr.strip()}\n{models.stdout.strip()}".strip() or f"exit {models.returncode}")
         try:
             home.prepare(setup_codex_home.load_stack())
             home.require_ready_home()
         except (*ERRORS, KeyError) as exc:
-            if not models or not models.returncode:
+            if not failed:
                 raise
-            reason = models.stderr.strip() or models.stdout.strip() or f"exit {models.returncode}"
-            home_reason = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
-            raise ValueError(f"codex debug models failed: {reason}\n{home_reason}") from exc
+            raise ValueError(f"{failed}\n{getattr(exc, 'stderr', None) or getattr(exc, 'stdout', None) or exc}") from exc
+        if failed:
+            print(f"The Codex worker home is ready, but {failed}")
 
 
 def add_parts(hub, hubs, claude, codex):
@@ -95,7 +97,7 @@ def finish(old):
             needs[hub] = f"its folder is gone. If you deleted the project, remove its path from {KIT.parent / 'hubs.toml'}"
         elif not step:
             with redirect_stdout(io.StringIO()) as out:
-                check_hub(hub, create_labels=False, codex_skills=uses_codex(hub))
+                check_hub(Report(), hub, create_labels=False, codex_skills=uses_codex(hub))
             fails, parts, rules = (re.findall(f"(?m)^{kind}.*", out.getvalue()) for kind in (
                 "FAIL (?!hub registry:|skill )", "(?:FAIL skill|WARN small kit map)", "WARN Codex"))
             needs |= {hub: line[5:] for line in (fails + parts)[:1]}  # another project's missing folder has its own line

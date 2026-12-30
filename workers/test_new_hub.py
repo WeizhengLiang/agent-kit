@@ -30,6 +30,11 @@ state = json.loads((root / "state").read_text())
 remote = root / "remote.git"
 with (root / "calls").open("a") as log:
     print(json.dumps(args), file=log)
+for part, error in state.get("errors", {}).items():  # GitHub does not answer a call that holds the part
+    if part in " ".join(args):
+        if state.get("errors_once"):  # GitHub answers the same call again
+            (root / "state").write_text(json.dumps(state | {"errors": {}}))
+        sys.exit(error)
 if args == ["--version"]:
     print("gh version " + state.get("version", "2.104.0") + " (2026-11-12)")
 elif args == ["api", "user", "--jq", ".login"]:
@@ -70,6 +75,18 @@ elif args[:2] == ["auth", "status"] and "--json" in args:
                "gitProtocol": state.get("protocol", "https"),
                "scopes": state.get("scopes", "gist, read:org, repo, workflow")}
     print(json.dumps({"hosts": {"github.com": [account]} if state["login"] else {}}))
+elif args[:3] == ["api", "graphql", "-f"] and args[4:] == [
+        "--jq", '.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty']:
+    # The text of each workflow file: the one that --create-repo pushed, else the state's, by name or only the text.
+    query = args[3]
+    assert query.startswith('query={ repository(owner: "') and query.count("{") == query.count("}"), query
+    assert 'object(expression: "refs/heads/main:.github/workflows")' in query, query
+    assert "entries { name object {" in query, query
+    if remote.exists():
+        print(subprocess.check_output(["git", "--git-dir", remote, "show", "main:.github/workflows/ci.yml"], text=True))
+    elif workflow := state.get("workflow"):
+        files = workflow if isinstance(workflow, dict) else {"ci.yml": workflow}
+        print(*[text for name, text in files.items() if name.endswith((".yml", ".yaml"))], sep="\\n")
 elif args[0] == "api" and args[1:-1] in ([], ["-H", "Accept: application/vnd.github.raw+json"]):
     endpoint = args[-1]
     if endpoint.endswith("/branches/main/protection"):
@@ -185,7 +202,8 @@ print(json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "enabled":
     codex.chmod(0o755)
     state = {"exists": True, "login": True, "protection": {"strict": True, "contexts": ["ci"]},
              "merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False},
-             "form": True, "labels": LABELS, "kit_labels": [*LABELS, "from:hub with spaces"]}
+             "form": True, "workflow": "jobs:\n  ci:\n  check:\n  build:\n", "labels": LABELS,
+             "kit_labels": [*LABELS, "from:hub with spaces"]}
     (tmp_path / "state").write_text(json.dumps(state))
     return tmp_path / "hub with spaces"
 
@@ -523,6 +541,100 @@ def test_existing_repo_read_error_reports_failure_without_first_setup(offline):
     result = project(offline)
     assert result.returncode == 1 and "503" in result.stdout
     assert "first PR" not in result.stdout
+
+
+# Issue #224, items 1 and 2: the test run apart from the issue form, and an error apart from a missing part
+
+
+def failures_of_check(hub, capsys, check="ci", **updates):
+    """The FAIL lines of a hub check, and the numbers of the first setup steps after them."""
+    assert run(hub, "--repo", "team/product", "--required-check", check) == 0
+    repo_state(hub, protection={"strict": True, "contexts": [check]}, **updates)
+    capsys.readouterr()
+    status = run(hub, "--check")
+    out, _, steps = capsys.readouterr().out.partition("First setup for team/product\n")
+    failures = [line for line in out.splitlines() if line.startswith("FAIL")]
+    assert status == bool(failures)
+    return failures, [line.split()[0] for line in steps.splitlines()]
+
+
+MATRIX = "    strategy:\n      matrix:\n        python: ['3.11', '3.12']\n"
+
+
+@pytest.mark.parametrize("workflow", [
+    None, "name: ci\njobs:\n  lint:\n", "jobs:\n  ci-lint:\n    name: ci lint\n", "jobs:\n#  ci:\n  lint:\n",
+    "on:\n  push:\n    branches: [ci]\njobs:\n  lint:\n    env:\n      ci: true\n",
+    "jobs:\n  ci:\n    name: Tests\n", "jobs:\n  ci:  # the tests\n\n # old\n    steps: []\n    name: 'Tests' # ci\n",
+    "jobs:\n  lint:\n    steps:\n    - uses: a/b\n      name: ci\n      with:\n        name: ci\n",
+    "jobs:\n  ci:\n" + MATRIX, "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n",
+    "jobs:\n  test:\n    name: ${{ matrix.name }}\n" + MATRIX,
+    "jobs:\n  ci:\n    name: Tests\n\nname: ci\njobs:\n  lint:\n    steps: []\nenv:\n  ci:\n"],
+    ids=["no-workflow", "workflow-name", "longer-names", "comment", "other-places", "name-replaces-id",
+         "name-after-other-keys", "step-name", "matrix", "called-workflow", "name-from-matrix", "two-workflows"])
+def test_check_names_a_test_run_that_is_missing_beside_the_issue_form(offline, capsys, workflow):
+    assert failures_of_check(offline, capsys, workflow=workflow) == (
+        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."])
+
+
+@pytest.mark.parametrize(("check", "workflow"), [
+    ("ci", "jobs:\n  ci:\n"), ("ci", "jobs:\r\n    'ci':  # the tests\r\n"), ("ci", 'jobs:\n  test:\n    name: "ci"\n'),
+    ("ci", "jobs:\n  ci:\n    steps:\n      - name: Tests\n        with:\n          name: Tests\n"),
+    ("ci", "jobs:\n  lint:\n    name: Lint\n\n  ci: &tests\n    # name: Tests\n    name:\n    steps: []\n"),
+    ("ci", "jobs:\n  lint:\n    steps: []\nname: Lint\njobs:\n    test:\n        name: ci # the tests\n"),
+    ("Tests", "jobs:\n  ci:\n    name: Tests\n"), ("ci (3.11)", "jobs:\n  ci:\n" + MATRIX),
+    ("ci (3.11)", "jobs:\n  test:\n    name: ci\n" + MATRIX),
+    ("ci (3.11)", "jobs:\n  test:\n    name: ci (${{ matrix.python }})\n" + MATRIX),
+    ("ci / test", "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n"), ("a.b", "jobs:\n  x:\n    name: a.b\n")])
+def test_check_finds_the_job_of_the_required_check(offline, capsys, check, workflow):
+    """The name of a job replaces its ID. A matrix and a called workflow add to the name."""
+    assert failures_of_check(offline, capsys, check, workflow=workflow) == ([], [])
+
+
+@pytest.mark.parametrize(("names", "found"), [
+    (["ci.yml"], True), (["ci.yaml"], True), (["ci.yml.disabled", "ci.yml"], True), (["ci.yml.disabled"], False),
+    (["ci.yaml.bak", "ci.yml~", "README.md", "ciyml", "yml"], False)])
+def test_only_a_file_that_github_runs_counts_as_a_test_run(offline, capsys, names, found):
+    failures, steps = failures_of_check(offline, capsys, workflow={
+        "lint.yml": "jobs:\n  lint:\n", **dict.fromkeys(names, "jobs:\n  ci:\n")})
+    assert (failures, steps) == (([], []) if found else (
+        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."]))
+
+
+def test_the_report_of_a_hub_check_keeps_the_reads_that_github_did_not_answer(offline, capsys):
+    """Setup starts nothing after such a read. A missing part and a problem on this Mac are no failed read."""
+    import new_hub
+    owner_hub()
+    assert run(offline, "--repo", "team/product") == 0
+    repo_state(offline, protection=None, kit_labels=[])
+    shutil.rmtree(offline / "product")
+    (offline / "CLAUDE.md").unlink()
+
+    def unanswered():
+        new_hub.check_hub(report := new_hub.Report(), offline, create_labels=False)
+        assert report.failed and report.needs_setup["team/product"] >= {"protection"}
+        return report.unanswered
+    assert unanswered() == []
+    error = "gh: Bad Gateway (HTTP 502)"
+    repo_state(offline, errors={"label list": error, "contents/AGENTS.md": error, "graphql": error})
+    assert unanswered() == [f"{name}: {error}" for name in (
+        f"kit issue label from:{offline.name}", "team/product test run on main", "team/product autopilot label list",
+        "team/product agent guide on main, AGENTS.md")]
+
+
+def test_an_unanswered_read_of_the_workflows_is_no_missing_test_run(offline, capsys):
+    error = "gh: Bad Gateway (HTTP 502)"
+    assert failures_of_check(offline, capsys, errors={"graphql": error}) == (
+        [f"FAIL team/product test run on main: {error}"], [])
+
+
+PLAN = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+
+
+@pytest.mark.parametrize(("error", "steps"), [(PLAN, ["4.", "5."]), ("gh: API rate limit exceeded (HTTP 403)", [])])
+def test_only_a_refusal_because_of_the_plan_is_a_missing_protection(offline, capsys, error, steps):
+    (failure,), found = failures_of_check(offline, capsys, errors={"/branches/main/protection": error})
+    assert failure.startswith(f"FAIL team/product main protection (ci, strict): {error}. Owner can verify with: ")
+    assert found == steps
 
 
 @pytest.mark.parametrize(("occupied", "folder", "launch", "machine"), [
