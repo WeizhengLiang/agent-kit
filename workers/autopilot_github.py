@@ -5,7 +5,7 @@ import re
 import subprocess
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from time import monotonic, sleep
+from time import monotonic
 
 import run_workers as launcher
 
@@ -14,10 +14,6 @@ ISSUE_FIELDS = "number,title,body,state,labels,url"
 PR_FIELDS = ("number,state,url,labels,headRefOid,headRefName,baseRefName,"
              "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus,statusCheckRollup")
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError)
-# A read that fails with one of these errors runs again after each of these waits, in seconds.
-NETWORK_ERROR = re.compile(r"(?i)handshake timeout|i/o timeout|timed out|connection reset|no such host"
-                           r"|could not resolve host")
-RETRY_WAITS = (5, 15, 30)
 READS = {("gh", "issue", "view"), ("gh", "issue", "list"), ("gh", "pr", "view"), ("gh", "pr", "list"),
          ("gh", "label", "list"), ("gh", "repo", "view"), ("git", "fetch"), ("git", "ls-remote"), ("git", "clone")}
 # The gh api options that set a method, a field or an input. A value can be attached, and -i can come first: -iXPOST.
@@ -58,15 +54,15 @@ def run(cmd, **kw):
     kw.setdefault("text", True)
     kw.setdefault("check", True)
     limit = kw.pop("timeout", 60)
-    for wait in (*(RETRY_WAITS if is_read(cmd) else ()), math.inf):
-        try:
-            return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw)
-        except subprocess.CalledProcessError as exc:
-            # The error can be bytes. A wait that takes all the time left would leave none for the read, and the last
-            # wait, inf, always does.
-            if not NETWORK_ERROR.search(str(exc.stderr)) or DEADLINE.get() - monotonic() <= wait:
-                raise
-        sleep(wait)
+
+    def step(**group):
+        return subprocess.run(cmd, capture_output=True, timeout=min(limit, remaining()), **kw, **group)
+    if cmd[:2] != ["git", "push"]:
+        return launcher.retry(step, DEADLINE.get()) if is_read(cmd) else step()
+    # Git's transport outlives a killed Git. So a push runs in the process group of a guard, which kills the group when
+    # its stdin closes: after the push, at the time limit, or when the coordinator kills this process.
+    with subprocess.Popen(["/bin/sh", "-c", "read _; kill -9 0"], stdin=subprocess.PIPE, process_group=0) as guard:
+        return step(process_group=guard.pid)
 
 
 def gh(repo, *args):

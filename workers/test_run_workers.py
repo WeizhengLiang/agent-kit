@@ -1608,3 +1608,107 @@ def test_pr_body_counts_characters_not_bytes(tmp_path, monkeypatch, ready_claude
     saved = (tmp_path / "repo-wt/logs/1.result.md").read_text()
     assert body_of(run).endswith(f"## Worker report\n\n{saved}")
     assert saved == "\n\n".join(f"### Result {i} of 3\n\n{text}" for i, text in enumerate(texts, 1))
+
+
+IO_TIMEOUT = 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout'
+NO_HOST = "fatal: unable to access 'https://github.com/octo/repo/': Could not resolve host: github.com"
+PR_URL = "https://github.com/octo/repo/pull/30"
+PUSH, CREATE, LOOK = ["git", "push"], ["gh", "pr", "create"], ["gh", "pr", "list"]
+
+
+@pytest.fixture
+def github(tmp_path, monkeypatch):
+    """An offline GitHub for one launch of issue 1. errors holds, for each command, what its next tries fail with.
+    answer_lost names each `gh pr create` by its number that makes its PR although it fails. steps are the tries and
+    waits of the launch."""
+    base, _ = fake()
+    monkeypatch.setattr(subprocess, "run", base)
+    hub = type("GitHub", (), dict(errors={}, answer_lost=(), prs=[], steps=[], bodies=[]))()
+
+    def run(cmd, **kw):
+        name = " ".join(cmd[:2] if cmd[0] == "git" else cmd[:3])
+        if cmd[:2] != PUSH and cmd[:3] != CREATE and "--head" not in cmd:
+            return base(cmd, **kw)
+        assert cmd[0] == "git" or cmd[-2:] == ["--repo", "octo/repo"]
+        hub.steps.append(name)
+        error = hub.errors[name].pop(0) if hub.errors.get(name) else None
+        branch = "1-replay-a-hand-pokerkit"
+        if cmd[:3] == CREATE:
+            assert cmd[cmd.index("--head") + 1] == branch
+            hub.bodies.append(kw["input"])
+            if not error or len(hub.bodies) in hub.answer_lost:
+                hub.prs.append({"url": PR_URL, "isCrossRepository": False, "headRefName": branch})
+        if error:
+            raise subprocess.CalledProcessError(1, cmd, stderr=error)
+        found = [pr for pr in hub.prs if pr["headRefName"] == cmd[-1 if cmd[0] == "git" else cmd.index("--head") + 1]]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(found) if cmd[:3] == LOOK else PR_URL + "\n", "")
+    monkeypatch.setattr(run_workers, "sleep", hub.steps.append)
+    hub.launch = lambda: run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"], run=run)
+    return hub
+
+
+def test_push_runs_again_after_a_network_failure(github, capsys):
+    github.errors = {"git push": [NO_HOST, "ssh: connect to host github.com port 22: Operation timed out"]}
+    assert github.launch() == 0
+    assert github.steps == ["git push", 5, "git push", 15, "git push", "gh pr create"]
+    assert capsys.readouterr().out == f"#1: {PR_URL}\n"
+
+
+@pytest.mark.parametrize("answer_lost", [(1,), ()], ids=["PR on GitHub", "no PR on GitHub"])
+def test_new_try_of_a_pr_looks_for_the_pr_of_the_lost_answer(github, capsys, answer_lost):
+    """2026-12-30: the worker of #221 finished and its branch was on GitHub. Then `gh pr create` ended with this error,
+    and the work had no PR until a person opened it."""
+    github.errors, github.answer_lost = {"gh pr create": [IO_TIMEOUT]}, answer_lost
+    assert github.launch() == 0
+    assert github.steps == ["git push", "gh pr create", 5, "gh pr list", *["gh pr create"] * (not answer_lost)]
+    assert len(github.prs) == 1 and len(set(github.bodies)) == 1
+    assert capsys.readouterr().out == f"#1: {PR_URL}\n"
+
+
+@pytest.mark.parametrize(("answer_lost", "last_look"), [((4,), None), ((), None), ((4,), IO_TIMEOUT)],
+                         ids=["PR on GitHub", "no PR on GitHub", "no answer to the look"])
+def test_last_try_of_a_pr_is_followed_by_one_more_look(github, capsys, answer_lost, last_look):
+    """Codex review of PR #228: three tries did not reach GitHub, the fourth one made the PR and its answer was lost.
+    The launch reported a failure."""
+    github.errors = {"gh pr create": [IO_TIMEOUT] * 4, "gh pr list": [None] * 3 + [last_look]}
+    github.answer_lost = answer_lost
+    found = bool(answer_lost) and not last_look
+    assert github.launch() == (not found)
+    look, create = "gh pr list", "gh pr create"
+    assert github.steps == ["git push", create, 5, look, create, 15, look, create, 30, look, create, look]
+    out = capsys.readouterr().out
+    assert out == f"#1: {PR_URL}\n" if found else out.startswith("#1: failed: ") and IO_TIMEOUT in out
+
+
+def test_pr_from_a_fork_with_the_same_branch_name_is_not_the_launchs_pr(github, capsys):
+    github.prs = [{"url": "https://github.com/octo/repo/pull/29", "isCrossRepository": True,
+                   "headRefName": "1-replay-a-hand-pokerkit"}]
+    github.errors = {"gh pr create": [IO_TIMEOUT]}
+    assert github.launch() == 0
+    assert github.steps.count("gh pr create") == 2 and capsys.readouterr().out == f"#1: {PR_URL}\n"
+
+
+def test_no_new_pr_without_an_answer_to_the_look_for_the_first(github, capsys):
+    github.errors, github.answer_lost = {"gh pr create": [IO_TIMEOUT], "gh pr list": [IO_TIMEOUT] * 2}, (1,)
+    assert github.launch() == 0
+    assert github.steps == ["git push", "gh pr create", 5, "gh pr list", 15, "gh pr list", 30, "gh pr list"]
+    assert capsys.readouterr().out == f"#1: {PR_URL}\n"
+
+
+@pytest.mark.parametrize("step", ["git push", "gh pr create"])
+def test_step_that_keeps_failing_runs_four_times(github, capsys, step):
+    github.errors = {step: [f"{IO_TIMEOUT} {n}" for n in range(1, 6)]}
+    assert github.launch() == 1
+    assert github.steps.count(step) == 4 and [s for s in github.steps if s in (5, 15, 30)] == [5, 15, 30]
+    assert f"{IO_TIMEOUT} 4" in capsys.readouterr().out and not github.prs
+
+
+@pytest.mark.parametrize(("step", "error"), [
+    ("git push", "error: failed to push some refs"), ("git push", "remote: Permission to octo/repo.git denied"),
+    ("gh pr create", "GraphQL: Head sha can't be blank (createPullRequest)"), ("gh pr create", "HTTP 403"),
+])
+def test_other_error_ends_the_step_at_once(github, capsys, step, error):
+    github.errors = {step: [error, error]}
+    assert github.launch() == 1
+    assert github.steps == ["git push", "gh pr create"][:1 + (step == "gh pr create")]
+    assert error in capsys.readouterr().out

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import posixpath
 import re
@@ -48,7 +49,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 
 if __package__:
     from .new_hub import ERRORS, detail, owned_repo, worktree_root
@@ -95,6 +96,9 @@ RUN_TMP_ROOT = "/tmp"
 Run = Callable[..., subprocess.CompletedProcess]
 # What a failed command, a file that cannot be read, or output of an unexpected form raises.
 FAILURES = (subprocess.SubprocessError, OSError, KeyError, ValueError)
+# A read, a push or a new PR that fails with one of these errors runs again after each of these waits, in seconds.
+NETWORK_ERROR = re.compile(r"(?i)(handshake|i/o) timeout|timed out|connection reset|(no such|could not resolve) host")
+RETRY_WAITS = (5, 15, 30)
 
 
 def slug(title: str) -> str:
@@ -278,6 +282,22 @@ def claude_result(raw: Path, result: Path, seconds: float) -> str:
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("text", True)
     return subprocess.run(cmd, capture_output=True, **kw)
+
+
+def retry(step: Callable, deadline: float = math.inf, done: Callable = lambda: None):
+    """Run step. After a short network failure, wait and run it again if the deadline leaves time for a new try.
+    A failed try can have worked: before each new try and after the last one, `done` returns its result, if any."""
+    for failures, wait in enumerate((*RETRY_WAITS, math.inf)):
+        try:
+            return failures and done() or step()
+        except subprocess.CalledProcessError as exc:
+            if not NETWORK_ERROR.search(str(exc.stderr)):  # the error can be bytes
+                raise
+            if deadline - monotonic() <= wait:  # always so for the last wait, inf
+                if result := done():
+                    return result
+                raise
+        sleep(wait)
 
 
 def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
@@ -496,8 +516,8 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
             raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed)}")
 
 
-def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main",
-         *, start_point: str, engine: str, issue: dict[str, str] | None = None, fast: bool = False) -> str:
+def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main", *, start_point: str,
+         engine: str, issue: dict[str, str] | None = None, fast: bool = False, deadline: float = math.inf) -> str:
     """Run one worker from issue to PR. Returns one summary line."""
     spec = ENGINES[engine]
     if issue is None:
@@ -564,17 +584,24 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
     if allowed:
         _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
-    run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True)
+    retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
     if len(body) > PR_BODY_MAX:
         note = (f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/{result.name} holds the whole "
                 "report.)")
         body = body[:PR_BODY_MAX - len(note)] + note
-    # A body at GitHub's character limit can pass the size limit of one command-line argument.
-    pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"], "--body-file", "-"],
-             input=body, cwd=wt, check=True).stdout.strip()
-    return f"#{n}: {pr}"
+
+    def create():
+        # A body at GitHub's character limit can pass the size limit of one command-line argument.
+        return run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"],
+                    "--body-file", "-"], input=body, cwd=wt, check=True).stdout.strip()
+
+    def find():  # GitHub can make the PR although its answer is lost
+        prs = json.loads(run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json",
+                              "url,isCrossRepository"], cwd=wt, check=True).stdout)
+        return next((pr["url"] for pr in prs if not pr["isCrossRepository"]), None)
+    return f"#{n}: {retry(create, deadline, find)}"
 
 
 def main(argv: list[str] | None = None, run: Run = _run) -> int:
