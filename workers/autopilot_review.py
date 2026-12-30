@@ -293,7 +293,8 @@ def sort_comments(logs, repo, reviewer):
     comments = review_grade.ungraded(logs, review_grade.TOPICS, days=30)[::-1][:100]
     if not comments:
         return
-    with review_grade.walk(logs) as at, TemporaryDirectory(dir=logs, prefix="item-") as scratch:
+    with review_grade.walk(logs) as at, TemporaryDirectory(dir=logs, prefix="item-",
+                                                           ignore_cleanup_errors=True) as scratch:
         known = list(review_grade.topics(at))
         data = {"topics": known, "comments": {n: text for n, (_, text) in enumerate(comments, 1)}}
         wt, gh, result = (Path(scratch) / name for name in ("empty", "gh", "topics.json"))
