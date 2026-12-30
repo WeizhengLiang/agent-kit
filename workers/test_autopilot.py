@@ -371,6 +371,22 @@ def claude_world(runner_hubs, monkeypatch, ready_claude_home):
     return w
 
 
+@pytest.fixture
+def finder(monkeypatch):
+    """The macOS Finder in the four runs that ended on 2026-12-29 and 2026-12-30: it writes .DS_Store into an item
+    folder after the folder's other files are gone, so the deletion fails. Return the folders that it wrote into."""
+    import os
+    rmdir, folders = os.rmdir, set()
+
+    def write_first(path, **kw):
+        if Path(path).name.startswith("item-"):
+            (Path(path) / ".DS_Store").touch()
+            folders.add(Path(path))
+        rmdir(path, **kw)
+    monkeypatch.setattr(os, "rmdir", write_first)
+    return folders
+
+
 @pytest.mark.parametrize(("action", "fault"), [
     ("launch", "auth.json"), ("fix", "pstack"), ("review", "model"),
     ("needs-owner", "model_reasoning_effort"),
@@ -653,6 +669,39 @@ def test_time_limit_stops_the_items_before_the_call_that_sorts_comments(world):
             child.kill()
             child.wait()
     assert len(topic_rows(world)) == 1 and world.rows()[-1][1:4] == ["queue", "stop", "time limit"]
+
+
+def test_run_goes_on_with_the_items_result_when_its_folder_cannot_be_deleted(world, finder, monkeypatch):
+    """The review step reports its approval in its folder. The queue keeps the approval, frees the item's slot and
+    merges the PR in a second item, once the owner reruns the required check."""
+    skip_after_review(world)
+
+    def run(cmd, **kw):
+        if world.clock >= 2:
+            world.checks[0]["conclusion"] = "success"
+        return world.run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert world.execute() == 0
+    assert len(world.prompts) == 1 and world.prs[0]["state"] == "MERGED"
+    assert world.rows()[-1][1:4] == ["queue", "stop", "two empty ticks"]
+    assert len(finder) == 2 and all(folder.is_dir() for folder in finder)
+
+
+def test_run_stops_every_item_when_their_folders_cannot_be_deleted(world, finder):
+    overlapping_prs(world)
+    two_ticks(world, lambda job, scratch: still_running())
+    assert world.rows()[-1][1:4] == ["queue", "stop", "time limit"]
+    assert len(finder) == 2 and all(folder.is_dir() for folder in finder)
+
+
+def test_sorting_call_reports_no_failure_when_its_folder_cannot_be_deleted(world, finder):
+    keep_review(world, notes=["The tests did not run."])
+    world.prs = world.issues = []
+    assert world.execute() == 0
+    assert len(world.sorts) == 1 and len(topic_rows(world)) == 1
+    assert [r[1:4] for r in world.rows() if r[1] == "queue" and r[2] != "create-label"] == [
+        ["queue", "stop", "two empty ticks"]]
+    assert len(finder) == 1 and all(folder.is_dir() for folder in finder)
 
 
 @pytest.mark.parametrize("end", ["failures", "home", "dry-run"])

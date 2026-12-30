@@ -174,7 +174,8 @@ class Queue:
                                       cwd=self.repo).stdout.strip()
                 job.start = start_point
             remaining()
-            scratch = tempfile.TemporaryDirectory(dir=Path(self.log).parent, prefix="item-")
+            scratch = tempfile.TemporaryDirectory(dir=Path(self.log).parent, prefix="item-",
+                                                  ignore_cleanup_errors=True)  # the Finder can write .DS_Store into it
             try:
                 proc = self.start(job, Path(scratch.name))
             except BaseException:
