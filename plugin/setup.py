@@ -17,6 +17,7 @@ import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 
 KIT_URL = "https://github.com/WeizhengLiang/agent-kit.git"
@@ -89,11 +90,13 @@ def refresh_kit(url):
     branch = run("git", "branch", "--show-current", cwd=KIT).strip()
     if branch != "main":
         return f"{KIT} is on {branch or 'a detached HEAD'}, expected main"
-    update, projects = KIT / "workers/update_kit.py", (KIT.parent / "hubs.toml").is_file()
-    if not projects or not update.is_file():  # a kit from before the script gets it with this pull
+    if not (KIT.parent / "hubs.toml").is_file():
         run("git", "pull", "--quiet", "--ff-only", cwd=KIT)
-    if projects and UPDATED not in os.environ:
-        done = subprocess.run([sys.executable, str(update)], capture_output=True, text=True)
+    elif UPDATED not in os.environ:
+        with TemporaryDirectory() as newest:  # the checkout can be from before the script, and only the script may pull
+            run("git", "clone", "--quiet", "--branch=main", "--depth=1", url, newest)
+            done = subprocess.run([sys.executable, f"{newest}/workers/update_kit.py", "--kit", str(KIT)],
+                                  capture_output=True, text=True)
         if done.returncode not in (0, 3):
             return (done.stderr or done.stdout).strip()
         print(done.stdout, flush=True)  # hand_over() would lose what is not flushed
@@ -291,6 +294,8 @@ def hub_item(answers, new_hub):
                 raise ValueError(f"{hub} is the hub for {', '.join(repos)}, not {repo}. {elsewhere}")
         elif hub.is_dir() and any(hub.iterdir()):
             raise ValueError(f"{hub} holds other files. {elsewhere}")
+        elif (KIT.parent / "hubs.toml").is_file() and hub in new_hub.registered_hubs(KIT):
+            raise ValueError(f"{hub} is gone. Restore it, or remove it from hubs.toml to create it again. {elsewhere}")
         try:
             actual = json.loads(run("gh", "api", f"repos/{repo}"))["visibility"]
         except subprocess.CalledProcessError as exc:
@@ -361,8 +366,7 @@ def main(argv=None):
         stack = setup_codex_home.load_stack()
         items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
                  *step_items(answers, new_hub, setup_claude_home, setup_codex_home),
-                 *[Item("every project", lambda: "do what the update above says, then run setup again")]
-                 * (os.environ.get(UPDATED) == "3")]
+                 *[Item("every project", lambda: "do what the update above says")] * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
         return 1

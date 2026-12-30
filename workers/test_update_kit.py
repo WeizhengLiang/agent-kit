@@ -211,9 +211,39 @@ def test_the_codex_command_rules_wait_for_the_user_with_the_exact_command(machin
     (hub / CODEX_RULES).write_text("mine")
     line, = decided(machine.update()[1])
     assert f"different: {CODEX_RULES}. " in line and (hub / CODEX_RULES).read_text() == "mine"
-    adopt, remove = commands(line)
-    subprocess.run(["sh", "-c", f"{remove} && {adopt}"], check=True, capture_output=True)
+    adopt, move = commands(line)
+    subprocess.run(["sh", "-c", f"{move} && {adopt}"], check=True, capture_output=True)
     assert (hub / CODEX_RULES).read_bytes() == rules and decided(machine.update()[1]) == []
+
+
+def test_the_command_for_the_users_own_codex_items_keeps_each_of_them(machine):
+    """A user's own skill can be a folder. The command makes room for the kit's items, and it deletes nothing."""
+    hub = machine.project("site")
+    skill = hub / ".agents/skills/kit-map"
+    for number in (1, 2):  # the second run must not write over what the first one kept
+        skill.unlink()
+        skill.mkdir()
+        (skill / "SKILL.md").write_text(f"my skill {number}")
+        (hub / "AGENTS.md").unlink()
+        (hub / "AGENTS.md").write_text(f"my guide {number}")
+        line, = decided(machine.update()[1])
+        assert "different: AGENTS.md, .agents/skills/kit-map. " in line
+        adopt, move = commands(line)
+        subprocess.run(["sh", "-c", f"{move} && {adopt}"], check=True, capture_output=True)
+        assert skill.samefile(machine.kit / "skills/kit-map") and (hub / "AGENTS.md").samefile(hub / "CLAUDE.md")
+        assert decided(machine.update()[1]) == []
+    for name, kept in (("AGENTS.md", "my guide"), ("kit-map/SKILL.md", "my skill")):
+        assert sorted(path.read_text() for path in hub.glob(f"replaced-*/{name}")) == [f"{kept} 1", f"{kept} 2"]
+
+
+@pytest.mark.parametrize("lost", [".agents", ".agents/skills"])
+def test_a_codex_hub_that_lost_its_skill_folder_gets_the_links_again(machine, lost):
+    hub = machine.project("site")
+    linked, rules = links(hub, ".agents/skills"), (hub / CODEX_RULES).read_bytes()
+    shutil.rmtree(hub / lost)
+    status, lines = machine.update()
+    assert (status, lines[2:]) == (0, [f"  {hub}: updated", f"Restart the Claude sessions of: {hub}"])
+    assert links(hub, ".agents/skills") == linked and (hub / CODEX_RULES).read_bytes() == rules
 
 
 def test_the_command_for_the_kit_owners_hub_is_exact_too(machine, capsys):
@@ -240,13 +270,43 @@ def test_the_users_own_status_line_is_named_with_the_command_of_the_map(machine)
 
 @pytest.mark.parametrize(("content", "problem"), [("{", "Expecting property name"), ('{"hooks": 3}', "invalid hooks"),
                                                   ('{"permissions": {"deny": 3}}', "invalid deny rule list")])
-def test_a_project_with_a_problem_does_not_stop_the_others(machine, content, problem):
+def test_a_project_that_cannot_get_its_parts_stops_the_update(machine, content, problem):
     bad, good = machine.project("bad"), machine.project("good")
+    if content.startswith('{"hooks"'):  # so that only the hook fails, and the update changes nothing before it
+        content = json.dumps(settings(bad) | json.loads(content))
     (bad / ".claude/settings.json").write_text(content)
     change(good, hooks=None)
+    before = files(good)
     status, lines = machine.update()
     assert status == 3 and lines[2].startswith(f"  {bad}: needs you: ") and problem in lines[2]
-    assert lines[3:] == [f"  {good}: updated", f"Restart the Claude sessions of: {good}"]
+    assert lines[3:] == [f"  {good}: needs you: fix {bad} first, then run the update again",
+                         "No Claude session needs a restart. Do what the lines above say."]
+    assert files(good) == before
+
+
+def test_after_a_failed_write_no_later_project_changes_and_none_is_checked(machine):
+    """Only a missing folder does not stop the others. Each project still has its line."""
+    first, same, gone, locked, last = map(machine.project, ("a", "aa", "b", "c", "d"))
+    shutil.rmtree(gone)
+    for hub in (first, locked, last):
+        change(hub, hooks=None)
+    (locked / ".claude/skills/kit-map").unlink()  # the update adds this link before the write that fails
+    before, count = files(same, last), len(calls(first))
+    (locked / ".claude").chmod(0o500)
+    status, lines = machine.update()
+    (locked / ".claude").chmod(0o755)
+    assert status == 3 and [line.split(": ", 1)[0].strip() for line in lines[2:-1]] == [
+        str(hub) for hub in (first, same, gone, locked, last)]
+    assert lines[2] == f"  {first}: updated" and ": needs you: its folder is gone. " in lines[4]
+    assert ": needs you: " in lines[5] and "Permission denied" in lines[5]
+    assert {line.split(": ", 1)[1] for line in (lines[3], lines[6])} == {
+        f"needs you: fix {locked} first, then run the update again"}
+    assert lines[-1] == f"Restart the Claude sessions of: {first}, {locked}"
+    assert files(same, last) == before and calls(first)[count:] == []  # each check of a project asks GitHub
+
+    status, lines = machine.update()  # with the folder open again
+    assert lines[5:] == [f"  {locked}: updated", f"  {last}: updated",
+                         f"Restart the Claude sessions of: {locked}, {last}"]
 
 
 def test_a_problem_of_the_check_is_the_one_thing_that_the_user_must_do(machine):
@@ -256,17 +316,23 @@ def test_a_problem_of_the_check_is_the_one_thing_that_the_user_must_do(machine):
     assert status == 3 and len(lines) == 4
     assert lines[2].startswith(f"  {hub}: needs you: team/site main protection (ci, strict): missing strict protection")
     assert "Owner command: gh api --method PUT repos/team/site/branches/main/protection" in lines[2]
-    assert lines[3] == "No Claude session needs a restart. Do what the project lines say."
+    assert lines[3] == "No Claude session needs a restart. Do what the lines above say."
 
 
 def test_a_users_own_skill_in_the_place_of_a_kit_skill_stays_and_is_named(machine):
     hub = machine.project("site")
     (hub / ".claude/skills/kit-map").unlink()
     (hub / ".claude/skills/kit-map").mkdir()
+    (hub / ".claude/skills/kit-map/SKILL.md").write_text("mine")
     status, lines = machine.update()
-    assert status == 3 and lines[2] == (f"  {hub}: needs you: skill kit-map: expected a symlink to "
-                                        f"{machine.kit / 'skills/kit-map'}")
-    assert (hub / ".claude/skills/kit-map").is_dir()
+    wanted, move = lines[2].split(". To replace your own item, first run: ")
+    assert status == 3 and wanted == (f"  {hub}: needs you: skill kit-map: expected a symlink to "
+                                      f"{machine.kit / 'skills/kit-map'}")
+    assert (hub / ".claude/skills/kit-map/SKILL.md").read_text() == "mine"
+    subprocess.run(["sh", "-c", move], check=True, capture_output=True)
+    assert machine.update()[0] == 0 and (hub / ".claude/skills/kit-map").samefile(machine.kit / "skills/kit-map")
+    kept, = hub.glob("replaced-*/kit-map/SKILL.md")
+    assert kept.read_text() == "mine"
 
 
 def test_a_project_of_another_kit_gets_nothing_from_this_one(machine):
@@ -303,6 +369,7 @@ def python(script, *args):
     (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", hub / "site", "--hours", 3), True),
     (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True),
     (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True),
+    (lambda kit, hub: python(kit / "workers/review_eval.py", "--repo", hub / "site", "--reviewer", "claude"), True),
     (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
 ])
 def test_running_work_of_any_project_changes_nothing(machine, work, named):
@@ -363,10 +430,19 @@ def test_a_worker_home_that_is_not_ready_stops_the_update_before_the_projects(ma
     (machine.kit.parent / "setup.json").write_text('{"engines": "claude,codex"}')
     home = setup_codex_home.worker_home()
     (home / "auth.json").unlink()
-    before = files(hub)
+    before, count = files(hub), len(calls(hub))
     status, lines = machine.update()
-    assert status == 3 and lines[1].startswith("The update stopped before the projects: ")
-    assert files(hub) == before and "Projects:" not in lines
+    assert status == 3 and lines[1].startswith("The update stopped at the worker homes: ")
+    assert files(hub) == before and calls(hub)[count:] == []  # each check of a project asks GitHub
+    assert lines[-3:] == ["Projects:", f"  {hub}: needs you: fix the worker homes first, then run the update again",
+                          "No Claude session needs a restart. Do what the lines above say."]
+
+    # The next run cannot see that this pull changed a skill, so this run says it.
+    text = (machine.work / "skills/kit-map/SKILL.md").read_text()
+    machine.merge("Text (#2)", **{"skills/kit-map/SKILL.md": f"{text}More.\n"})
+    status, lines = machine.update()
+    assert status == 3 and lines[1] == "  Text (#2)" and lines[2].startswith("The update stopped at the worker homes: ")
+    assert files(hub) == before and lines[-1] == f"Restart the Claude sessions of: {hub}"
 
 
 @pytest.fixture

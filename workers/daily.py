@@ -80,9 +80,8 @@ def daily(hub):
             return None
         if result.returncode == 0:
             return result.stdout
-        output = [line for line in result.stdout.splitlines() if line.startswith("FAIL ")]
         errors.append(f"{cwd} · {' '.join(map(str, args))}\n" +
-                      ("\n".join(output) or result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"))
+                      (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"))
         return None
 
     workers, update, refreshed = kit / "workers", [], False

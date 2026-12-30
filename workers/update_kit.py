@@ -1,8 +1,7 @@
 """Update the kit and every project on this machine, and say in plain words what changed.
 
 /kit-update, /agent-kit:setup and the daily job run this. While kit work runs, it changes nothing. The exit status is 0
-when nothing needs the user, 1 when it could not update the kit, and 3 when a worker home or a project needs the user.
-"""
+when nothing needs the user, 1 when it could not update the kit, and 3 when a home or a project needs the user."""
 
 import argparse
 import io
@@ -20,8 +19,8 @@ import setup_claude_home
 import setup_codex_home
 
 
-def git(*args):
-    return command("git", *args, cwd=KIT).strip()
+def git(*args, kit=KIT):
+    return command("git", *args, cwd=kit).strip()
 
 
 def working(hubs):
@@ -48,46 +47,46 @@ def prepare_homes():
             home.require_ready_home()
 
 
-def add_parts(hub, hubs):
-    """Add the parts that a project misses and that need no decision. Return whether something changed."""
+def add_parts(hub, hubs, changed):
+    """Add the parts that a project misses and that need no decision. Each part that changes it adds it to changed."""
     if Path(kit := read_hub(hub / "hub.toml")["kit"]).resolve() != KIT:
         raise ValueError(f"its hub.toml names another kit, {kit}")
     settings = hub / ".claude/settings.json"
-    before = settings.read_bytes() if settings.is_file() else None
-    linked = link_skills(hub, ".claude/skills")
-    if (hub / ".agents/skills").is_dir():  # its first links come with the Codex command rules, which the user adds
-        linked |= link_skills(hub, ".agents/skills")
+    changed += [hub] * link_skills(hub, ".claude/skills")
+    # The first links for Codex come with its command rules, which only the user adds.
+    if any((hub / name).exists() for name in (".agents/skills", ".codex/rules/agent-kit.rules")):
+        changed += [hub] * link_skills(hub, ".agents/skills")
     for part, *options in ((permission_rules, KIT, hubs), (open_items_hook,), (status_line,)):
+        before = settings.read_bytes() if settings.is_file() else None
         try:
             part(hub, *options, check=True)
         except ERRORS:  # write only then, because each write also sets the layout of the user's file
             part(hub, *options)
-    return linked or settings.read_bytes() != before
+            changed += [hub] * (settings.read_bytes() != before)
 
 
 def finish(old):
-    """Say what the pull changed. Then update the worker homes and the projects with the pulled code."""
+    """Say what the pull changed. Then update the homes and the projects with the pulled code, until a step fails."""
     new, hubs, changed, needs, choices = git("rev-parse", "HEAD"), registered_hubs(KIT), [], {}, []
     before, after = (git("log", "-1", "--format=%h (%cs)", commit) for commit in (old, new))
     titles = [f"  {title}" for title in git("log", "--first-parent", "--format=%s", f"{old}..{new}").splitlines()]
     titles[10:] = [f"  and {len(titles) - 10} more"] * (len(titles) > 10)
     print(f"Kit: {before} → {after}" if old != new else f"Kit: already up to date at {after}", *titles, sep="\n")
+    step = "the worker homes"
     try:
         prepare_homes()
+        with registry_lock(), redirect_stdout(io.StringIO()):
+            for step in filter(Path.is_dir, hubs):
+                add_parts(step, hubs, changed)
+        step = None
     except (*ERRORS, KeyError) as exc:
-        reason = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
-        print(f"The update stopped before the projects: {reason}")
-        return 3
-    with registry_lock(), redirect_stdout(io.StringIO()):
-        for hub in hubs:
-            try:
-                changed += [hub] * add_parts(hub, hubs)
-            except ERRORS as exc:
-                needs[hub] = detail(exc) if hub.is_dir() else (
-                    f"its folder is gone. If you deleted the project, remove its path from {KIT.parent / 'hubs.toml'}")
-    print("Projects:")
+        needs = {hub: f"fix {step} first, then run the update again" for hub in hubs if hub not in changed}
+        needs[step] = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
+    print(*[f"The update stopped at {step}: {needs.get(step)}"] * isinstance(step, str), "Projects:", sep="\n")
     for hub in hubs:
-        if hub not in needs:
+        if not hub.is_dir():
+            needs[hub] = f"its folder is gone. If you deleted the project, remove its path from {KIT.parent / 'hubs.toml'}"
+        elif not step:
             with redirect_stdout(io.StringIO()) as out:
                 check_hub(hub, create_labels=False)
             lines = out.getvalue().splitlines()
@@ -96,34 +95,33 @@ def finish(old):
             needs |= {hub: line[5:] for line in reversed(lines) if re.match("FAIL (?!hub registry:)", line)}
         done = "updated" if hub in changed else "already up to date"
         print(f"  {hub}: {f'needs you: {needs[hub]}' if hub in needs else done}")
-    if choices:
-        print("Only you can decide:", *choices, sep="\n")
     if git("diff", "--name-only", old, new, "--", "skills"):  # a session keeps the skills that it started with
         changed = [hub for hub in hubs if hub.is_dir()]
-    nothing = "No Claude session needs a restart. Do what the project lines say." if needs else "Nothing to do"
-    print(f"Restart the Claude sessions of: {', '.join(map(str, changed))}" if changed else nothing)
+    nothing = "No Claude session needs a restart. Do what the lines above say." if needs else "Nothing to do"
+    last = f"Restart the Claude sessions of: {', '.join(map(str, dict.fromkeys(changed)))}" if changed else nothing
+    print(*["Only you can decide:", *choices] * bool(choices), last, sep="\n")
     return 3 if needs else 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pulled-from", metavar="COMMIT", help="for the script itself: finish after the pull")
+    parser.add_argument("--kit", type=Path, default=KIT, help="for setup: the kit to update, when this is another copy")
     args = parser.parse_args(argv)
-    if args.pulled_from:
+    if args.pulled_from:  # The process that pulled holds the old code, so a new one finishes the update.
         return finish(args.pulled_from)
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        if projects := working(registered_hubs(KIT)):
+        if projects := working(registered_hubs(args.kit)):
             raise ValueError(f"kit work runs now in {', '.join(projects)}. Try again later, when it has ended")
-        if (branch := git("branch", "--show-current")) != "main":
-            raise ValueError(f"{KIT} is on {branch or 'a detached HEAD'}, expected main")
-        old = git("rev-parse", "HEAD")
-        git("pull", "--quiet", "--ff-only", "origin", "refs/heads/main")
+        if (branch := git("branch", "--show-current", kit=args.kit)) != "main":
+            raise ValueError(f"{args.kit} is on {branch or 'a detached HEAD'}, expected main")
+        old = git("rev-parse", "HEAD", kit=args.kit)
+        git("pull", "--quiet", "--ff-only", "origin", "refs/heads/main", kit=args.kit)
     except ERRORS as exc:
         print(f"The update changed nothing: {detail(exc)}")
         return 1
-    # This process holds the old code, so a new one finishes the update.
-    os.execv(sys.executable, [sys.executable, str(KIT / "workers/update_kit.py"), "--pulled-from", old])
+    os.execv(sys.executable, [sys.executable, str(args.kit / "workers/update_kit.py"), "--pulled-from", old])
 
 
 if __name__ == "__main__":

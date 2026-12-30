@@ -88,7 +88,7 @@ HOMES = {
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
 # A kit script in a Python process, and its arguments.
-SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr)\.py (.+)")
+SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr|review_eval)\.py (.+)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
 # The loop's step of a PR's running autopilot item, by the last of these actions in the audit log. A merge waits for the
 # PR's checks under "wait". The items that hand a PR to its owner come after its fix rounds.
@@ -467,9 +467,8 @@ def small_map(hub, refresh=True, narrow=False):
     problems = [*["main check failed"] * any(found["main_failed"] for found in facts.values()),
                 *[f"needs-owner {' '.join(paused)}"] * bool(paused), *idle(hub, repos)]
     read_at = min((found["read_at"] for found in facts.values()), default=time())
-    newest = max(facts.values(), key=lambda found: found["read_at"], default={}).get("kit")
-    command = ["git", "merge-base", "--is-ancestor", newest, "refs/heads/main"]  # fails when main lacks the commit
-    ready = newest and subprocess.run(command, cwd=KIT, capture_output=True).returncode
+    head = max(facts.values(), key=lambda found: found["read_at"], default={}).get("kit")  # an old kit's main lacks it
+    ready = head and run(["git", "merge-base", "--is-ancestor", head, "refs/heads/main"], cwd=KIT, check=False).returncode
     old = f" · GitHub at {datetime.fromtimestamp(read_at):%m-%d %H:%M}" * (time() - read_at > OLD_S)
     return [f"Kit map · Waiting {waiting}{unread} · For you {open_items(hub)[0] + len(paused)}{unread}{old}"
             f" · Problems {', '.join(problems) or unread or 'none'}", *filter(None, rows),

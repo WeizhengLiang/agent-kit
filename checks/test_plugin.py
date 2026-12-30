@@ -616,6 +616,21 @@ def test_setup_is_not_complete_while_any_project_misses_a_part(tmp_path, spoil, 
     assert panel(done)["every project"] == "missing" and next_step(done).startswith("fix ")
 
 
+def test_setup_does_not_create_a_deleted_first_project_again(tmp_path):
+    """A new hub gets the Codex command rules, so the user decides first."""
+    home, setup = finished(tmp_path)
+    hub, registry = tmp_path / "dev/product", home / ".agent-kit/hubs.toml"
+    second_project(tmp_path, home, setup)
+    shutil.rmtree(hub)
+    for _ in range(2):
+        done = setup()
+        assert done.returncode == 1 and not hub.exists() and f"  {hub}: needs you: its folder is gone. " in done.stdout
+        assert next_step(done).startswith(f"fix first project hub {hub} (team/product, private):\n  {hub} is gone. "
+                                          "Restore it, or remove it from hubs.toml to create it again. ")
+    registry.write_text(f'hubs = ["{tmp_path / "dev/second"}"]\n')  # the user's decision, as the line says
+    assert setup().returncode == 0 and (hub / "hub.toml").is_file()
+
+
 def test_setup_changes_nothing_while_kit_work_runs(tmp_path):
     home, setup = finished(tmp_path)
     hub = tmp_path / "dev/product"
@@ -643,10 +658,23 @@ def test_a_kit_from_before_the_update_script_gets_it_and_runs_it(tmp_path):
     setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "private")
     (home / ".claude-workers/fake-login").touch()
     assert setup().returncode == 0
-    settings = drop_hook(tmp_path / "dev/product")
+    hub, kit = tmp_path / "dev/product", home / ".agent-kit/agent-kit"
+    settings = drop_hook(hub)
     merge(tmp_path, "Update script (#2)", **{"workers/update_kit.py": content})
+
+    # Work that the old kit started also stops the pull that brings the script.
+    (tmp_path / "bin/ps").write_text(f"#!/bin/sh\necho '7 1 python3 autopilot.py --repo {hub}/product'\n")
+    before, old = snapshot(home, hub), subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True)
+    waiting = setup()
+    assert waiting.returncode == 1 and f"The update changed nothing: kit work runs now in {hub}. " in next_step(waiting)
+    assert snapshot(home, hub) == before
+    assert subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True) == old
+
+    (tmp_path / "bin/ps").write_text("#!/bin/sh\n")
     done = setup()
-    assert done.returncode == 0 and f"  {tmp_path / 'dev/product'}: updated\n" in done.stdout
+    assert done.returncode == 0 and f"  {hub}: updated\n" in done.stdout
+    first, title = done.stdout.splitlines()[:2]
+    assert first.startswith(f"Kit: {old[:7]} (") and " → " in first and title == "  Update script (#2)"
     assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
 
 
@@ -667,5 +695,5 @@ def test_a_worker_login_that_is_gone_is_the_next_step_after_the_update(tmp_path)
     home, setup = finished(tmp_path)
     (home / ".claude-workers/fake-login").unlink()
     done = setup()
-    assert done.returncode == 1 and "The update stopped before the projects: Worker Claude home is not ready" in done.stdout
+    assert done.returncode == 1 and "The update stopped at the worker homes: Worker Claude home is not ready" in done.stdout
     assert next_step(done) == f"you run: CLAUDE_CONFIG_DIR={home / '.claude-workers'} claude auth login"

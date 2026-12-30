@@ -803,9 +803,9 @@ def check_codex_items(hub):
         problems = "; ".join(f"{problem}: {', '.join(paths)}" for problem, paths in found.items() if paths)
         adopt = shlex.join(["python3", str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--adopt", "--repo",
                             next(iter(config["repos"])), *["--kit-owner"] * config["kit_owner"]])
-        replace = shlex.join(["rm", *(str(hub / path) for path in found["different"])])
+        move = f'cd {shlex.quote(str(hub))} && mv {shlex.join(found["different"])} "$(mktemp -d replaced-XXXXXX)"'
         print(f"WARN Codex in this hub: {problems}. To add a missing item, run: {adopt}" +
-              f". It keeps a different one. To replace that one too, first run: {replace}" * bool(found["different"]))
+              f". It keeps a different one. To replace that one too, first run: {move}" * bool(found["different"]))
 
 
 def has_codex_home():
@@ -889,7 +889,9 @@ def check_hub(hub, create_labels):
     for source in skills():
         with report.item(f"skill {source.name}"):
             if not links_to(skill_dir / source.name, source):
-                raise ValueError(f"expected a symlink to {source}")
+                raise ValueError(f"expected a symlink to {source}" + os.path.lexists(skill_dir / source.name) * (
+                    f'. To replace your own item, first run: cd {shlex.quote(str(hub))} && mv .claude/skills/{source.name}'
+                    ' "$(mktemp -d replaced-XXXXXX)"'))
     for link in retired_links(skill_dir):
         with report.item(f"skill {link.name}"):
             raise ValueError(f"kit skill no longer exists at {link.readlink()}")

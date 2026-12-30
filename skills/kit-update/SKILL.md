@@ -14,10 +14,11 @@ Reply with the command's output, unchanged and complete. It has these parts:
 
 - `Kit` shows the old and the new version with their dates, and the titles of at most ten merged PRs.
 - `Projects` has one line for each project: `updated`, `already up to date`, or `needs you` with the one thing that the user must do.
-- `Only you can decide` names each part that the update leaves to the user, with the exact command. Run such a command only when the user asks for it.
+- `Only you can decide` names each part that the update leaves to the user, with the exact command. Run such a command only when the user asks for it. A command with `mv` moves the user's own item to a new folder in the project, `replaced-...`, and deletes nothing.
 - The last line names the projects whose Claude sessions need a restart, or says `Nothing to do`.
 
 When the update changed nothing because kit work runs, tell the user to try again later. Do not stop the work.
+The update stops at the first step that fails, and then no later project changes. The other lines name what to fix first. A project folder that is gone does not stop it.
 When a project `needs you`, help the user with that one thing, then run the update again. This command shows every step for one project:
 
 ```sh

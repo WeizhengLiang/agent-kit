@@ -486,6 +486,15 @@ def test_now_names_the_pr_that_the_merge_tool_works_on(kit, tools, product):
     assert now(kit, cwd=product) == {"Merge": "octo/site PR #31"}
 
 
+def test_a_review_eval_is_kit_work_but_no_step_of_the_loop(kit, tools, product):
+    """update_kit.py waits for it. It works on no item of the project, so the map stays as it is."""
+    before = run_map(kit, cwd=product).stdout
+    tools.run(python(kit / "workers/review_eval.py", "--repo", product / "site", "--case", "90"))
+    scripts, worktrees = kit_map.kit_processes()
+    assert [script for _, _, script, _ in scripts] == ["review_eval"] and worktrees == []
+    assert run_map(kit, cwd=product).stdout == before
+
+
 @pytest.mark.parametrize("target", ["path", "relative"])
 def test_a_running_autopilot_replaces_the_engine_and_the_reviewer(kit, tools, product, target):
     """A relative --repo does not name its checkout, but the autopilot's running steps do."""
