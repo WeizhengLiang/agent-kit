@@ -205,8 +205,12 @@ def tool_items(stack, codex):
     for row in stack.get("row", []):
         if row.get("kind") == "cli" and (codex or row.get("tool") != "codex"):
             rows.setdefault(row["tool"], row)
-    return [*(tool_item(tool, shlex.split(row["version_cmd"]), row["version"].removeprefix("v"), install_hint(row))
-              for tool, row in rows.items()),
+    tools = {tool: tool_item(tool, shlex.split(row["version_cmd"]), row["version"].removeprefix("v"), install_hint(row))
+             for tool, row in rows.items()}
+    if "codex" in tools:  # prepare_codex_home() needs the model list of the pinned version
+        tools["codex"].label += (". This line accepts a later version, but the Codex worker home below needs exactly "
+                                 + rows["codex"]["version"].removeprefix("v"))
+    return [*tools.values(),
             *(tool_item(name, [name, "--version"], least, INSTALL[name], path=SHELL_PATH)
               for name, least in MINIMUMS.items())]
 
@@ -275,6 +279,7 @@ def step_items(answers, agreed, new_hub, claude, codex):
     ]
     if answers.get("engines") == "claude,codex":
         codex_home, build = codex.worker_home(stack), codex.engine_row(stack, "codex")
+        exact = build["version"].removeprefix("v")
         auth = codex_home / "auth.json"
         guard = codex.KIT / "hooks/codex-guard.rules"  # setup_codex_home.py installs it in the home's rules
         installed_guard = codex_home / "rules" / guard.name
@@ -296,8 +301,13 @@ def step_items(answers, agreed, new_hub, claude, codex):
                 except ValueError as exc:
                     if "client_version" not in str(exc):
                         raise
-                    raise ValueError(f"workers need exactly Codex {build['version']}, and you have another version. "
-                                     f"To install it, {install_hint(build)}") from exc
+                    raise ValueError(
+                        f"workers need exactly Codex {exact}, and you have another version. "
+                        f"To install it, {install_hint(build)}\n"
+                        "The codex line of the checklist checks only the program, so it accepts a later version.\n"
+                        "Workers also need the list of AI models that Codex writes. "
+                        f"The kit accepts only the list of {exact}.\n"
+                        f"After the installation, your own Codex sessions use {exact} too.") from exc
             kit_script("workers/setup_codex_home.py")
 
         # A new Codex home takes the login, then the model cache refresh, then setup_codex_home.py.
@@ -309,8 +319,8 @@ def step_items(answers, agreed, new_hub, claude, codex):
                  command=codex.login_command(codex_home),
                  why="Codex workers have their own settings folder too, and Codex keeps one login for each folder. "
                      "Use the ChatGPT account that has your plan."),
-            Item(f"Codex worker home {codex_home}, the settings folder for workers that use Codex", codex_home_problem,
-                 fix=prepare_codex_home),
+            Item(f"Codex worker home {codex_home}, the settings folder for workers that use Codex. "
+                 f"It needs exactly Codex {exact}", codex_home_problem, fix=prepare_codex_home),
         ]
     link = new_hub.user_skill_link()
     items.append(Item("/new-project, the command that adds your next project",

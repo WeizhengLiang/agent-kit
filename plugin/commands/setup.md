@@ -18,8 +18,8 @@ Show the user the update, if any, and the checklist as printed. The user may kno
   - `--engines`: which AI writes the code. Offer Claude alone (`claude`, default) or Claude with Codex as the reviewer (`claude,codex`). Codex needs a ChatGPT plan.
   - `--repo`: the first project's `OWNER/NAME` on GitHub. Offer the printed default. The user can name a new repository or one that exists.
   - `--visibility`: offer public (default) or private. Everyone can read a public repository. A private one needs a paid GitHub plan, because the kit protects the main branch. For a repository that exists, ask what it is now.
-- `Next: answer yes or no: ...`: show the user the whole question with every line below it, and ask it with AskUserQuestion. Always wait for the user's own answer to this question. An earlier answer, such as the name of the repository, is not a yes.
-  - **Yes:** run setup again with the two flags in the `yes:` line. Only this creates the repository, or starts with the one that exists.
+- `Next: answer yes or no: ...`: show the user the whole question with every line below it, and ask it with AskUserQuestion. Always wait for the user's own answer to this question. An earlier answer, such as the name of the repository, is not a yes. Setup does not ask for a repository that exists and misses nothing on GitHub. It starts with that one at once.
+  - **Yes:** run setup again with the two flags in the `yes:` line. Only this creates the repository, or starts with one that misses parts on GitHub.
   - **No:** ask for another repository name or another visibility, and pass the new answer. Setup then asks again. If the user wants neither, stop.
 - `Next: you run: COMMAND`: give the user that one command to run in their own terminal, with the reason below it. Wait until they say it is done, then run setup again to check it. Never run a login yourself and never copy credentials.
 - `Next: fix ITEM:`: show the indented lines and help the user fix the item. When the lines ask for another answer, ask it as above. Then run setup again. When the lines say that kit work runs now, setup changed nothing. Tell the user to try again later, and stop.

@@ -29,13 +29,14 @@ Setup shows a checklist and does each step that it can do alone. It asks you the
 | Which AI writes the code: Claude alone, or Claude with Codex as the reviewer? | Claude alone |
 | What is the GitHub repository of your first project? Name a new one, or one that you have. | `my-project` in your GitHub account |
 | Who can read the repository: everyone (public), or only people with access (private)? | public |
-| Shall setup create this repository? The question shows its name, and `public` or `private`. | none: setup waits for your yes |
+| Shall setup create this repository? Setup asks this only for a new one. The question shows its name, and `public` or `private`. | none: setup waits for your yes |
+| Shall setup start with this repository? Setup asks this only for one that you have, when it misses parts on GitHub. The question lists the steps that you must do there. | none: setup waits for your yes |
 
-For a repository that you have already, setup lists the steps that you must do on GitHub. It starts only after your yes.
+You see at most one of the last two questions for a repository. If one that you have misses nothing on GitHub, setup starts with it and asks neither.
 
 Setup also gives you commands to run in your own terminal:
 
-- **A tool:** if one is missing, setup says how to install it.
+- **A tool:** if one is missing or too old, setup says how to install it. A later version is fine, except for Codex. Workers need exactly the Codex version that setup names.
 - **A GitHub login:** the kit works on GitHub in your name.
 - **A second Claude login:** workers have their own settings folder, the worker home. Your own settings then do not change their work. Claude keeps one login for each settings folder. Use the same claude.ai account.
 - **A second Codex login**, only if you chose Codex: the reason is the same.

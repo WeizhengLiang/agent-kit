@@ -193,7 +193,9 @@ def tool(name, installed=None, least=None):
     """The label of a tool's checklist line."""
     purpose = {"claude-code": "plans and writes the code", "codex": "reviews the code", "gh": "works with GitHub",
                "uv": "runs setup and the kit's tests", "python3": "runs the kit's scripts"}[name]
-    return f"{name} {least or PINS[name]} or later, which {purpose}" + f" ({installed} installed)" * bool(installed)
+    label = f"{name} {least or PINS[name]} or later, which {purpose}" + f" ({installed} installed)" * bool(installed)
+    return label + (". This line accepts a later version, but the Codex worker home below needs exactly "
+                    f"{PINS['codex']}") * (name == "codex")
 
 
 def project_label(hub, repo="team/product", visibility="private"):
@@ -402,7 +404,8 @@ def test_a_tool_at_or_above_its_pin_is_done(tmp_path, step, suffix, state):
 
 
 def test_a_codex_that_the_worker_home_cannot_use_names_the_version_to_install(tmp_path):
-    """The worker home reads the model list of exactly the pinned Codex, so a newer one stops there with its reason."""
+    """The worker home reads the model list of exactly the pinned Codex, so a newer one stops there with its reason.
+    Its own line is done, and both lines say that they need different versions."""
     home, setup = make_scratch(tmp_path, FAKE_CODEX_VERSION=version_after(PINS["codex"], 1))
     gh_login(tmp_path)
     setup("--hubs", str(tmp_path / "dev"), "--engines", "claude,codex")
@@ -412,9 +415,13 @@ def test_a_codex_that_the_worker_home_cannot_use_names_the_version_to_install(tm
     blocked = setup()
     assert panel(blocked)[tool("codex", version_after(PINS["codex"], 1))] == "done"
     label, problem = next_step(blocked).split(":\n  ")
-    assert label.startswith("fix Codex worker home ")
-    assert problem == (f"workers need exactly Codex {PINS['codex']}, and you have another version. "
-                       f"To install it, run: npm install -g @openai/codex@{PINS['codex']}")
+    assert label.startswith("fix Codex worker home ") and label.endswith(f"It needs exactly Codex {PINS['codex']}")
+    assert problem.split("\n  ") == [
+        f"workers need exactly Codex {PINS['codex']}, and you have another version. "
+        f"To install it, run: npm install -g @openai/codex@{PINS['codex']}",
+        "The codex line of the checklist checks only the program, so it accepts a later version.",
+        f"Workers also need the list of AI models that Codex writes. The kit accepts only the list of {PINS['codex']}.",
+        f"After the installation, your own Codex sessions use {PINS['codex']} too."]
 
 
 @pytest.mark.parametrize(("name", "fault", "problem"), [
@@ -620,12 +627,21 @@ def test_an_existing_repo_that_misses_nothing_starts_without_a_question(tmp_path
     assert (tmp_path / "dev/product/hub.toml").is_file() and created(tmp_path) == []
 
 
+YES_OR_NO = ("Shall setup create ", "Shall setup start with ")
+
+
 def test_the_readme_has_each_question_with_its_default_and_the_first_sentence():
     text = (KIT / "README.md").read_text()
     script = (PLUGIN / "setup.py").read_text()
     for words in ("folder for your projects", "which AI writes the code", FIRST_SENTENCE):
         assert words.casefold() in text.casefold() and words in script
     assert all(default in text for default in ("`~/dev`", "`my-project`"))
+    # A yes or no question has no default. Setup asks it for a new repository, or for one that misses parts on GitHub.
+    rows = [line.strip("| ").split(" | ") for line in text.splitlines() if line.startswith("| Shall setup ")]
+    assert [(question[:len(start)], default) for (question, default), start in zip(rows, YES_OR_NO, strict=True)] == [
+        (start, "none: setup waits for your yes") for start in YES_OR_NO]
+    assert all(start in script for start in YES_OR_NO)
+    assert "misses nothing on GitHub, setup starts with it and asks neither" in text
 
 
 def test_an_https_login_without_the_workflow_scope_is_refreshed_before_setup_creates_the_repo(tmp_path):
