@@ -66,7 +66,7 @@ from stack_check import ENGINE_KEYS  # noqa: E402
 
 LOOP = ("Plan", "Build", "Check", "Review", "Fix", "Merge", "Report")
 # The one place of each script in workers/ and checks/: a step of the loop, with its main script first, or a group.
-PLACES = {"Plan": ("issue_check.py",),
+PLACES = {"Plan": ("issue_check.py", "names.py"),
           "Build": ("run_workers.py",),
           "Check": ("autopilot_ci.py",),
           "Review": ("autopilot_review.py", "review_lens.py"),

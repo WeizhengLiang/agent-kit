@@ -27,13 +27,36 @@ In a kit issue, add the section `### Used by`. The kit starts no worker without 
 For a new feature, give two lines: `- Started by: <path>`, the kit file that starts it (never a `.md` guide), and `- First use: <project>`.
 For a fix, a removal or a text change, give the one line `Adds no feature`.
 
+In a kit issue, also list the names that the work changes under `### Changes`, and the names that it only calls or reads under `### Uses`.
+The kit then sees which issues can run at the same time. [Parallel work](parallel.md) gives the rules. In another repo, both lists are optional.
+Each line is `- <file>: <name>, <name>`. With any other text in the two sections, the kit reads neither list.
+
+```text
+### Changes
+
+- workers/daily.py: daily, new report_line
+- workers/test_daily.py: new *
+- skills/coordinator/references/issues.md: ## Write and file the issue
+
+### Uses
+
+- workers/new_hub.py: command, read_hub
+```
+
+- A name is a function, `Class.method`, a class, a variable at the top level of a file, or a heading of a guide with its `#` signs.
+- `new <name>` marks a name that does not exist yet. `new *` stands for every name of the file that does not exist yet.
+- `*` is the whole file. Use it for a file that is neither Python nor Markdown, and for text outside every name, such as the docstring of a script.
+- Do not list imports.
+
 For real-data acceptance, name the local check and expected measurements. Share only measurements and synthetic inputs with workers. Keep personal names, recordings and screenshots in local gitignored folders, outside issues, worker worktrees and logs.
 
 ```sh
 python3 "$kit/workers/issue_check.py" --repo "$repo" "$draft"
 ```
 
-Correct errors. Resolve warnings about active work by narrowing paths or sequencing issues. File the validated body with `gh issue create --repo "$repo" --title "$title" --body-file "$draft" --milestone "$phase"` and record the issue number.
+Correct errors. Resolve warnings about active work by narrowing paths or sequencing issues.
+Resolve the warnings about names as [parallel work](parallel.md) says. The last line shows the plan of the approved open issues.
+File the validated body with `gh issue create --repo "$repo" --title "$title" --body-file "$draft" --milestone "$phase"` and record the issue number.
 
 ## Suggest pstack for an issue
 

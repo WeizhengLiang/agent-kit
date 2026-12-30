@@ -32,6 +32,7 @@ When no worker can run, tell the owner what blocks it. Do not make the change in
 | --- | --- |
 | Start or resume a session | [Recover hub state](references/start.md) |
 | Plan scoped work or file an issue | [Issues and Allowed paths](references/issues.md) |
+| Plan issues that run at the same time | [Parallel work](references/parallel.md) |
 | Write or change a review lens | [Review lens](references/review-lens.md) |
 | Dispatch approved issues | [Worker launcher](references/workers.md) |
 | Review a worker PR | [Review the checked head](references/review.md) |
