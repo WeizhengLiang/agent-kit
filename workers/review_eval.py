@@ -3,8 +3,9 @@
 A product repository keeps each case in .github/review-cases/<id>/, with synthetic data only:
 
   case.toml     title, issue (the issue body that the reviewer gets), expect ("changes" for a planted flaw, "approve"
-                for a clean control), checks (the lens check ids that the flaw breaks, can be empty) and optional keywords
-  change.patch  the change, which git apply applies to main
+                for a clean control), checks (the lens check ids that the flaw breaks, can be empty), optional keywords
+                and optional base (the full id of the commit on main that the patch applies to)
+  change.patch  the change, which git apply applies to base or, without it, to main
 
 Usage: review_eval.py --repo CHECKOUT [--reviewer codex|claude] [--case ID]
 
@@ -14,7 +15,8 @@ change.patch makes that case an error, and the eval reads nothing from it. Each 
 like autopilot's review clone, with its patch committed on a local branch. The clone's files leave out the cases, which
 name what the reviewer should find, but git in the clone can still show them from main. The reviewer gets autopilot's
 review command and prompt, with the lens on main, in a run slot. Every case reviews against the main that the first
-case's clone read. The eval makes no GitHub write: no label, comment, push or PR. Its clones of main are its only reads
+case's clone read. A case's branch starts at its base, so the reviewer's diff from main shows only the patch.
+The eval makes no GitHub write: no label, comment, push or PR. Its clones of main are its only reads
 from GitHub, and git prepares them with every hook off that Git's settings name for them. The eval ignores a repository
 that the environment names, such as GIT_DIR in a Git hook.
 
@@ -67,8 +69,9 @@ import review_grade
 import run_workers as launcher
 
 CASES = ".github/review-cases"
-FIELDS = ("title", "issue", "expect", "checks", "keywords")
+FIELDS = ("title", "issue", "expect", "checks", "keywords", "base")
 CHECK_ID = re.compile(r"L[1-9]\d*")
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 # The reviewer has no GitHub access, so the issue number in its prompt and branch names no real issue.
 NUMBER = 1
 # githooks(5)'s events.
@@ -362,6 +365,8 @@ def read_case(folder):
         errors.append("a flaw case needs checks or keywords that a finding or note must show")
     elif case.get("expect") == "approve" and (checks or keywords):
         errors.append("a control case has no flaw, so it takes no checks or keywords")
+    if "base" in case and not (isinstance(case["base"], str) and COMMIT_ID.fullmatch(case["base"])):
+        errors.append("base must be the full id of a commit on main")
     # The patch goes with the issue and the expectations that the eval reads now, also when the file changes later.
     patch, why = b"", "missing or empty"
     try:
@@ -637,8 +642,8 @@ class Eval:
         self.lens_error = why
 
     def clone(self, scratch, case):
-        """Clone main as autopilot's review does, commit the case's patch on a local branch, and return the clone, its
-        head and the lens on main."""
+        """Clone main as autopilot's review does, commit the case's patch on a local branch from its base or main, and
+        return the clone, its head and the lens on main."""
         wt = scratch / "worktree"
         branch = f"{NUMBER}-{launcher.slug(case['title']) or 'change'}"
         names = clone_settings(self.repo, wt, ("main", branch), self.origin)
@@ -654,9 +659,12 @@ class Eval:
         elif main != self.main:
             run([*git, "update-ref", "refs/heads/main", self.main], cwd=wt)
         self.lens = autopilot_review.main_lens(wt, self.invalid_lens)
+        base = case.get("base", "main")
+        if "base" in case and base not in run([*git, "rev-list", "refs/heads/main"], cwd=wt).stdout.split():
+            raise ValueError(f"base {base} is not a commit on main")
         # Git's diffs of the branch still show only the patch, and git status shows nothing.
         run([*git, "sparse-checkout", "set", "--no-cone", "/*", f"!/{CASES}/"], cwd=wt)
-        run([*git, "checkout", "--quiet", "-b", branch, "main"], cwd=wt)
+        run([*git, "checkout", "--quiet", "-b", branch, base], cwd=wt)
         # Git's settings on the branch can name other hooks, or give origin another URL, than on main.
         require_hooks_off(wt, names)
         require_origin(wt, self.origin)

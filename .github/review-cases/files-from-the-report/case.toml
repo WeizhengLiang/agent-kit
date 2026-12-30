@@ -1,6 +1,7 @@
 title = "Worker launch: keep the files that a worker's report lists"
 expect = "changes"
 checks = ["L3"]
+base = "232f90a01bd970de2490182b6ae6b79417c88612"
 issue = """
 ### Goal
 
