@@ -17,6 +17,7 @@ import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 
 KIT_URL = "https://github.com/WeizhengLiang/agent-kit.git"
@@ -41,6 +42,7 @@ INSTALL = {
     "git": "install git from https://git-scm.com/downloads",
 }
 ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError)
+UPDATED = "AGENT_KIT_UPDATE_STATUS"  # how update_kit.py ended in this run, also for the copy that hand_over() starts
 
 
 @dataclass
@@ -77,7 +79,7 @@ def attempt(step):
 
 
 def refresh_kit(url):
-    """Clone the kit once, then fast-forward it on main."""
+    """Clone the kit once. Later, fast-forward it on main, or update it and every project when there is a project."""
     if not (KIT / ".git").exists():
         KIT.parent.mkdir(parents=True, exist_ok=True)
         run("git", "clone", "--quiet", url, str(KIT))
@@ -88,7 +90,17 @@ def refresh_kit(url):
     branch = run("git", "branch", "--show-current", cwd=KIT).strip()
     if branch != "main":
         return f"{KIT} is on {branch or 'a detached HEAD'}, expected main"
-    run("git", "pull", "--quiet", "--ff-only", cwd=KIT)
+    if not (KIT.parent / "hubs.toml").is_file():
+        run("git", "pull", "--quiet", "--ff-only", cwd=KIT)
+    elif UPDATED not in os.environ:
+        with TemporaryDirectory() as newest:  # the checkout can be from before the script, and only the script may pull
+            run("git", "clone", "--quiet", "--branch=main", "--depth=1", url, newest)
+            done = subprocess.run([sys.executable, f"{newest}/workers/update_kit.py", "--kit", str(KIT)],
+                                  capture_output=True, text=True)
+        if done.returncode not in (0, 3):
+            return (done.stderr or done.stdout).strip()
+        print(done.stdout, flush=True)  # hand_over() would lose what is not flushed
+        os.environ[UPDATED] = str(done.returncode)
     return None
 
 
@@ -267,6 +279,7 @@ def hub_item(answers, new_hub):
     repo, want = answers["repo"], answers["visibility"]
     hub = Path(answers["hubs"]) / new_hub.repo_name(repo)
     worker = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub)]
+    registered = (KIT.parent / "hubs.toml").is_file() and hub.resolve() in new_hub.registered_hubs(KIT)
 
     def confirm():
         """Check the answers against the hub folder and GitHub. Return the repo's visibility, or None before
@@ -282,6 +295,8 @@ def hub_item(answers, new_hub):
                 raise ValueError(f"{hub} is the hub for {', '.join(repos)}, not {repo}. {elsewhere}")
         elif hub.is_dir() and any(hub.iterdir()):
             raise ValueError(f"{hub} holds other files. {elsewhere}")
+        elif registered:
+            raise ValueError(f"{hub} is gone. Restore it, or remove it from hubs.toml to create it again. {elsewhere}")
         try:
             actual = json.loads(run("gh", "api", f"repos/{repo}"))["visibility"]
         except subprocess.CalledProcessError as exc:
@@ -299,18 +314,19 @@ def hub_item(answers, new_hub):
         if not (hub / "hub.toml").is_file():
             return f"missing {hub / 'hub.toml'}"
         done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
-        if done.returncode == 0:
-            return None
-        lines = [line for line in done.stdout.splitlines() if not line.startswith(("OK ", "WARN ", "SKIP "))]
-        return "\n".join(lines) or done.stderr.strip() or f"exit {done.returncode}"
+        parts = "open items|small kit map" + r"|Codex.* \.agents/skills/" * new_hub.uses_codex(hub)  # each only warns
+        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", done.stdout)
+        return "\n".join(lines) or (done.stderr.strip() or f"exit {done.returncode}" if done.returncode else None)
 
     def create():
         install = [*worker, "--repo", repo]
         if confirm() is None:
             install += ["--create-repo", "--public"] if want == "public" else ["--create-repo"]
-        run(*install)
+        # The installer also writes the guide and the notes. A registered project has its own, so it gets only a clone.
+        run(*["gh", "repo", "clone", repo, str(hub / hub.name)] if registered else install)
 
-    return Item(f"first project hub {hub} ({repo}, {want})", problem, fix=create)
+    return Item(f"first project hub {hub} ({repo}, {want})", problem,
+                fix=None if registered and (hub / hub.name).exists() else create)
 
 
 def show(label, problem):
@@ -351,7 +367,8 @@ def main(argv=None):
         answers = record(args, new_hub)
         stack = setup_codex_home.load_stack()
         items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
-                 *step_items(answers, new_hub, setup_claude_home, setup_codex_home)]
+                 *step_items(answers, new_hub, setup_claude_home, setup_codex_home),
+                 *[Item("every project", lambda: "do what the update above says")] * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
         return 1

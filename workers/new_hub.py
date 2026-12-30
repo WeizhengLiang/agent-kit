@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -109,6 +109,10 @@ def codex_items(hub):
             hub / ".codex/rules/agent-kit.rules": rules}
 
 
+def uses_codex(hub):
+    return any((hub / name).exists() for name in (".agents/skills", ".codex/rules/agent-kit.rules"))
+
+
 def codex_problem(path, wanted):
     """Return None for the item that the installer adds. Otherwise say whether it is missing or different."""
     if not os.path.lexists(path):
@@ -118,6 +122,29 @@ def codex_problem(path, wanted):
     else:
         same = path.is_file() and path.read_bytes() == wanted.encode()
     return None if same else "different"
+
+
+def retired_links(folder):
+    """The links in a skills folder to kit skills that no longer exist."""
+    return [link for link in sorted(folder.glob("*")) if link.is_symlink() and not (link / "SKILL.md").is_file()
+            and (folder / link.readlink()).parent.resolve() == KIT / "skills"]
+
+
+def link_skills(hub, name, retired=True, dry=False):
+    """Add the skill links that a hub's folder misses and, with retired, remove those. Return whether it changed."""
+    folder = hub / name
+    gone = retired_links(folder) if retired else []
+    missing = [skill for skill in skills() if folder / skill.name in gone or not os.path.lexists(folder / skill.name)]
+    if (missing or gone) and not folder.resolve().is_relative_to(hub):
+        raise ValueError(f"{folder} points outside the hub")
+    print(*[f"remove retired kit link {link}\n" for link in gone],
+          *[f"link {folder / source.name} -> {source}\n" for source in missing], sep="", end="")
+    for link in [] if dry else gone:
+        link.unlink()
+    for source in [] if dry else missing:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / source.name).symlink_to(source)
+    return bool(missing or gone)
 
 
 def install_user_skills():
@@ -298,11 +325,11 @@ def permission_rules(hub, kit, hubs, check=False):
             raise ValueError(f"invalid deny rule list under {directory}")
     missing = rules.difference(deny)
     stale = set(managed).difference(rules)
-    if check:
-        errors = [f"missing {r}" for r in sorted(missing)] + [f"stale {r}" for r in sorted(stale)]
-        if errors or not settings.is_file():
-            raise ValueError(f"{settings}: " + (", ".join(errors) or "missing file"))
+    problems = [f"missing {r}" for r in sorted(missing)] + [f"stale {r}" for r in sorted(stale)]
+    if not problems and settings.is_file():  # a write would set the layout of the owner's file
         return
+    if check:
+        raise ValueError(f"{settings}: " + (", ".join(problems) or "missing file"))
     # Remember only our additions so an owner-authored deny survives a registry change.
     def save(path, value):
         write_changed(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
@@ -333,15 +360,26 @@ def open_items_hook(hub, check=False):
     write_changed(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def shows_map(line, command, hub):
+    """Whether a status line has the command of the small kit map, in itself or in a script that it names."""
+    shown = str(line.get("command")) if isinstance(line, dict) else ""
+    with suppress(OSError, ValueError):  # a script that cannot be read shows no map. A program can be large
+        files = [hub / os.path.expanduser(os.path.expandvars(word)) for word in shlex.split(shown.replace(";", " "))]
+        shown = "\n".join([shown, *(f.read_bytes()[:10**6].decode(errors="replace") for f in files if os.path.isfile(f))])
+    wanted, shown = (re.sub(r"""['"\\]| --status-line""", "", text) for text in (command, shown))
+    return re.search(rf"(?m)^(?!\s*#).*{re.escape(wanted)}(?![\w./-])", shown)
+
+
 def status_line(hub, check=False):
     """Add the status line that shows the small kit map in the hub's Claude sessions. One that the owner wrote stays."""
     settings = hub / ".claude/settings.json"
     command = shlex.join(["python3", str(KIT / "workers/kit_map.py"), "--tail", "--status-line", "--hub", str(hub)])
     ours = {"type": "command", "command": f"{command} || true", "refreshInterval": 60}  # a failure would show no row
     data = json.loads(settings.read_text(encoding="utf-8"))
-    if check and data.get("statusLine") != ours:
-        state = "the owner's own statusLine is" if "statusLine" in data else "missing statusLine"
-        raise ValueError(f"{state} in {settings}. Run new_hub.py with --repo to add a missing one")
+    if check and not shows_map(data.get("statusLine"), command, hub):
+        raise ValueError(f"the owner's own statusLine is in {settings}, and it stays. To show the small kit map too, "
+                         f"add this command to it: {command.replace(' --status-line', '')}" if "statusLine" in data else
+                         f"missing statusLine in {settings}. Run new_hub.py with --repo to add it")
     if "statusLine" not in data:
         write_changed(settings, (json.dumps(data | {"statusLine": ours}, indent=2, ensure_ascii=False) + "\n").encode())
 
@@ -515,29 +553,19 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
         if not dry:
             command(*create)
 
-    def prepare_parent(path):
-        if not path.parent.resolve().is_relative_to(hub):
-            raise ValueError(f"{path.parent} points outside the hub")
-        if not dry:
-            path.parent.mkdir(parents=True, exist_ok=True)
-
     def write_missing(path, content):
         if os.path.lexists(path):
             if not path.is_file():
                 raise ValueError(f"expected a file at {path}")
             return
-        prepare_parent(path)
-        print(f"create {path}")
-        if not dry:
-            with path.open("x", encoding="utf-8") as out:
-                out.write(content)
-
-    def link_missing(link, source):
-        if not os.path.lexists(link):
-            prepare_parent(link)
-            print(f"link {link} -> {source}")
-            if not dry:
-                link.symlink_to(source)
+        if not path.parent.resolve().is_relative_to(hub):
+            raise ValueError(f"{path.parent} points outside the hub")
+        print(f"link {path} -> {content}" if isinstance(content, Path) else f"create {path}")
+        if isinstance(content, Path) and not dry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(content)
+        elif not dry:
+            write_changed(path, content.encode())
 
     # Keep the intended clones on disk so a removed checkout still fails --check.
     if not existing:
@@ -550,15 +578,10 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
     # They come before the clone, because a plain rerun finishes a new hub whose clone or repo setup failed.
     if adopt or not existing:
         for path, wanted in codex_items(hub).items():
-            problem = codex_problem(path, wanted)
-            if problem != "missing":
-                state = "differs from" if problem else "matches"
-                # /new-project hides this command's stdout.
-                print(f"keep {path}: it {state} the kit's version", file=sys.stderr)
-            elif isinstance(wanted, Path):
-                link_missing(path, wanted)
-            else:
+            if (problem := codex_problem(path, wanted)) == "missing":
                 write_missing(path, wanted)
+            else:  # /new-project hides this command's stdout.
+                print(f"keep {path}: it {'differs from' if problem else 'matches'} the kit's version", file=sys.stderr)
 
     if not has_checkout:
         clone = ["gh", "repo", "clone", repo, str(checkout)]
@@ -592,19 +615,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
         write_missing(guide_path, guide if kit_owner or has_owner_hub() else guide + KIT_USER_GUIDE)
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
-    skill_dir = hub / ".claude/skills"
-    for source in skills():
-        link_missing(skill_dir / source.name, source)
-
-    if adopt:
-        for link in skill_dir.glob("coord-*"):
-            retired = KIT / "skills" / link.name
-            if link.is_symlink() and link.readlink() == retired and not retired.exists():
-                prepare_parent(link)
-                print(f"remove retired kit link {link}")
-                if not dry:
-                    link.unlink(missing_ok=True)
-
+    link_skills(hub, ".claude/skills", retired=adopt, dry=dry)
     if not dry:
         register(hub, hubs)
         open_items_hook(hub)
@@ -777,21 +788,25 @@ def check_claude_pstack(hub):
         print(f"WARN Claude Code: could not check pstack: {detail(exc)}")
 
 
-def check_codex_items(hub):
+def check_codex_items(hub, with_skills=True):
     """Warn when a Codex session here would miss its guide, a skill or its command rules. The warning is no setup
-    item, so it changes no exit status."""
+    item, so it changes no exit status. It leaves the skills out without with_skills."""
     found = {"missing": [], "different": []}
     try:
         for path, wanted in codex_items(hub).items():
-            if problem := codex_problem(path, wanted):
+            if (problem := codex_problem(path, wanted)) and (with_skills or path.parent != hub / ".agents/skills"):
                 found[problem].append(path.relative_to(hub).as_posix())
+        config = read_hub(hub / "hub.toml")
     except ERRORS as exc:
         print(f"WARN Codex in this hub: could not check its files: {detail(exc)}")
         return
     if any(found.values()):
         problems = "; ".join(f"{problem}: {', '.join(paths)}" for problem, paths in found.items() if paths)
-        print(f"WARN Codex in this hub: {problems}. Run new_hub.py with --adopt to add a missing item. "
-              "It keeps a different one, so remove that one first to replace it")
+        adopt = shlex.join(["python3", str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--adopt", "--repo",
+                            next(iter(config["repos"])), *["--kit-owner"] * config["kit_owner"]])
+        move = f'cd {shlex.quote(str(hub))} && mv {shlex.join(found["different"])} "$(mktemp -d replaced-XXXXXX)"'
+        print(f"WARN Codex in this hub: {problems}. To add a missing item, run: {adopt}" +
+              f". It keeps a different one. To replace that one too, first run: {move}" * bool(found["different"]))
 
 
 def has_codex_home():
@@ -812,7 +827,7 @@ def needs_codex_home():
     return "codex" in engines.split(",") if engines else has_codex_home()
 
 
-def check_hub(hub, create_labels):
+def check_hub(hub, create_labels, codex_skills=False):  # with codex_skills, a missing one fails as one for Claude does
     report = Report()
     with report.item("gh auth status"):
         command("gh", "auth", "status")
@@ -871,23 +886,20 @@ def check_hub(hub, create_labels):
     if not links_to(user_skill_link(), NEW_PROJECT):
         print("WARN /new-project: ~/.claude/skills/new-project should link to this kit's skills/new-project "
               "(install with --install-user-skills)")
-    skill_dir = hub / ".claude/skills"
-    sources = skills()
-    for source in sources:
-        link = skill_dir / source.name
-        with report.item(f"skill {source.name}"):
-            if not links_to(link, source):
-                raise ValueError(f"expected a symlink to {source}")
-    for link in skill_dir.glob("*"):
-        if link.is_symlink() and not link.exists():
-            target = link.parent / link.readlink()
-            if target.parent.resolve() == KIT / "skills" and target not in sources:
-                with report.item(f"skill {link.name}"):
-                    raise ValueError(f"kit skill no longer exists at {target}")
+    for folder, reader in ((".claude/skills", ""), (".agents/skills", " for Codex"))[:1 + codex_skills]:
+        for source in skills():
+            with report.item(f"skill {source.name}{reader}"):
+                if not links_to(link := hub / folder / source.name, source):
+                    raise ValueError(f"expected a symlink to {source}" + os.path.lexists(link) * (
+                        f". To replace your own item, first run: cd {shlex.quote(str(hub))} && "
+                        f'mv {folder}/{source.name} "$(mktemp -d replaced-XXXXXX)"'))
+    for link in retired_links(hub / ".claude/skills"):
+        with report.item(f"skill {link.name}"):
+            raise ValueError(f"kit skill no longer exists at {link.readlink()}")
     with report.item("CLAUDE.md"):
         if not (hub / "CLAUDE.md").is_file():
-            raise ValueError(f"missing {hub / 'CLAUDE.md'}")
-    check_codex_items(hub)
+            raise ValueError(f"missing {hub / 'CLAUDE.md'}. Run new_hub.py with --repo to add it")
+    check_codex_items(hub, with_skills=not codex_skills)
     for repo, missing in sorted(report.needs_setup.items()):
         print_setup_steps(hub, repo, repos[repo], missing, repo in public)
     return int(report.failed)

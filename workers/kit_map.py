@@ -52,7 +52,7 @@ from autopilot import DEFAULT_REVIEWER
 from autopilot_ci import failed
 from autopilot_github import approved, gh, refs, run, tags
 from issue_check import WORKER_COMMANDS
-from new_hub import (ERRORS, KIT, LIST_LIMIT, current_hub, detail, read_hub, registered_hubs, repo_name,
+from new_hub import (ERRORS, KIT, LIST_LIMIT, checkout_repo, current_hub, detail, read_hub, registered_hubs, repo_name,
                      worktree_root, write_changed)
 from open_items import open_items
 import review_grade
@@ -75,7 +75,7 @@ PLACES = {"Plan": ("issue_check.py", "names.py"),
           "Report": ("daily.py",),
           "Autopilot": ("autopilot.py", "autopilot_job.py", "autopilot_github.py"),
           "Review quality": ("review_grade.py", "review_eval.py", "open_items.py"),
-          "Setup": ("new_hub.py", "setup_claude_home.py", "setup_codex_home.py"),
+          "Setup": ("new_hub.py", "setup_claude_home.py", "setup_codex_home.py", "update_kit.py"),
           "Kit checks": ("stack_check.py", "rules_check.py", "memory_check.py"),
           "Map and help": ("kit_map.py", "kit_help.py")}
 RUNS = {"launch": "Build", "review": "Review", "merge": "Merge"}  # the audit log's action for a run of a step
@@ -88,7 +88,8 @@ HOMES = {
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
 # A kit script in a Python process, and its arguments.
-SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr)\.py (.+)")
+SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr|review_eval|new_hub|"
+                    r"cleanup_worktrees|update_kit|setup_(?:claude|codex)_home|daily(?=\.py --hub))\.py(?: |$)(.*)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
 # The loop's step of a PR's running autopilot item, by the last of these actions in the audit log. A merge waits for the
 # PR's checks under "wait". The items that hand a PR to its owner come after its fix rounds.
@@ -401,8 +402,11 @@ def store_facts(hub, repo):
     prs = gh(None, "pr", *listed, "number,labels,closingIssuesReferences,statusCheckRollup")
     pages = gh(None, "api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp")
     linked = {n for pr in prs for n in refs(pr, f"https://github.com/{repo}")}
+    kit = {}
+    with suppress(*ERRORS):  # a kit that GitHub cannot show costs the map only the row of its update
+        kit["kit"] = gh(None, "api", f"repos/{checkout_repo(KIT)}/git/ref/heads/main")["object"]["sha"]
     write_changed(facts_file(hub, repo), json.dumps({
-        "read_at": time(),
+        "read_at": time(), **kit,
         "waiting": [item["number"] for item in issues if approved(item) and item["number"] not in linked],
         "checking": [p["number"] for p in prs if {c.get("status") or c["state"] for c in p["statusCheckRollup"] or ()}
                      - {"COMPLETED", "SUCCESS", "FAILURE", "ERROR"}],  # the ends of a check run and of a commit status
@@ -464,9 +468,12 @@ def small_map(hub, refresh=True, narrow=False):
     problems = [*["main check failed"] * any(found["main_failed"] for found in facts.values()),
                 *[f"needs-owner {' '.join(paused)}"] * bool(paused), *idle(hub, repos)]
     read_at = min((found["read_at"] for found in facts.values()), default=time())
+    head = max(facts.values(), key=lambda found: found["read_at"], default={}).get("kit")  # an old kit's main lacks it
+    ready = head and run(["git", "merge-base", "--is-ancestor", head, "refs/heads/main"], cwd=KIT, check=False).returncode
     old = f" · GitHub at {datetime.fromtimestamp(read_at):%m-%d %H:%M}" * (time() - read_at > OLD_S)
     return [f"Kit map · Waiting {waiting}{unread} · For you {open_items(hub)[0] + len(paused)}{unread}{old}"
-            f" · Problems {', '.join(problems) or unread or 'none'}", *filter(None, rows)]
+            f" · Problems {', '.join(problems) or unread or 'none'}", *filter(None, rows),
+            *["Kit update ready: /kit-update"] * bool(ready)]
 
 
 def main(argv=None):

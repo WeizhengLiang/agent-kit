@@ -1167,6 +1167,45 @@ def test_the_owners_own_status_line_stays_with_a_warning(offline, capsys, own):
     assert settings.read_bytes() == before
 
 
+def map_shown(hub, capsys, command):
+    """Whether --check finds the small kit map in a status line with this command."""
+    settings = hub / ".claude/settings.json"
+    settings.write_text(json.dumps(json.loads(settings.read_text()) | {
+        "statusLine": {"type": "command", "command": command, "padding": 0}}))
+    capsys.readouterr()
+    assert run(hub, "--check") == 0
+    return not map_warnings(capsys.readouterr().out)
+
+
+def test_check_finds_the_map_in_the_owners_own_status_line(offline, capsys):
+    assert run(offline, "--repo", "team/product") == 0
+    script = f"{KIT}/workers/kit_map.py"
+    shown = f"python3 {script} --tail --hub '{offline}'"
+    for command in (shown, f"date; {shown}", f"{shown} || true", small_map_line(offline)["command"],
+                    f'sh -c "date; python3 \\"{script}\\" --tail --hub \\"{offline}\\""', f"echo $({shown})"):
+        assert map_shown(offline, capsys, command), command
+    for command in ("date", "", f"python3 {script} --hub '{offline}'", f"python3 {script} --tail --hub '{offline}-2'",
+                    f"python3 {script} --tail --hub '{offline}/product'", f"# {shown}\ndate",
+                    f"python3 /old/kit/workers/kit_map.py --tail --hub '{offline}'", f"date; echo 'it is {script}"):
+        assert not map_shown(offline, capsys, command), command
+
+
+def test_check_finds_the_map_in_the_script_of_the_owners_status_line(offline, capsys):
+    """Claude Code's own /statusline writes such a script, so the owner adds the command there."""
+    assert run(offline, "--repo", "team/product") == 0
+    shown = f"python3 {KIT}/workers/kit_map.py --tail --hub '{offline}'"
+    for path, command in ((Path.home() / ".claude/line.sh", "bash ~/.claude/line.sh"),
+                          (Path.home() / ".claude/line.sh", 'sh "$HOME/.claude/line.sh" /dev/zero'),
+                          (offline / "my line.sh", f"'{offline}/my line.sh'"), (offline / "my line.sh", "sh 'my line.sh'")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for content, found in (("#!/bin/sh\ndate\n", False), (f"#!/bin/sh\n# {shown}\ndate\n", False),
+                               (f"#!/bin/sh\ndate\n  {shown}\n", True)):
+            path.write_text(content)
+            assert map_shown(offline, capsys, command) == found, (command, content)
+        path.unlink()
+        assert not map_shown(offline, capsys, command)
+
+
 def test_check_warns_about_a_missing_status_line_without_failing(offline, capsys):
     assert run(offline, "--repo", "team/product") == 0
     capsys.readouterr()
@@ -1326,3 +1365,27 @@ def test_registration_refuses_duplicate_repo_before_clone(offline):
     assert run(other, "--repo", "team/product") == 1
     assert not other.exists()
     assert tomllib.loads((KIT.parent / "hubs.toml").read_text())["hubs"] == [str(offline)]
+
+
+def test_adopt_removes_each_link_to_a_kit_skill_that_no_longer_exists(offline):
+    """A plain rerun keeps such a link. A folder that Git left behind without its SKILL.md is no skill."""
+    args = ("--repo", "team/product")
+    assert run(offline, *args) == 0
+    skills = offline / ".claude/skills"
+    (KIT / "skills/left-behind").mkdir()
+    retired = [skills / name for name in ("old-skill", "left-behind", "coord-start")]
+    for link in retired:
+        link.symlink_to(KIT / "skills" / link.name)
+    renamed = skills / "kit-map"  # the kit's own name, with the target of an old skill
+    renamed.unlink()
+    renamed.symlink_to(KIT / "skills/old-map")
+    own = [skills / "mine", skills / "guide"]
+    own[0].symlink_to(offline / "gone")
+    own[1].symlink_to(KIT / "skills/coordinator/references")
+    for options in ((), ("--adopt", "--dry-run")):
+        assert run(offline, *args, *options) == 0
+        assert all(link.is_symlink() for link in (*retired, *own))
+    assert run(offline, *args, "--adopt") == 0
+    assert not any(link.is_symlink() for link in retired) and all(link.is_symlink() for link in own)
+    assert renamed.samefile(KIT / "skills/kit-map")
+    assert run(offline, "--check") == 0

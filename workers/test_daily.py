@@ -98,8 +98,8 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
         elif args[:3] == ["gh", "pr", "list"]:
             assert args[args.index("--state") + 1] == "merged" and any("merged:>=" in a for a in args)
             out = json.dumps([dict(number=140, title="Earlier run", url="https://example.org/pull/140")])
-        elif "new_hub.py" in Path(args[1]).name and str(project) in args:
-            rc, out = 1, "FAIL project protection"
+        elif Path(args[1]).name == "update_kit.py":
+            rc, out = 3, f"Projects:\n  {project}: needs you: project protection\n"
         elif Path(args[1]).name == "autopilot.py":
             logs = owner / "agent-kit-wt/logs"
             logs.mkdir(parents=True)
@@ -113,15 +113,15 @@ def test_daily_report_order_and_rotation(runner_hubs, tmp_path, monkeypatch):
     assert not calls
     monkeypatch.chdir(owner)
     assert daily.main(["--hub", str(owner)]) == 1
-    assert "pull" in calls[0][0] and calls[0][1] == kit
+    assert calls[0] == ([sys.executable, str(kit / "workers/update_kit.py")], kit)
     scripts = [(Path(cmd[1]).name, cmd) for cmd, _ in calls if cmd[0] == sys.executable]
-    assert [s for s, _ in scripts] == ["cleanup_worktrees.py", "new_hub.py"] * 2 + ["autopilot.py", "names.py", "kit_map.py"]
+    assert [s for s, _ in scripts] == ["update_kit.py", *["cleanup_worktrees.py"] * 2, "autopilot.py", "names.py", "kit_map.py"]
     cleanups = [cmd for name, cmd in scripts if name == "cleanup_worktrees.py"]
     assert [cmd[cmd.index("--hub") + 1] for cmd in cleanups] == [str(owner), str(project)]
     assert "--report-only" not in cleanups[0] and "--report-only" in cleanups[1]
     assert scripts[-3][1][2:] == scripts[-2][1][2:] == ["--repo", str(kit)] and scripts[-1][1][2:] == ["--all"]
     report = (notes / f"daily-{TODAY}.md").read_text()
-    for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "FAIL project protection", "KiB"):
+    for value in ("from:project", "#40", "Boundaries", "Earlier run", "#140", "review failed", "project protection", "KiB"):
         assert value in report
     assert sorted(p.name for p in notes.glob("daily-2001*")) == [f"daily-2001-01-{i:02}.md" for i in range(4,10)]
     assert (notes / "daily-owner.md").exists()
@@ -270,9 +270,9 @@ def test_daily_report_starts_with_the_kit_map(runner_hubs, monkeypatch, tmp_path
     title, first, *rest = report.split("\n## ")
     assert title == f"# Production run {TODAY}\n" and first.startswith("Kit map\n\n")
     assert [section.split("\n", 1)[0] for section in rest] == [
-        "Open kit issues by label", "Merges", "Review value", "Check failures", "Worktree cleanup",
+        "Open kit issues by label", "Kit update", "Merges", "Review value", "Check failures", "Worktree cleanup",
         "Worktree disk usage", "Backup"]
-    failures = rest[3].split("\n\n", 1)[1].strip()
+    failures = rest[4].split("\n\n", 1)[1].strip()
     if fault:
         assert first == "Kit map\n\nUnavailable.\n"
         assert "kit_map.py" in failures and ("synthetic crash" if fault == "crash" else "stack.toml") in failures
@@ -599,8 +599,8 @@ def test_backup_runs_before_autopilot_and_without_a_pull(runner_hubs, monkeypatc
 
     def run(cmd, **kw):
         args = list(map(str, cmd))
-        if "pull" in args and pull:
-            return subprocess.CompletedProcess(cmd, pull, "", "synthetic pull failure")
+        if Path(args[1]).name == "update_kit.py" and pull:
+            return subprocess.CompletedProcess(cmd, pull, "The update changed nothing: synthetic pull failure", "")
         if Path(args[0]).name == "rsync":
             with pytest.raises(BlockingIOError):
                 lock = os.open(owner, os.O_RDONLY)
@@ -633,3 +633,55 @@ def test_a_failed_backup_does_not_stop_the_daily_job(runner_hubs, run_daily, bac
     copies, [failure] = run_daily()
     assert len(copies) == 1 and failure.startswith(f"- Backup of {project}: ") and "secret.md" in failure
     assert (backup / "current/product hub/notes/plan.md").exists() and "synthetic" not in failure
+
+
+UPDATE = "Kit: a (2026-12-17) → b (2026-12-18)\n  Tidy (#7)\nProjects:\n  /hub: {}\n{}\n"
+
+
+@pytest.mark.parametrize(("status", "out", "err", "failure"), [
+    (0, UPDATE.format("updated", "Restart the Claude sessions of: /hub"), "", None),
+    (3, UPDATE.format("needs you: ci is missing", "Nothing"), "", "The section Kit update says what to do."),
+    (1, "The update changed nothing: kit work runs now in /hub. Try again later, when it has ended\n", "",
+     "The section Kit update says what to do."),
+    (1, "", "Traceback: synthetic crash\n", "Traceback: synthetic crash")])
+def test_the_daily_job_updates_the_kit_and_every_project_with_the_one_script(
+        runner_hubs, monkeypatch, status, out, err, failure):
+    """The kit's autopilot starts only with an updated kit. A project that needs its user does not stop it."""
+    import daily
+    owner, _ = runner_hubs
+    kit = owner / "agent-kit"
+    fake_commands(monkeypatch)
+    fake_run, calls = subprocess.run, []
+
+    def run(cmd, **kw):
+        args = list(map(str, cmd))
+        calls.append(args)
+        if Path(args[1]).name == "update_kit.py":
+            assert args[2:] == [] and kw["cwd"] == kit
+            return subprocess.CompletedProcess(cmd, status, out, err)
+        return fake_run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == bool(status)
+    names = [Path(args[1]).name for args in calls]
+    assert names.count("update_kit.py") == 1 and names.count("autopilot.py") == (status != 1)
+    assert "new_hub.py" not in names and not any("pull" in args for args in calls)
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
+    section, failures = (report.split(f"\n## {title}\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
+                         for title in ("Kit update", "Check failures"))
+    assert section == ([f"- {line.strip()}" for line in out.splitlines()] or ["None."])
+    skipped = ["- Skipped kit autopilot because the kit or registry could not be refreshed."] * (status == 1)
+    assert failures == ([f"- {failure}", *skipped] if failure else ["None."])
+
+
+def test_the_daily_job_of_an_unmerged_kit_branch_starts_no_update(runner_hubs, monkeypatch):
+    import daily
+    owner, _ = runner_hubs
+    subprocess.run(["git", "-C", str(owner / "agent-kit"), "switch", "-q", "-c", "unmerged-pr"], check=True)
+    fake_commands(monkeypatch)
+    fake_run, calls = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(list(map(str, cmd))) or fake_run(cmd, **kw))
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 1
+    assert not any("update_kit.py" in arg for args in calls for arg in args)
+    assert "\n## Kit update\n\nNone.\n" in (owner / "notes" / f"daily-{TODAY}.md").read_text()
