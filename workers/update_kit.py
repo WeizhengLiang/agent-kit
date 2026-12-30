@@ -29,10 +29,13 @@ def working(hubs):
     work = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)])
     found = [f"every project ({shared})" for name, shared in (("update_kit", "another update"), (
         "_home", "the setup of a worker home")) if any(script.endswith(name) for _, _, script, _ in scripts)]
+    # Only the hub that owns the kit runs the daily job, so a relative --hub of that job names it too.
+    daily = [args for _, _, script, args in scripts if script == "daily" and not re.match("--hub[ =]/", args)]
     for hub in dict.fromkeys([*hubs, *map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))]):
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
-            names += read_hub(hub / "hub.toml")["repos"]
+            config = read_hub(hub / "hub.toml")
+            names += [*config["repos"], *daily * config["kit_owner"]]
         found += [str(hub)] * bool(re.search(rf"(?i)(?<![\w./-])({'|'.join(map(re.escape, names))})(?![\w.-])", work))
     return found or ["a project that its command does not name"] * bool(scripts or worktrees)
 
@@ -44,10 +47,17 @@ def prepare_homes():
             guard = home.require_ready_home() / "rules/codex-guard.rules"
             if home is setup_claude_home or guard.read_bytes() == setup_claude_home.GUARD.read_bytes():
                 continue
-        if home is setup_codex_home:  # a new Codex version needs a new model list. prepare() says if there is none
-            subprocess.run(["codex", "debug", "models"], env=home.environ(home.worker_home()), capture_output=True)
-        home.prepare(setup_codex_home.load_stack())
-        home.require_ready_home()
+        models = home is setup_codex_home and subprocess.run(  # a new Codex version needs a new model list
+            ["codex", "debug", "models"], env=home.environ(home.worker_home()), capture_output=True, text=True)
+        try:
+            home.prepare(setup_codex_home.load_stack())
+            home.require_ready_home()
+        except (*ERRORS, KeyError) as exc:
+            if not models or not models.returncode:
+                raise
+            reason = models.stderr.strip() or models.stdout.strip() or f"exit {models.returncode}"
+            home_reason = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
+            raise ValueError(f"codex debug models failed: {reason}\n{home_reason}") from exc
 
 
 def add_parts(hub, hubs, claude, codex):

@@ -95,9 +95,13 @@ def daily(hub):
         usable = False
     else:
         usable = True
-        done = subprocess.run([sys.executable, str(workers / "update_kit.py")], cwd=kit, text=True, capture_output=True)
-        update, refreshed = [line.strip() for line in done.stdout.splitlines()], done.returncode in (0, 3)
-        errors.extend([done.stderr.strip() or "The section Kit update says what to do."] * bool(done.returncode))
+        try:
+            done = subprocess.run([sys.executable, str(workers / "update_kit.py")], cwd=kit, text=True,
+                                  capture_output=True)
+            update, refreshed = [line.strip() for line in done.stdout.splitlines()], done.returncode in (0, 3)
+            errors.extend([done.stderr.strip() or "The section Kit update says what to do."] * bool(done.returncode))
+        except OSError as exc:
+            errors.append(f"update_kit.py: {exc}")
     hubs = []
     try:
         hubs = registered_hubs(kit)

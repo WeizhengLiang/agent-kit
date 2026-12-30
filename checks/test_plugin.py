@@ -866,8 +866,96 @@ def test_setup_clones_a_missing_checkout_of_a_registered_project_and_keeps_the_u
     before = snapshot(hub)
     done = setup()  # the update before the checklist said that the checkout is missing
     assert f"  {hub}: needs you: team/product clone: missing clone " in done.stdout and (hub / "product/.git").is_dir()
-    assert setup().returncode == 0
     assert {path: found for path, found in snapshot(hub).items() if hub / "product" not in (path, *path.parents)} == before
+
+
+# Issue #221, items 2, 3 and 5: what setup repairs, and what it leaves
+
+
+@pytest.mark.parametrize("other", ["ready", "needs the user"])
+def test_setup_updates_again_after_its_own_repair_of_the_first_project(tmp_path, other):
+    """The same run is complete, unless another project needs the user. The user sees what both updates say."""
+    home, setup = finished(tmp_path)
+    hub, second = tmp_path / "dev/product", second_project(tmp_path, home, setup)
+    shutil.rmtree(hub / "product")
+    if other != "ready":
+        own_status_line(second)
+    done = setup()
+    first, again = done.stdout.split("agent-kit setup\n")
+    assert f"  {hub}: needs you: team/product clone: missing clone " in first
+    assert again.count("Projects:") == 1 and f"  {hub}: already up to date\n" in again
+    if other == "ready":
+        assert done.returncode == 0 and set(panel(done).values()) == {"done"} and "\nSetup is complete. " in again
+    else:
+        assert done.returncode == 1 and "Setup is complete" not in done.stdout
+        assert f"  {second}: needs you: small kit map " in again
+        assert [label for label, state in panel(done).items() if state == "missing"] == ["update of every project"]
+        assert next_step(done) == "fix update of every project:\n  do what the update above says"
+
+
+def test_setup_finishes_the_update_that_a_worker_home_stopped(tmp_path):
+    """The update changed no project then. Setup repairs the home, so the second update changes each one."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    hub, second = tmp_path / "dev/product", second_project(tmp_path, home, setup)
+    settings = drop_hook(second)
+    codex, count = tmp_path / "bin/codex", tmp_path / "failed-once"
+    codex.rename(tmp_path / "ready-codex")
+    (home / ".codex-workers/models_cache.json").unlink()
+    codex.write_text(f"""#!/bin/sh
+if [ "$1" = debug ] && [ ! -e "{count}" ]; then touch "{count}"; echo 'synthetic: offline' >&2; exit 1; fi
+exec "{tmp_path}/ready-codex" "$@"
+""")
+    codex.chmod(0o755)
+    done = setup()
+    assert "The update stopped at the worker homes: codex debug models failed: synthetic: offline\n" in done.stdout
+    assert done.returncode == 0 and f"  {second}: updated\n" in done.stdout and "\nSetup is complete. " in done.stdout
+    assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
+
+
+def test_setup_is_not_complete_when_its_second_update_cannot_run(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    shutil.rmtree(hub / "product")
+    (tmp_path / "bin/ps").write_text(  # the work begins when setup has cloned the checkout
+        f"#!/bin/sh\n[ ! -d {hub}/product ] || echo '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
+    done = setup()
+    assert done.returncode == 1 and "Setup is complete" not in done.stdout and (hub / "product/.git").is_dir()
+    assert next_step(done) == ("fix update of every project:\n  The update changed nothing: kit work runs now in "
+                               f"{hub}. Try again later, when it has ended")
+
+
+def test_setup_clones_no_checkout_of_a_project_of_another_kit(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    config = hub / "hub.toml"
+    config.write_text(config.read_text().replace(str(home / ".agent-kit/agent-kit"), "/another/kit"))
+    shutil.rmtree(hub / "product")
+    before, count = snapshot(hub), len(calls(tmp_path))
+    done = setup()
+    assert done.returncode == 1 and next_step(done) == (
+        f"fix {project_label(hub)}:\n  {config} names another kit, /another/kit. Setup changes nothing in that project")
+    assert snapshot(hub) == before
+    assert not any(cmd[:2] == ["repo", "clone"] for cmd in calls(tmp_path)[count:])
+
+
+@pytest.mark.parametrize("other", ["old", "needs the user"])
+def test_setup_that_clones_a_deleted_kit_again_updates_and_checks_the_projects(tmp_path, other):
+    home, setup = finished(tmp_path)
+    kit, hub = home / ".agent-kit/agent-kit", tmp_path / "dev/product"
+    second = second_project(tmp_path, home, setup)
+    settings = drop_hook(second)
+    if other != "old":
+        own_status_line(second)
+    shutil.rmtree(kit)
+    done = setup()
+    assert (kit / ".git").is_dir() and done.stdout.count("Projects:") == 1
+    assert f"  {hub}: already up to date\n" in done.stdout and "hooks" in json.loads(settings.read_text())
+    if other == "old":
+        assert done.returncode == 0 and f"  {second}: updated\n" in done.stdout
+        assert "\nSetup is complete. " in done.stdout
+    else:
+        assert done.returncode == 1 and f"  {second}: needs you: small kit map " in done.stdout
+        assert panel(done)["update of every project"] == "missing" and "Setup is complete" not in done.stdout
 
 
 def test_setup_is_not_complete_without_a_codex_skill_of_a_project_that_was_not_registered(tmp_path):
@@ -900,6 +988,7 @@ def test_setup_is_not_complete_while_any_project_misses_a_part(tmp_path, spoil, 
     assert done.returncode == 1 and "Setup is complete" not in done.stdout
     assert f"  {hub}: needs you: {line}" in done.stdout
     assert panel(done)["update of every project"] == "missing" and next_step(done).startswith("fix ")
+    assert done.stdout.count("Projects:") == 1  # setup repaired nothing, so a second update would say the same
 
 
 def test_setup_does_not_create_a_deleted_first_project_again(tmp_path):
