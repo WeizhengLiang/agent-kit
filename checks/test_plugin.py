@@ -23,7 +23,7 @@ FAKE_CLAUDE = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-with (Path(os.environ["FAKE_GH"]) / "cli-calls").open("a") as log:
+with (Path(os.environ["FAKE_GH"]) / "calls").open("a") as log:
     print(json.dumps(["claude", *args]), file=log)
 if args == ["--version"]:
     sys.exit(print(os.environ["FAKE_CLAUDE_VERSION"] + " (Claude Code)"))
@@ -63,7 +63,7 @@ FAKE_CODEX = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-with (Path(os.environ["FAKE_GH"]) / "cli-calls").open("a") as log:
+with (Path(os.environ["FAKE_GH"]) / "calls").open("a") as log:
     print(json.dumps(["codex", *args]), file=log)
 if args == ["--version"]:
     sys.exit(print("codex-cli " + os.environ["FAKE_CODEX_VERSION"]))
@@ -136,7 +136,7 @@ def make_scratch(tmp_path, missing=(), **overrides):
     home, bin_, remote = tmp_path / "home", tmp_path / "bin", tmp_path / "kit remote"
     home.mkdir()
     bin_.mkdir()
-    for name in ("workers", "skills", "templates", "hooks", "plugin"):
+    for name in ("workers", "checks", "skills", "templates", "hooks", "plugin"):
         shutil.copytree(KIT / name, remote / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
     shutil.copyfile(KIT / "stack.toml", remote / "stack.toml")
     git = ["git", "-C", str(remote), "-c", "user.name=kit", "-c", "user.email=kit@localhost"]
@@ -145,6 +145,7 @@ def make_scratch(tmp_path, missing=(), **overrides):
     subprocess.run([*git, "commit", "-qm", "kit"], check=True)
 
     fakes = {"gh": FAKE_GH, "ssh": FAKE_SSH, "claude": FAKE_CLAUDE, "codex": FAKE_CODEX,
+             "ps": "#!/bin/sh\n",  # no kit work runs
              "uv": f"#!/bin/sh\necho 'uv {PINS['uv']}'\n", "python3": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'}
     for name, script in fakes.items():
         if name not in missing:
@@ -170,6 +171,7 @@ def make_scratch(tmp_path, missing=(), **overrides):
         assert "Traceback" not in done.stderr, done.stderr
         return done
 
+    setup.env = env
     return home, setup
 
 
@@ -199,11 +201,9 @@ def snapshot(*roots):
 
 
 def calls(tmp_path):
-    lines = []
-    for name in ("calls", "cli-calls"):
-        if (tmp_path / name).exists():
-            lines += [json.loads(line) for line in (tmp_path / name).read_text().splitlines()]
-    return lines
+    """Every call of the fake gh, claude and codex, in order."""
+    log = tmp_path / "calls"
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
 def changes(commands):
@@ -533,3 +533,139 @@ def test_a_login_that_pushes_over_ssh_or_lists_no_scopes_needs_no_refresh(tmp_pa
     gh_state(tmp_path, login=True, protocol=protocol, scopes=scopes)
     lines = panel(setup("--hubs", str(tmp_path / "dev"), "--engines", "claude"))
     assert lines["gh login"] == lines["gh workflow scope"] == "done"
+
+
+# Issue #202, items 5 and 8: a later setup updates the kit and every project
+
+
+def second_project(tmp_path, home, setup):
+    """Add another project to the finished setup, as /new-project does. Return its hub."""
+    hub = tmp_path / "dev/second"
+    subprocess.run([sys.executable, str(home / ".agent-kit/agent-kit/workers/new_hub.py"), "--hub", str(hub), "--repo",
+                    "team/second"], env=setup.env, check=True, capture_output=True)
+    return hub
+
+
+def merge(tmp_path, title, **files):
+    """Merge a PR into the kit remote."""
+    remote = tmp_path / "kit remote"
+    for name, content in files.items():
+        (remote / name).parent.mkdir(parents=True, exist_ok=True)
+        (remote / name).write_text(content)
+    git = ["git", "-C", str(remote), "-c", "user.name=kit", "-c", "user.email=kit@localhost"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", title], check=True)
+
+
+def drop_hook(hub):
+    settings = hub / ".claude/settings.json"
+    data = json.loads(settings.read_text())
+    del data["hooks"], data["statusLine"]
+    settings.write_text(json.dumps(data))
+    return settings
+
+
+def test_a_later_setup_first_updates_the_kit_and_every_project_once(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = second_project(tmp_path, home, setup)
+    settings = drop_hook(hub)
+    script = (KIT / "plugin/setup.py").read_text()
+    # The kit's copy of setup.py differs from the plugin's now, so setup hands over to it after the update.
+    merge(tmp_path, "Newer kit (#2)", **{"skills/fresh/SKILL.md": "---\nname: fresh\n---\n",
+                                         "plugin/setup.py": script.replace('print("agent-kit setup")', 'print("new setup")')})
+    done = setup()
+    assert done.returncode == 0, done.stdout + done.stderr
+    update, checklist = done.stdout.split("new setup\n")
+    lines = update.splitlines()
+    assert re.fullmatch(r"Kit: \w+ \(\d{4}-\d\d-\d\d\) → \w+ \(\d{4}-\d\d-\d\d\)", lines[0])
+    assert lines[1:5] == ["  Newer kit (#2)", "Projects:", f"  {tmp_path / 'dev/product'}: updated", f"  {hub}: updated"]
+    assert done.stdout.count("Kit: ") == 1 and checklist.splitlines()[-1].startswith("Setup is complete.")
+    assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
+    assert all((tmp_path / "dev" / name / ".claude/skills/fresh").is_symlink() for name in ("product", "second"))
+
+
+def test_the_first_setup_runs_no_update(tmp_path):
+    home, setup = make_scratch(tmp_path)
+    gh_login(tmp_path)
+    outputs = [setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility",
+                     "private").stdout]
+    (home / ".claude-workers/fake-login").touch()
+    merge(tmp_path, "Newer kit (#2)", **{"skills/fresh/SKILL.md": "---\nname: fresh\n---\n"})
+    outputs.append(setup().stdout)
+    assert outputs[1].splitlines()[-1].startswith("Setup is complete.")
+    assert not any("Projects:" in out for out in outputs)
+    assert (tmp_path / "dev/product/.claude/skills/fresh").is_symlink()  # until then, setup itself pulls the kit
+
+
+def own_skill(hub):
+    (hub / ".claude/skills/kit-map").unlink()
+    (hub / ".claude/skills/kit-map").mkdir()
+
+
+@pytest.mark.parametrize(("spoil", "line"), [
+    (own_skill, "skill kit-map: expected a symlink to "),
+    (lambda hub: (hub / ".claude/settings.json").write_text('{"hooks": 3}'), "invalid hooks in "),
+    (shutil.rmtree, "its folder is gone. If you deleted the project, remove its path from ")])
+def test_setup_is_not_complete_while_any_project_misses_a_part(tmp_path, spoil, line):
+    home, setup = finished(tmp_path)
+    hub = second_project(tmp_path, home, setup)
+    spoil(hub)
+    done = setup()
+    assert done.returncode == 1 and "Setup is complete" not in done.stdout
+    assert f"  {hub}: needs you: {line}" in done.stdout
+    assert panel(done)["every project"] == "missing" and next_step(done).startswith("fix ")
+
+
+def test_setup_changes_nothing_while_kit_work_runs(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    drop_hook(hub)
+    merge(tmp_path, "Newer kit (#2)", **{"skills/fresh/SKILL.md": "---\nname: fresh\n---\n"})
+    (tmp_path / "bin/ps").write_text(f"#!/bin/sh\necho '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
+    before, count = snapshot(home, hub), len(calls(tmp_path))
+    kit = home / ".agent-kit/agent-kit"
+    head = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"])
+    waiting = setup()
+    assert waiting.returncode == 1 and panel(waiting) == {f"kit checkout {kit}": "missing"}
+    assert next_step(waiting) == (f"fix kit checkout {kit}:\n  The update changed nothing: kit work runs now in {hub}. "
+                                  "Try again later, when it has ended")
+    assert snapshot(home, hub) == before and calls(tmp_path)[count:] == []
+    assert subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"]) == head
+
+
+def test_a_kit_from_before_the_update_script_gets_it_and_runs_it(tmp_path):
+    home, setup = make_scratch(tmp_path)
+    script = tmp_path / "kit remote/workers/update_kit.py"
+    content = script.read_text()
+    script.unlink()
+    merge(tmp_path, "Old kit (#1)")
+    gh_login(tmp_path)
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "private")
+    (home / ".claude-workers/fake-login").touch()
+    assert setup().returncode == 0
+    settings = drop_hook(tmp_path / "dev/product")
+    merge(tmp_path, "Update script (#2)", **{"workers/update_kit.py": content})
+    done = setup()
+    assert done.returncode == 0 and f"  {tmp_path / 'dev/product'}: updated\n" in done.stdout
+    assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
+
+
+def test_the_update_prepares_a_codex_home_again_for_another_codex_version(tmp_path):
+    """A kit that pins another Codex needs a new model list, which only that Codex fetches."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    cache = home / ".codex-workers/models_cache.json"
+    cache.write_text(cache.read_text().replace(PINS["codex"], "0.1.0"))
+    hub = tmp_path / "dev/product"
+    drop_hook(hub)
+    count = len(calls(tmp_path))
+    done = setup()
+    assert done.returncode == 0, done.stdout
+    assert f"  {hub}: updated\n" in done.stdout and ["codex", "debug", "models"] in calls(tmp_path)[count:]
+
+
+def test_a_worker_login_that_is_gone_is_the_next_step_after_the_update(tmp_path):
+    home, setup = finished(tmp_path)
+    (home / ".claude-workers/fake-login").unlink()
+    done = setup()
+    assert done.returncode == 1 and "The update stopped before the projects: Worker Claude home is not ready" in done.stdout
+    assert next_step(done) == f"you run: CLAUDE_CONFIG_DIR={home / '.claude-workers'} claude auth login"

@@ -120,6 +120,31 @@ def codex_problem(path, wanted):
     return None if same else "different"
 
 
+def retired_links(folder):
+    """The links in a skills folder to kit skills that no longer exist."""
+    return [link for link in sorted(folder.glob("*")) if link.is_symlink() and not (link / "SKILL.md").is_file()
+            and (folder / link.readlink()).parent.resolve() == KIT / "skills"]
+
+
+def link_skills(hub, name, retired=True, dry=False):
+    """Add the skill links that a hub's folder misses and, with retired, remove those. Return whether it changed."""
+    folder = hub / name
+    gone = retired_links(folder) if retired else []
+    missing = [skill for skill in skills() if folder / skill.name in gone or not os.path.lexists(folder / skill.name)]
+    if (missing or gone) and not folder.resolve().is_relative_to(hub):
+        raise ValueError(f"{folder} points outside the hub")
+    for link in gone:
+        print(f"remove retired kit link {link}")
+        if not dry:
+            link.unlink()
+    for source in missing:
+        print(f"link {folder / source.name} -> {source}")
+        if not dry:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / source.name).symlink_to(source)
+    return bool(missing or gone)
+
+
 def install_user_skills():
     link = user_skill_link()
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -340,8 +365,9 @@ def status_line(hub, check=False):
     ours = {"type": "command", "command": f"{command} || true", "refreshInterval": 60}  # a failure would show no row
     data = json.loads(settings.read_text(encoding="utf-8"))
     if check and data.get("statusLine") != ours:
-        state = "the owner's own statusLine is" if "statusLine" in data else "missing statusLine"
-        raise ValueError(f"{state} in {settings}. Run new_hub.py with --repo to add a missing one")
+        raise ValueError(f"the owner's own statusLine is in {settings}, and it stays. To show the small kit map too, "
+                         f"add this command to it: {command.replace(' --status-line', '')}" if "statusLine" in data else
+                         f"missing statusLine in {settings}. Run new_hub.py with --repo to add it")
     if "statusLine" not in data:
         write_changed(settings, (json.dumps(data | {"statusLine": ours}, indent=2, ensure_ascii=False) + "\n").encode())
 
@@ -532,13 +558,6 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
             with path.open("x", encoding="utf-8") as out:
                 out.write(content)
 
-    def link_missing(link, source):
-        if not os.path.lexists(link):
-            prepare_parent(link)
-            print(f"link {link} -> {source}")
-            if not dry:
-                link.symlink_to(source)
-
     # Keep the intended clones on disk so a removed checkout still fails --check.
     if not existing:
         lines = [f'kit = {json.dumps(str(KIT), ensure_ascii=False)}',
@@ -556,7 +575,10 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
                 # /new-project hides this command's stdout.
                 print(f"keep {path}: it {state} the kit's version", file=sys.stderr)
             elif isinstance(wanted, Path):
-                link_missing(path, wanted)
+                prepare_parent(path)
+                print(f"link {path} -> {wanted}")
+                if not dry:
+                    path.symlink_to(wanted)
             else:
                 write_missing(path, wanted)
 
@@ -592,19 +614,7 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
         write_missing(guide_path, guide if kit_owner or has_owner_hub() else guide + KIT_USER_GUIDE)
     note = Path("notes/coordinator-resume.md")
     write_missing(hub / note, (template / note).read_text(encoding="utf-8"))
-    skill_dir = hub / ".claude/skills"
-    for source in skills():
-        link_missing(skill_dir / source.name, source)
-
-    if adopt:
-        for link in skill_dir.glob("coord-*"):
-            retired = KIT / "skills" / link.name
-            if link.is_symlink() and link.readlink() == retired and not retired.exists():
-                prepare_parent(link)
-                print(f"remove retired kit link {link}")
-                if not dry:
-                    link.unlink(missing_ok=True)
-
+    link_skills(hub, ".claude/skills", retired=adopt, dry=dry)
     if not dry:
         register(hub, hubs)
         open_items_hook(hub)
@@ -785,13 +795,17 @@ def check_codex_items(hub):
         for path, wanted in codex_items(hub).items():
             if problem := codex_problem(path, wanted):
                 found[problem].append(path.relative_to(hub).as_posix())
+        config = read_hub(hub / "hub.toml")
     except ERRORS as exc:
         print(f"WARN Codex in this hub: could not check its files: {detail(exc)}")
         return
     if any(found.values()):
         problems = "; ".join(f"{problem}: {', '.join(paths)}" for problem, paths in found.items() if paths)
-        print(f"WARN Codex in this hub: {problems}. Run new_hub.py with --adopt to add a missing item. "
-              "It keeps a different one, so remove that one first to replace it")
+        adopt = shlex.join(["python3", str(KIT / "workers/new_hub.py"), "--hub", str(hub), "--adopt", "--repo",
+                            next(iter(config["repos"])), *["--kit-owner"] * config["kit_owner"]])
+        replace = shlex.join(["rm", *(str(hub / path) for path in found["different"])])
+        print(f"WARN Codex in this hub: {problems}. To add a missing item, run: {adopt}" +
+              f". It keeps a different one. To replace that one too, first run: {replace}" * bool(found["different"]))
 
 
 def has_codex_home():
@@ -872,18 +886,13 @@ def check_hub(hub, create_labels):
         print("WARN /new-project: ~/.claude/skills/new-project should link to this kit's skills/new-project "
               "(install with --install-user-skills)")
     skill_dir = hub / ".claude/skills"
-    sources = skills()
-    for source in sources:
-        link = skill_dir / source.name
+    for source in skills():
         with report.item(f"skill {source.name}"):
-            if not links_to(link, source):
+            if not links_to(skill_dir / source.name, source):
                 raise ValueError(f"expected a symlink to {source}")
-    for link in skill_dir.glob("*"):
-        if link.is_symlink() and not link.exists():
-            target = link.parent / link.readlink()
-            if target.parent.resolve() == KIT / "skills" and target not in sources:
-                with report.item(f"skill {link.name}"):
-                    raise ValueError(f"kit skill no longer exists at {target}")
+    for link in retired_links(skill_dir):
+        with report.item(f"skill {link.name}"):
+            raise ValueError(f"kit skill no longer exists at {link.readlink()}")
     with report.item("CLAUDE.md"):
         if not (hub / "CLAUDE.md").is_file():
             raise ValueError(f"missing {hub / 'CLAUDE.md'}")

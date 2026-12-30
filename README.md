@@ -10,7 +10,11 @@ In Claude Code, run:
 /agent-kit:setup
 ```
 
-Setup keeps the kit in `~/.agent-kit/agent-kit` and pulls updates into it on each run. It asks where hubs go, which engines build and which repository is your first project. Then it shows a checklist and does each step that needs no person. For each login, it gives you the command to run in your own terminal and checks the result. Run `/agent-kit:setup` again at any time to update the kit and repair a missing item.
+Setup keeps the kit in `~/.agent-kit/agent-kit`. It asks where hubs go, which engines build and which repository is your first project. Then it shows a checklist and does each step that needs no person. For each login, it gives you the command to run in your own terminal and checks the result. Run `/agent-kit:setup` again at any time to repair a missing item.
+
+To update the kit and every project, run `/kit-update` in any project's Claude session. It says what changed and which Claude sessions need a restart. While kit work runs, it changes nothing and says to try again later. Your own text, notes, settings and status line stay as they are. When a newer kit is ready, the last row of the small kit map says `Kit update ready: /kit-update`.
+
+A later run of `/agent-kit:setup` starts the same update first. The kit owner's daily job starts it too, so on that machine nobody has to.
 
 ## How the kit works
 
@@ -47,6 +51,7 @@ In a hub, use these commands in Claude Code:
 
 - `/kit-map` shows the map of the hub's project. `/kit-map all` shows every project.
 - `/kit-help` lists every kit command with one line each.
+- `/kit-update` updates the kit and every project.
 
 ## Kit owner
 

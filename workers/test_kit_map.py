@@ -65,7 +65,8 @@ for repo, data in github.items():
                         "number,state,labels"],
         "open_prs": ["pr", "list", "--repo", repo, "--state", "open", "--limit", "1000000", "--json",
                      "number,labels,closingIssuesReferences,statusCheckRollup"],
-        "main": ["api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp"]}
+        "main": ["api", f"repos/{repo}/commits/main/check-runs?per_page=100", "--paginate", "--slurp"],
+        "kit": ["api", f"repos/{repo}/git/ref/heads/main"]}
     for name, command in commands.items():
         if args == command:
             if name in data.get("down", ()):
@@ -1335,3 +1336,65 @@ def test_an_error_of_the_small_map_is_one_row(kit, tools, tmp_path):
         assert (result.returncode, result.stderr) == (1, "")
         row, = result.stdout.splitlines()
         assert row.startswith("kit_map: ") and problem in row
+
+
+# Issue #202, item 7: the row of a newer kit
+
+
+READY = "Kit update ready: /kit-update"
+
+
+@pytest.fixture
+def commits(kit, tools, site):
+    """Make the kit a checkout of team/agent-kit with two commits. GitHub's main is at the newer one."""
+    def git(*args):
+        done = subprocess.run(["git", "-C", str(kit), "-c", "user.name=kit", "-c", "user.email=kit@localhost", *args],
+                              check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("remote", "add", "origin", "https://github.com/team/agent-kit.git")
+    for title in ("old", "new"):
+        git("commit", "-q", "--allow-empty", "-m", title)
+    old, new = git("rev-parse", "HEAD~"), git("rev-parse", "HEAD")
+    tools.github({"octo/site": {}, "team/agent-kit": {"kit": {"object": {"sha": new}}}})
+    return lambda commit: git("reset", "-q", "--hard", {"old": old, "new": new}[commit])
+
+
+def test_a_newer_kit_on_github_is_the_last_row_until_the_update(kit, tools, site, commits):
+    commits("old")
+    assert READY not in tail(kit, site)  # the first refresh runs now
+    wait_for_refresh(site / "site")
+    count = len(tools.calls())
+    assert count == 4 and tools.calls().count(["api", "repos/team/agent-kit/git/ref/heads/main"]) == 1
+    assert tail(kit, site) == [QUIET, *LOOP_ROWS, READY]
+    tools.run(build(site / "site", 10))
+    rows = tail(kit, site)
+    assert len(rows) == 5 and rows[-1] == READY and "#10" in rows[-2]
+    commits("new")  # what the update does. The row goes at once
+    assert READY not in tail(kit, site)
+    assert len(tools.calls()) == count  # the map itself reads nothing from GitHub
+
+
+def test_a_commit_that_the_checkout_does_not_have_is_a_newer_kit(kit, tools, site, commits):
+    tools.github({"octo/site": {}, "team/agent-kit": {"kit": {"object": {"sha": "f" * 40}}}})
+    tail(kit, site)
+    wait_for_refresh(site / "site")
+    assert tail(kit, site)[-1] == READY
+
+
+def test_a_kit_with_a_commit_after_the_last_read_is_not_old(kit, tools, site, commits):
+    """The stored commit can be older than the checkout, as after a merge and a pull within ten minutes."""
+    tail(kit, site)
+    wait_for_refresh(site / "site")
+    subprocess.run(["git", "-C", str(kit), "-c", "user.name=kit", "-c", "user.email=kit@localhost", "commit", "-q",
+                    "--allow-empty", "-m", "newest"], check=True)
+    assert READY not in tail(kit, site)
+
+
+def test_a_kit_that_github_cannot_show_costs_only_its_row(kit, tools, site, commits):
+    commits("old")
+    tools.github({"octo/site": SITE, "team/agent-kit": {"down": ["kit"]}})
+    tail(kit, site)
+    wait_for_refresh(site / "site")
+    rows = tail(kit, site)
+    assert rows[0].startswith("Kit map · Waiting 2 · For you 2 ·") and READY not in rows

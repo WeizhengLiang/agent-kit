@@ -1326,3 +1326,27 @@ def test_registration_refuses_duplicate_repo_before_clone(offline):
     assert run(other, "--repo", "team/product") == 1
     assert not other.exists()
     assert tomllib.loads((KIT.parent / "hubs.toml").read_text())["hubs"] == [str(offline)]
+
+
+def test_adopt_removes_each_link_to_a_kit_skill_that_no_longer_exists(offline):
+    """A plain rerun keeps such a link. A folder that Git left behind without its SKILL.md is no skill."""
+    args = ("--repo", "team/product")
+    assert run(offline, *args) == 0
+    skills = offline / ".claude/skills"
+    (KIT / "skills/left-behind").mkdir()
+    retired = [skills / name for name in ("old-skill", "left-behind", "coord-start")]
+    for link in retired:
+        link.symlink_to(KIT / "skills" / link.name)
+    renamed = skills / "kit-map"  # the kit's own name, with the target of an old skill
+    renamed.unlink()
+    renamed.symlink_to(KIT / "skills/old-map")
+    own = [skills / "mine", skills / "guide"]
+    own[0].symlink_to(offline / "gone")
+    own[1].symlink_to(KIT / "skills/coordinator/references")
+    for options in ((), ("--adopt", "--dry-run")):
+        assert run(offline, *args, *options) == 0
+        assert all(link.is_symlink() for link in (*retired, *own))
+    assert run(offline, *args, "--adopt") == 0
+    assert not any(link.is_symlink() for link in retired) and all(link.is_symlink() for link in own)
+    assert renamed.samefile(KIT / "skills/kit-map")
+    assert run(offline, "--check") == 0

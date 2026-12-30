@@ -2,11 +2,13 @@
 
 The owner can run `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` in any Claude Code session. For a setup request in a hub, read `kit` from its `hub.toml`. Set `CLAUDE_SKILL_DIR` to `$kit/skills/new-project` and `CLAUDE_PROJECT_DIR` to the session's start folder. Run the [command in `/new-project`](../../new-project/SKILL.md). Append the quoted folder and flag when requested.
 
-To adopt or refresh an existing hub, pass its folder and `--adopt`. Preserve its recorded ownership. Pass `--kit-owner` only for the designated owner hub. Use `--required-check NAME` when the required job differs from the default (`ci` for products, `check` for agent-kit).
+To update the kit and every project, the user runs `/kit-update` in any project's session. It adds each missing skill link, the open items hook, the small kit map and the deny rules. It names what only the user can decide.
 
-On refresh, the script updates the repository list in a kit-generated guide. Preserve the owner's text and current handoff when updating obsolete startup instructions.
+To adopt an existing folder as a hub, pass the folder and `--adopt`. Preserve its recorded ownership. Pass `--kit-owner` only for the designated owner hub. Use `--required-check NAME` when the required job differs from the default (`ci` for products, `check` for agent-kit).
 
-The script also adds what a Codex session loads in the hub: `AGENTS.md`, `.agents/skills/` and `.codex/rules/agent-kit.rules`. An existing hub gets them only with `--adopt`, because the rules let commands run outside the Codex sandbox. The script keeps a file that is already there and names it. `--check` prints one `WARN` line when an item is missing or differs. To replace a kept item, for example the rules after a kit update, ask the owner, remove it and pass `--adopt` again. Write no `.codex/config.toml` in a hub, because it can stop worker runs.
+After you add a repository to `hub.toml`, pass the folder and `--adopt` again. The script then writes the new repository list in a kit-generated guide. Preserve the owner's text and current handoff when you change obsolete startup instructions.
+
+The script also adds what a Codex session loads in the hub: `AGENTS.md`, `.agents/skills/` and `.codex/rules/agent-kit.rules`. An existing hub gets them only with `--adopt`, because the rules let commands run outside the Codex sandbox. The script keeps a file that is already there and names it. When an item is missing or differs, `/kit-update` and `--check` name it with the exact command. Run that command only after the owner agrees. Write no `.codex/config.toml` in a hub, because it can stop worker runs.
 
 Adopt each existing hub to add its absolute folder to the kit-owner hub's `hubs.toml`. Installation refreshes the registered hubs' Claude deny rules and preserves their custom settings. If a project check reports a missing `from:<hub name>` label, run `python3 "$kit/workers/new_hub.py" --hub "$hub" --check --create-labels`.
 

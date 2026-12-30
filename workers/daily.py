@@ -1,4 +1,4 @@
-"""Refresh the shared kit, check registered hubs and process the kit's approved queue."""
+"""Update the kit and every project, and process the kit's approved queue."""
 
 import argparse
 import json
@@ -85,7 +85,7 @@ def daily(hub):
                       ("\n".join(output) or result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"))
         return None
 
-    refreshed = False
+    workers, update, refreshed = kit / "workers", [], False
     try:
         check_clone(hub, slug)
         branch = command("git", "branch", "--show-current", cwd=kit).strip()
@@ -96,8 +96,9 @@ def daily(hub):
         usable = False
     else:
         usable = True
-        refreshed = step(["git", "pull", "--ff-only", "origin", "main"], kit) is not None
-    workers = kit / "workers"
+        done = subprocess.run([sys.executable, str(workers / "update_kit.py")], cwd=kit, text=True, capture_output=True)
+        update, refreshed = [line.strip() for line in done.stdout.splitlines()], done.returncode in (0, 3)
+        errors.extend([done.stderr.strip() or "The section Kit update says what to do."] * bool(done.returncode))
     hubs = []
     try:
         hubs = registered_hubs(kit)
@@ -119,7 +120,6 @@ def daily(hub):
         decisions = step(cleanup, hub)
         if decisions:
             inventory.extend(decisions.splitlines())
-        step([sys.executable, str(workers / "new_hub.py"), "--hub", str(folder), "--check"], hub)
 
     if refreshed:
         logs = hub / f"{kit.name}-wt/logs"
@@ -191,8 +191,9 @@ def daily(hub):
     lines.extend(f"- {label} — {', '.join(items)}" for label, items in sorted(by_label.items()))
     if not by_label:
         lines.append("None." if issues is not None else "Unavailable.")
-    for title, entries in [("Merges", merges), ("Review value", reviews), ("Check failures", errors),
-                           ("Worktree cleanup", inventory), ("Worktree disk usage", disk), ("Backup", backup)]:
+    for title, entries in [("Kit update", update), ("Merges", merges), ("Review value", reviews),
+                           ("Check failures", errors), ("Worktree cleanup", inventory), ("Worktree disk usage", disk),
+                           ("Backup", backup)]:
         lines.extend(["", f"## {title}", ""])
         lines.extend([f"- {entry}" for entry in entries] or ["None."])
     write_report(hub, day, lines)

@@ -1,0 +1,466 @@
+"""The update runs as a user runs it: from a kit checkout with a remote, on synthetic projects in a synthetic home."""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import new_hub
+import setup_claude_home
+import setup_codex_home
+from test_new_hub import (CODEX_RULES, OWNER_HOOKS, calls, kit, offline, open_items_entry, remove_codex_items,  # noqa: F401
+                          repo_state, run, small_map_line)
+from test_setup_codex_home import ready_worker_home  # noqa: F401 (a fixture)
+
+SOURCE = Path(__file__).resolve().parents[1]
+DAY = "2026-12-20T12:00:00+0000"
+
+
+def git(folder, *args, day=DAY):
+    env = os.environ | {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
+                        for key, value in (("NAME", "kit"), ("EMAIL", "kit@localhost"), ("DATE", day))}
+    return subprocess.run(["git", "-C", str(folder), *args], env=env, check=True, capture_output=True, text=True).stdout
+
+
+class Machine:
+    """A kit checkout on main with its remote, and the projects that new_hub.py registered."""
+
+    def __init__(self, folder, kit):
+        self.folder, self.kit, self.registry = folder, kit, kit.parent / "hubs.toml"
+        self.remote, self.work = folder / "kit remote.git", folder / "kit work"
+        git(folder, "init", "-q", "--bare", "-b", "main", str(self.remote))
+        git(kit, "symbolic-ref", "HEAD", "refs/heads/main")
+        git(kit, "remote", "set-url", "origin", str(self.remote))
+        (kit / ".gitignore").write_text("__pycache__/\n")
+        git(kit, "add", "-A")
+        git(kit, "commit", "-qm", "First kit (#1)")
+        git(kit, "push", "-q", "origin", "main")
+        git(folder, "clone", "-q", str(self.remote), str(self.work))
+        self.processes()
+
+    def processes(self, *commands):
+        """What the fake ps lists. Without a list it fails, as in a sandbox."""
+        listed = "".join(f"{100 + i} 1 {command}\n" for i, command in enumerate(commands))
+        (self.folder / "ps").write_text(f"#!/bin/sh\ncat <<'END'\n{listed}END\n")
+        (self.folder / "ps").chmod(0o755)
+
+    def project(self, name):
+        hub = self.folder / f"{name} project"
+        assert run(hub, "--repo", f"team/{name}") == 0
+        return hub
+
+    def merge(self, title, day=DAY, **files):
+        """Merge a PR on GitHub. A file without content goes."""
+        for path, content in files.items():
+            path = self.work / path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink() if content is None else path.write_text(content)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", title, "--allow-empty", day=day)
+        git(self.work, "push", "-q", "origin", "main")
+
+    def head(self):
+        return git(self.kit, "rev-parse", "HEAD").strip()
+
+    def update(self):
+        done = subprocess.run([sys.executable, str(self.kit / "workers/update_kit.py")], cwd=self.folder,
+                              capture_output=True, text=True)
+        assert done.stderr == ""
+        return done.returncode, done.stdout.splitlines()
+
+
+@pytest.fixture
+def machine(offline, tmp_path, kit, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("TZ", "UTC")
+    return Machine(tmp_path, kit)
+
+
+def files(*folders):
+    """Each file and link with its content and the time of its last change."""
+    return {path: (path.lstat().st_mtime_ns, os.readlink(path) if path.is_symlink() else path.read_bytes())
+            for folder in folders for path in folder.rglob("*")
+            if (path.is_symlink() or path.is_file()) and ".git" not in path.parts}
+
+
+def settings(hub):
+    return json.loads((hub / ".claude/settings.json").read_text())
+
+
+def change(hub, **values):
+    """Set keys of a project's settings. A key without a value goes."""
+    data = settings(hub) | values
+    (hub / ".claude/settings.json").write_text(json.dumps({key: v for key, v in data.items() if v is not None}, indent=2))
+
+
+def links(hub, folder=".claude/skills"):
+    return {link.name: link.readlink() for link in (hub / folder).iterdir()}
+
+
+# Items 1.4, 1.5, 3 and 4: the projects
+
+
+def test_three_projects_get_one_line_each(machine):
+    """The proof of issue #202: one project is up to date, one misses the hook and the map, and one is gone."""
+    current, old, gone = map(machine.project, ("current", "old", "gone"))
+    change(old, hooks=None, statusLine=None)
+    shutil.rmtree(gone)
+    before = files(current)
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert (status, lines) == (3, [
+        f"Kit: already up to date at {machine.head()[:7]} (2026-12-20)",
+        "Projects:",
+        f"  {current}: already up to date",
+        f"  {gone}: needs you: its folder is gone. If you deleted the project, remove its path from "
+        f"{machine.registry}",
+        f"  {old}: updated",
+        f"Restart the Claude sessions of: {old}"])
+    assert files(current) == before
+    assert settings(old)["hooks"] == {"UserPromptSubmit": [open_items_entry(old)]}
+    assert settings(old)["statusLine"] == small_map_line(old)
+
+    # The registry is the list that the line names. Then the rules for the project that is gone go too.
+    machine.registry.write_text("hubs = " + json.dumps([str(current), str(old)]))
+    status, lines = machine.update()
+    assert status == 0 and lines[2:4] == [f"  {current}: updated", f"  {old}: updated"]
+    assert str(gone) not in (current / ".claude/settings.json").read_text()
+    before = files(current, old)
+    status, lines = machine.update()
+    assert status == 0 and lines[2:] == [f"  {current}: already up to date", f"  {old}: already up to date", "Nothing to do"]
+    assert files(current, old) == before
+
+
+def test_the_update_adds_each_part_that_needs_no_decision(machine):
+    hub = machine.project("site")
+    complete, linked, codex = settings(hub), links(hub), links(hub, ".agents/skills")
+
+    def drop_link(folder):
+        (hub / folder / "kit-map").unlink()
+
+    def add_retired(folder):
+        (hub / folder / "coord-start").symlink_to(machine.kit / "skills/coord-start")
+        (hub / folder / "old-skill").symlink_to(machine.kit / "skills/old-skill")
+
+    faults = [lambda: drop_link(".claude/skills"), lambda: drop_link(".agents/skills"),
+              lambda: add_retired(".claude/skills"), lambda: add_retired(".agents/skills"),
+              lambda: change(hub, hooks=None), lambda: change(hub, statusLine=None),
+              lambda: change(hub, permissions={"deny": []}), lambda: (hub / ".claude/settings.json").unlink(),
+              lambda: shutil.rmtree(hub / ".claude")]
+    for number, spoil in enumerate(faults):
+        spoil()
+        status, lines = machine.update()
+        assert (status, lines[2:]) == (0, [f"  {hub}: updated", f"Restart the Claude sessions of: {hub}"]), number
+        assert (settings(hub), links(hub), links(hub, ".agents/skills")) == (complete, linked, codex), number
+
+
+def test_the_user_keeps_their_own_text_settings_links_and_status_line(machine):
+    hub = machine.project("site")
+    own = {"type": "command", "command": "date"}
+    change(hub, statusLine=own, hooks=OWNER_HOOKS, theme="dark")
+    data = settings(hub)
+    (hub / ".claude/settings.json").write_text(json.dumps(data, indent=7))  # the user's own layout
+    (hub / "CLAUDE.md").write_text("# site coordinator\n\nRepositories: `team/other`\nKit checkout: `mine`\n")
+    shutil.rmtree(hub / "notes")  # a new folder would replace the notes in the next backup
+    (hub / ".claude/skills/mine").symlink_to(hub / "gone")
+    (hub / CODEX_RULES).write_text("mine")
+    before = files(hub)
+    status, lines = machine.update()
+    after = files(hub)
+    assert status == 0 and lines[2] == f"  {hub}: updated"
+    assert settings(hub) == data | {"hooks": OWNER_HOOKS | {
+        "UserPromptSubmit": [*OWNER_HOOKS["UserPromptSubmit"], open_items_entry(hub)]}}
+    assert {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)} == {
+        hub / ".claude/settings.json"}
+    (hub / ".claude/settings.json").write_text(json.dumps(settings(hub), indent=7))
+    before = files(hub)
+    status, lines = machine.update()
+    assert status == 0 and lines[2] == f"  {hub}: already up to date" and lines[-1] == "Nothing to do"
+    assert files(hub) == before
+
+
+def decided(lines):
+    """The lines about what only the user can decide."""
+    return lines[lines.index("Only you can decide:") + 1:-1] if "Only you can decide:" in lines else []
+
+
+def commands(line):
+    return line.split(", run: ")[1].split(". It keeps a different one. To replace that one too, first run: ")
+
+
+def test_the_codex_command_rules_wait_for_the_user_with_the_exact_command(machine):
+    hub = machine.project("site")
+    remove_codex_items(hub)
+    status, lines = machine.update()
+    assert status == 0 and lines[2] == f"  {hub}: already up to date" and lines[-1] == "Nothing to do"
+    assert not any((hub / name).exists() for name in ("AGENTS.md", ".agents", ".codex"))
+    line, = decided(lines)
+    assert line.startswith(f"  {hub}: Codex in this hub: missing: AGENTS.md, ")
+    adopt, = commands(line)
+    subprocess.run(["sh", "-c", adopt], check=True, capture_output=True)
+    assert decided(machine.update()[1]) == [] and (hub / CODEX_RULES).is_file()
+
+    rules = (hub / CODEX_RULES).read_bytes()
+    (hub / CODEX_RULES).write_text("mine")
+    line, = decided(machine.update()[1])
+    assert f"different: {CODEX_RULES}. " in line and (hub / CODEX_RULES).read_text() == "mine"
+    adopt, remove = commands(line)
+    subprocess.run(["sh", "-c", f"{remove} && {adopt}"], check=True, capture_output=True)
+    assert (hub / CODEX_RULES).read_bytes() == rules and decided(machine.update()[1]) == []
+
+
+def test_the_command_for_the_kit_owners_hub_is_exact_too(machine, capsys):
+    owner = machine.kit.parent
+    git(machine.kit, "remote", "set-url", "origin", "https://github.com/team/agent-kit")
+    assert run(owner, "--kit-owner", "--adopt", "--repo", "team/agent-kit") == 0
+    shutil.rmtree(owner / ".codex")
+    capsys.readouterr()
+    run(owner, "--check")
+    line, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("WARN Codex")]
+    subprocess.run(["sh", "-c", commands(line)[0]], check=True, capture_output=True)
+    assert (owner / CODEX_RULES).is_file()
+
+
+def test_the_users_own_status_line_is_named_with_the_command_of_the_map(machine):
+    hub = machine.project("site")
+    change(hub, statusLine={"type": "command", "command": "date"})
+    status, lines = machine.update()
+    line, = decided(lines)
+    assert status == 0 and str(hub / ".claude/settings.json") in line
+    shown = subprocess.run(["sh", "-c", line.split("add this command to it: ")[1]], capture_output=True, text=True)
+    assert shown.stdout.startswith("Kit map · ")
+
+
+@pytest.mark.parametrize(("content", "problem"), [("{", "Expecting property name"), ('{"hooks": 3}', "invalid hooks"),
+                                                  ('{"permissions": {"deny": 3}}', "invalid deny rule list")])
+def test_a_project_with_a_problem_does_not_stop_the_others(machine, content, problem):
+    bad, good = machine.project("bad"), machine.project("good")
+    (bad / ".claude/settings.json").write_text(content)
+    change(good, hooks=None)
+    status, lines = machine.update()
+    assert status == 3 and lines[2].startswith(f"  {bad}: needs you: ") and problem in lines[2]
+    assert lines[3:] == [f"  {good}: updated", f"Restart the Claude sessions of: {good}"]
+
+
+def test_a_problem_of_the_check_is_the_one_thing_that_the_user_must_do(machine):
+    hub = machine.project("site")
+    repo_state(hub, protection=None, labels=[])
+    status, lines = machine.update()
+    assert status == 3 and len(lines) == 4
+    assert lines[2].startswith(f"  {hub}: needs you: team/site main protection (ci, strict): missing strict protection")
+    assert "Owner command: gh api --method PUT repos/team/site/branches/main/protection" in lines[2]
+    assert lines[3] == "No Claude session needs a restart. Do what the project lines say."
+
+
+def test_a_users_own_skill_in_the_place_of_a_kit_skill_stays_and_is_named(machine):
+    hub = machine.project("site")
+    (hub / ".claude/skills/kit-map").unlink()
+    (hub / ".claude/skills/kit-map").mkdir()
+    status, lines = machine.update()
+    assert status == 3 and lines[2] == (f"  {hub}: needs you: skill kit-map: expected a symlink to "
+                                        f"{machine.kit / 'skills/kit-map'}")
+    assert (hub / ".claude/skills/kit-map").is_dir()
+
+
+def test_a_project_of_another_kit_gets_nothing_from_this_one(machine):
+    hub = machine.project("site")
+    config = hub / "hub.toml"
+    config.write_text(config.read_text().replace(str(machine.kit), "/another/kit"))
+    change(hub, hooks=None)
+    before = files(hub)
+    status, lines = machine.update()
+    assert status == 3 and lines[2] == f"  {hub}: needs you: its hub.toml names another kit, /another/kit"
+    assert files(hub) == before
+
+
+def test_no_link_is_written_outside_the_project(machine, tmp_path):
+    hub = machine.project("site")
+    outside = tmp_path / "my skills"
+    shutil.rmtree(hub / ".claude/skills")
+    outside.mkdir()
+    (hub / ".claude/skills").symlink_to(outside)
+    status, lines = machine.update()
+    assert status == 3 and "points outside the hub" in lines[2] and list(outside.iterdir()) == []
+
+
+# Items 1.1 and 1.2: what stops the update
+
+
+def python(script, *args):
+    return " ".join(["/opt/Python.app/Contents/MacOS/Python", str(script), *map(str, args)])
+
+
+@pytest.mark.parametrize(("work", "named"), [
+    (lambda kit, hub: f"claude -p --verbose --name {hub}/site-wt/12-add-users", True),
+    (lambda kit, hub: f"codex exec --json -C {hub}/site-wt/12-add-users -o {hub}/site-wt/logs/12.result.md -", True),
+    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", hub / "site", "--hours", 3), True),
+    (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True),
+    (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True),
+    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
+])
+def test_running_work_of_any_project_changes_nothing(machine, work, named):
+    other, hub = machine.project("other"), machine.project("site")
+    change(other, hooks=None)
+    shutil.rmtree(machine.project("gone"))
+    machine.merge("Newer kit (#2)")
+    machine.processes("/sbin/launchd", work(machine.kit, hub))
+    before = files(other, hub, machine.kit), machine.head()
+    project = hub if named else "a project that its command does not name"
+    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {project}. Try again later, when it "
+                                    "has ended"])
+    assert (files(other, hub, machine.kit), machine.head()) == before
+    machine.processes("/sbin/launchd")
+    assert machine.update()[0] == 3 and machine.head() != before[1]
+
+
+def test_similar_names_and_a_credential_stay_out_of_the_line(machine):
+    machine.project("site")
+    hub = machine.project("site-2")
+    machine.processes(python("autopilot.py", "--repo", hub / "site-2", "--token", "synthetic-token"),
+                      python("merge_pr.py", "--repo", "team/site-2", "--pr", 7))
+    status, (line,) = machine.update()
+    assert status == 1 and f"runs now in {hub}. " in line and "synthetic-token" not in line
+
+
+@pytest.mark.parametrize("fault", ["ps", "branch", "detached", "diverged", "offline", "registry"])
+def test_an_update_that_cannot_start_says_why_and_changes_nothing(machine, fault):
+    hub = machine.project("site")
+    change(hub, hooks=None)
+    machine.merge("Newer kit (#2)")
+    if fault == "ps":
+        (machine.folder / "ps").write_text("#!/bin/sh\necho 'ps: operation not permitted' >&2\nexit 1\n")
+    elif fault == "branch":
+        git(machine.kit, "switch", "-q", "-c", "pr-7")
+    elif fault == "detached":
+        git(machine.kit, "switch", "-q", "--detach")
+    elif fault == "diverged":
+        git(machine.kit, "commit", "-qm", "Local", "--allow-empty")
+    elif fault == "offline":
+        machine.remote.rename(machine.folder / "moved")
+    else:
+        machine.registry.write_text("hubs = 3")
+    before = files(hub, machine.kit), machine.head()
+    status, (line,) = machine.update()
+    reason = {"ps": "ps", "branch": "is on pr-7, expected main", "detached": "is on a detached HEAD, expected main",
+              "diverged": "fast-forward", "offline": "kit remote.git", "registry": "needs a hubs array"}[fault]
+    assert status == 1 and line.startswith("The update changed nothing: ") and reason in line
+    assert (files(hub, machine.kit), machine.head()) == before
+
+
+# Item 1.3: the worker homes
+
+
+def test_a_worker_home_that_is_not_ready_stops_the_update_before_the_projects(machine):
+    hub = machine.project("site")
+    change(hub, hooks=None)
+    (machine.kit.parent / "setup.json").write_text('{"engines": "claude,codex"}')
+    home = setup_codex_home.worker_home()
+    (home / "auth.json").unlink()
+    before = files(hub)
+    status, lines = machine.update()
+    assert status == 3 and lines[1].startswith("The update stopped before the projects: ")
+    assert files(hub) == before and "Projects:" not in lines
+
+
+@pytest.fixture
+def homes(monkeypatch):
+    """Two worker homes that note each call. A home is ready when its name is in the set."""
+    import update_kit
+    noted, ready = [], set()
+
+    def home(module, name):
+        def check():
+            noted.append(f"check {name}")
+            if name not in ready:
+                raise setup_codex_home.HomeNotReady(f"{name} is not ready")
+
+        def prepare(stack):
+            noted.append(f"prepare {name}")
+            ready.add(name)
+        monkeypatch.setattr(module, "require_ready_home", check)
+        monkeypatch.setattr(module, "prepare", prepare)
+    home(setup_claude_home, "claude")
+    home(setup_codex_home, "codex")
+    monkeypatch.setattr(update_kit.subprocess, "run", lambda cmd, **kw: noted.append(" ".join(cmd)))
+    monkeypatch.setattr(update_kit, "needs_codex_home", lambda: True)
+    return update_kit, noted, ready
+
+
+def test_only_a_home_whose_check_asks_for_it_is_prepared_again(homes, ready_worker_home, monkeypatch):  # noqa: F811
+    update_kit, noted, ready = homes
+    ready |= {"claude", "codex"}
+    update_kit.prepare_homes()
+    assert noted == ["check claude", "check codex"]
+    ready.clear()
+    noted.clear()
+    update_kit.prepare_homes()
+    assert noted == ["check claude", "prepare claude", "check claude",
+                     "check codex", "codex debug models", "prepare codex", "check codex"]
+    monkeypatch.setattr(update_kit, "needs_codex_home", lambda: False)
+    ready.clear()
+    noted.clear()
+    update_kit.prepare_homes()
+    assert noted == ["check claude", "prepare claude", "check claude"]
+
+
+# Item 3: what the pull changed
+
+
+def test_the_pulled_code_finishes_the_update(machine):
+    """The process that pulls holds the old code. A new skill and a changed script count in the same run."""
+    hub, other = machine.project("site"), machine.project("other")
+    old = machine.head()[:7]
+    script = (machine.kit / "workers/update_kit.py").read_text()
+    assert '"Projects:"' in script
+    (machine.work / "skills/kit-help/SKILL.md").unlink()
+    machine.merge("New skill (#2)", day="2026-12-28T12:00:00+0000", **{
+        "skills/fresh/SKILL.md": "---\nname: fresh\n---\n",
+        "workers/update_kit.py": script.replace('"Projects:"', '"All projects:"')})
+    status, lines = machine.update()
+    assert (status, lines) == (0, [
+        f"Kit: {old} (2026-12-20) → {machine.head()[:7]} (2026-12-28)", "  New skill (#2)", "All projects:",
+        f"  {other}: updated", f"  {hub}: updated", f"Restart the Claude sessions of: {other}, {hub}"])
+    assert git(machine.kit, "rev-parse", "refs/remotes/origin/main").strip() == machine.head()
+    for folder in (".claude/skills", ".agents/skills"):
+        assert {"fresh"} <= links(hub, folder).keys() and "kit-help" not in links(hub, folder)
+
+
+def test_a_changed_skill_needs_a_restart_and_a_changed_script_does_not(machine):
+    hub = machine.project("site")
+    machine.merge("Script (#2)", **{"workers/extra.py": "print()\n"})
+    status, lines = machine.update()
+    assert status == 0 and lines[1:] == ["  Script (#2)", "Projects:", f"  {hub}: already up to date", "Nothing to do"]
+    text = (machine.work / "skills/kit-map/SKILL.md").read_text()
+    machine.merge("Text (#3)", **{"skills/kit-map/SKILL.md": f"{text}More.\n"})
+    status, lines = machine.update()
+    assert status == 0 and lines[3:] == [f"  {hub}: already up to date", f"Restart the Claude sessions of: {hub}"]
+
+
+@pytest.mark.parametrize(("count", "more"), [(10, []), (12, ["  and 2 more"])])
+def test_at_most_ten_titles_are_shown(machine, count, more):
+    for number in range(count):
+        git(machine.work, "commit", "-qm", f"Change {number} (#{number + 2})\n\nThe body stays out.", "--allow-empty")
+    git(machine.work, "push", "-q", "origin", "main")
+    machine.project("site")
+    _, lines = machine.update()
+    newest = [f"  Change {number} (#{number + 2})" for number in reversed(range(count))][:10]
+    assert lines[1:lines.index("Projects:")] == newest + more
+
+
+# Items 5 and 10: how a user starts it
+
+
+def test_each_guide_gives_the_one_way_to_update():
+    skill = (SOURCE / "skills/kit-update/SKILL.md").read_text(encoding="utf-8")
+    assert 'python3 "$kit/workers/update_kit.py"' in skill
+    for name in ("README.md", "skills/coordinator/references/new-project.md"):
+        text = (SOURCE / name).read_text(encoding="utf-8")
+        assert "To update the kit and every project, " in text and "`/kit-update`" in text
+        assert not re.search(r"git pull|pulls updates|setup` again[^.]*update", text)

@@ -41,6 +41,7 @@ INSTALL = {
     "git": "install git from https://git-scm.com/downloads",
 }
 ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError)
+UPDATED = "AGENT_KIT_UPDATE_STATUS"  # how update_kit.py ended in this run, also for the copy that hand_over() starts
 
 
 @dataclass
@@ -77,7 +78,7 @@ def attempt(step):
 
 
 def refresh_kit(url):
-    """Clone the kit once, then fast-forward it on main."""
+    """Clone the kit once. Later, fast-forward it on main, or update it and every project when there is a project."""
     if not (KIT / ".git").exists():
         KIT.parent.mkdir(parents=True, exist_ok=True)
         run("git", "clone", "--quiet", url, str(KIT))
@@ -88,7 +89,15 @@ def refresh_kit(url):
     branch = run("git", "branch", "--show-current", cwd=KIT).strip()
     if branch != "main":
         return f"{KIT} is on {branch or 'a detached HEAD'}, expected main"
-    run("git", "pull", "--quiet", "--ff-only", cwd=KIT)
+    update, projects = KIT / "workers/update_kit.py", (KIT.parent / "hubs.toml").is_file()
+    if not projects or not update.is_file():  # a kit from before the script gets it with this pull
+        run("git", "pull", "--quiet", "--ff-only", cwd=KIT)
+    if projects and UPDATED not in os.environ:
+        done = subprocess.run([sys.executable, str(update)], capture_output=True, text=True)
+        if done.returncode not in (0, 3):
+            return (done.stderr or done.stdout).strip()
+        print(done.stdout, flush=True)  # hand_over() would lose what is not flushed
+        os.environ[UPDATED] = str(done.returncode)
     return None
 
 
@@ -351,7 +360,9 @@ def main(argv=None):
         answers = record(args, new_hub)
         stack = setup_codex_home.load_stack()
         items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
-                 *step_items(answers, new_hub, setup_claude_home, setup_codex_home)]
+                 *step_items(answers, new_hub, setup_claude_home, setup_codex_home),
+                 *[Item("every project", lambda: "do what the update above says, then run setup again")]
+                 * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
         return 1
