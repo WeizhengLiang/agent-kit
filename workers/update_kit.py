@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from contextlib import redirect_stdout, suppress
+from functools import partial
 from pathlib import Path
 
 from kit_map import kit_processes
@@ -17,17 +18,17 @@ from new_hub import (ERRORS, KIT, check_hub, command, detail, link_skills, needs
 import setup_claude_home
 import setup_codex_home
 
-
-def git(*args, kit=KIT):
-    return command("git", *args, cwd=kit).strip()
+git = partial(command, "git", cwd=KIT)
 
 
 def working(hubs):
-    """The projects in which kit work runs now. A command line can hold a credential, so only its --hub is shown."""
-    scripts, worktrees = kit_processes()
-    work, found = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)]), []
-    new = map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))  # an installation is not in the list yet
-    for hub in dict.fromkeys([*hubs, *new]):
+    """The projects in which other kit work runs. A command line can hold a credential, so only its --hub is shown."""
+    scripts, worktrees, pid = *kit_processes(), str(os.getpid())
+    while own := next((row for row in scripts if row[0] == pid and row[2] in ("update_kit", "daily")), None):
+        pid = scripts.pop(scripts.index(own))[1]  # this update waits neither for itself nor for the job that started it
+    work = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)])
+    found = ["every project (another update)"] * any(script == "update_kit" for _, _, script, _ in scripts)
+    for hub in dict.fromkeys([*hubs, *map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))]):
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
             names += read_hub(hub / "hub.toml")["repos"]
@@ -48,28 +49,25 @@ def prepare_homes():
         home.require_ready_home()
 
 
-def add_parts(hub, hubs, changed):
-    """Add the parts that a project misses and that need no decision. Each part that changes it adds it to changed."""
+def add_parts(hub, hubs, claude, codex):
+    """Add the parts that a project misses and that need no decision, and the project to the list of who loads them."""
     if Path(kit := read_hub(hub / "hub.toml")["kit"]).resolve() != KIT:
         raise ValueError(f"its hub.toml names another kit, {kit}")
     settings = hub / ".claude/settings.json"
-    changed += [hub] * link_skills(hub, ".claude/skills")
+    claude += [hub] * link_skills(hub, ".claude/skills")
     # The first links for Codex come with its command rules, which only the user adds.
     if any((hub / name).exists() for name in (".agents/skills", ".codex/rules/agent-kit.rules")):
-        changed += [hub] * link_skills(hub, ".agents/skills")
+        codex += [hub] * link_skills(hub, ".agents/skills")
     for part, *options in ((permission_rules, KIT, hubs), (open_items_hook,), (status_line,)):
         before = settings.read_bytes() if settings.is_file() else None
-        try:
-            part(hub, *options, check=True)
-        except ERRORS:  # write only then, because each write also sets the layout of the user's file
-            part(hub, *options)
-            changed += [hub] * (settings.read_bytes() != before)
+        part(hub, *options)
+        claude += [hub] * (settings.read_bytes() != before)
 
 
 def finish(old):
     """Say what the pull changed. Then update the homes and the projects with the pulled code, until a step fails."""
-    step, hubs, changed, needs, choices = "the worker homes", registered_hubs(KIT), [], {}, []
-    before, after = (git("log", "-1", "--format=%h (%cs)", commit) for commit in (old, "HEAD"))
+    step, hubs, claude, codex, needs, choices = "the worker homes", registered_hubs(KIT), [], [], {}, []
+    before, after = (git("log", "-1", "--format=%h (%cs)", commit).strip() for commit in (old, "HEAD"))
     titles = [f"  {title}" for title in git("log", "--first-parent", "--format=%s", f"{old}..HEAD").splitlines()]
     titles[10:] = [f"  and {len(titles) - 10} more"] * (len(titles) > 10)
     print(f"Kit: {before} → {after}" if before != after else f"Kit: already up to date at {after}", *titles, sep="\n")
@@ -77,10 +75,10 @@ def finish(old):
         prepare_homes()
         with registry_lock(), redirect_stdout(io.StringIO()):
             for step in filter(Path.is_dir, hubs := registered_hubs(KIT)):  # read again: an installation can add one
-                add_parts(step, hubs, changed)
+                add_parts(step, hubs, claude, codex)
         step = None
     except (*ERRORS, KeyError) as exc:
-        needs = {hub: f"fix {step} first, then run the update again" for hub in hubs if hub not in changed}
+        needs = {hub: f"fix {step} first, then run the update again" for hub in hubs if hub not in claude + codex}
         needs[step] = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
     print(*[f"The update stopped at {step}: {needs.get(step)}"] * isinstance(step, str), "Projects:", sep="\n")
     for hub in hubs:
@@ -89,15 +87,16 @@ def finish(old):
         elif not step:
             with redirect_stdout(io.StringIO()) as out:
                 check_hub(hub, create_labels=False)
-            lines = out.getvalue().splitlines()
-            choices += [f"  {hub}: {line[5:]}" for line in lines if re.match("WARN (Codex|small kit map)", line)]
-            # The first problem counts, but not the registry's: a missing folder of another project has its own line.
-            needs |= {hub: line[5:] for line in reversed(lines) if re.match("FAIL (?!hub registry:)", line)}
-        done = "updated" if hub in changed else "already up to date"
+            fails, maps, rules = (re.findall(f"(?m)^{kind}.*", out.getvalue()) for kind in (
+                "FAIL (?!hub registry:)", "WARN small kit map", "WARN Codex"))
+            # The first problem counts, or else the missing map. A missing folder of another project has its own line.
+            needs |= {hub: line[5:] for line in (fails + maps)[:1]}
+            choices += [f"  {hub}: {line[5:]}" for line in maps * bool(fails) + rules]
+        done = "updated" if hub in claude + codex else "already up to date"
         print(f"  {hub}: {f'needs you: {needs[hub]}' if hub in needs else done}")
     if git("diff", "--name-only", old, "HEAD", "--", "skills"):  # a session keeps the skills that it started with
-        changed = [hub for hub in hubs if hub.is_dir()]
-    last = f"Restart the Claude sessions of: {', '.join(map(str, dict.fromkeys(changed)))}" if changed else "Nothing to do"
+        claude = [hub for hub in hubs if hub.is_dir()]
+    last = f"Restart the Claude sessions of: {', '.join(map(str, dict.fromkeys(claude)))}" if claude else "Nothing to do"
     print(*["Only you can decide:", *choices] * bool(choices), last, sep="\n")
     return 3 if needs else 0
 
@@ -113,10 +112,10 @@ def main(argv=None):
     try:
         if projects := working(registered_hubs(args.kit)):
             raise ValueError(f"kit work runs now in {', '.join(projects)}. Try again later, when it has ended")
-        if (branch := git("branch", "--show-current", kit=args.kit)) != "main":
+        if (branch := git("branch", "--show-current", cwd=args.kit).strip()) != "main":
             raise ValueError(f"{args.kit} is on {branch or 'a detached HEAD'}, expected main")
-        old = git("rev-parse", "HEAD", kit=args.kit)
-        git("pull", "--quiet", "--ff-only", "origin", "refs/heads/main", kit=args.kit)
+        old = git("rev-parse", "HEAD", cwd=args.kit).strip()
+        git("pull", "--quiet", "--ff-only", "origin", "refs/heads/main", cwd=args.kit)
     except ERRORS as exc:
         print(f"The update changed nothing: {detail(exc)}")
         return 1

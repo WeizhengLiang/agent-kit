@@ -160,21 +160,25 @@ def test_the_update_adds_each_part_that_needs_no_decision(machine):
         (hub / folder / "coord-start").symlink_to(machine.kit / "skills/coord-start")
         (hub / folder / "old-skill").symlink_to(machine.kit / "skills/old-skill")
 
-    faults = [lambda: drop_link(".claude/skills"), lambda: drop_link(".agents/skills"),
-              lambda: add_retired(".claude/skills"), lambda: add_retired(".agents/skills"),
-              lambda: change(hub, hooks=None), lambda: change(hub, statusLine=None),
-              lambda: change(hub, permissions={"deny": []}), lambda: (hub / ".claude/settings.json").unlink(),
-              lambda: shutil.rmtree(hub / ".claude")]
-    for number, spoil in enumerate(faults):
+    restart = f"Restart the Claude sessions of: {hub}"
+    # Only Codex reads .agents/skills, so a repair there needs no restart of a Claude session.
+    faults = [(lambda: drop_link(".claude/skills"), restart), (lambda: drop_link(".agents/skills"), "Nothing to do"),
+              (lambda: add_retired(".claude/skills"), restart), (lambda: add_retired(".agents/skills"), "Nothing to do"),
+              (lambda: change(hub, hooks=None), restart), (lambda: change(hub, statusLine=None), restart),
+              (lambda: change(hub, permissions={"deny": []}), restart),
+              (lambda: (hub / ".claude/settings.json").unlink(), restart),
+              (lambda: shutil.rmtree(hub / ".claude"), restart),
+              (lambda: (drop_link(".claude/skills"), drop_link(".agents/skills")), restart)]
+    for number, (spoil, last) in enumerate(faults):
         spoil()
         status, lines = machine.update()
-        assert (status, lines[2:]) == (0, [f"  {hub}: updated", f"Restart the Claude sessions of: {hub}"]), number
+        assert (status, lines[2:]) == (0, [f"  {hub}: updated", last]), number
         assert (settings(hub), links(hub), links(hub, ".agents/skills")) == (complete, linked, codex), number
 
 
 def test_the_user_keeps_their_own_text_settings_links_and_status_line(machine):
     hub = machine.project("site")
-    own = {"type": "command", "command": "date"}
+    own = {"type": "command", "command": f"date; {map_command(machine, hub)}"}
     change(hub, statusLine=own, hooks=OWNER_HOOKS, theme="dark")
     data = settings(hub)
     (hub / ".claude/settings.json").write_text(json.dumps(data, indent=7))  # the user's own layout
@@ -195,6 +199,10 @@ def test_the_user_keeps_their_own_text_settings_links_and_status_line(machine):
     status, lines = machine.update()
     assert status == 0 and lines[2] == f"  {hub}: already up to date" and lines[-1] == "Nothing to do"
     assert files(hub) == before
+
+
+def map_command(machine, hub):
+    return f"python3 {machine.kit}/workers/kit_map.py --tail --hub '{hub}'"
 
 
 def decided(lines):
@@ -253,7 +261,7 @@ def test_a_codex_hub_that_lost_its_skill_folder_gets_the_links_again(machine, lo
     linked, rules = links(hub, ".agents/skills"), (hub / CODEX_RULES).read_bytes()
     shutil.rmtree(hub / lost)
     status, lines = machine.update()
-    assert (status, lines[2:]) == (0, [f"  {hub}: updated", f"Restart the Claude sessions of: {hub}"])
+    assert (status, lines[2:]) == (0, [f"  {hub}: updated", "Nothing to do"])
     assert links(hub, ".agents/skills") == linked and (hub / CODEX_RULES).read_bytes() == rules
 
 
@@ -269,14 +277,33 @@ def test_the_command_for_the_kit_owners_hub_is_exact_too(machine, capsys):
     assert (owner / CODEX_RULES).is_file()
 
 
-def test_the_users_own_status_line_is_named_with_the_command_of_the_map(machine):
+def test_a_users_own_status_line_needs_the_user_until_it_shows_the_map(machine):
+    """The update keeps the user's command and names the one to add. With that one in it, the project is complete."""
     hub = machine.project("site")
     change(hub, statusLine={"type": "command", "command": "date"})
+    before = files(hub)
     status, lines = machine.update()
+    wanted, command = lines[2].split("add this command to it: ")
+    assert status == 3 and wanted.startswith(f"  {hub}: needs you: small kit map ") and lines[3:] == ["Nothing to do"]
+    assert str(hub / ".claude/settings.json") in wanted and command == map_command(machine, hub)
+    assert files(hub) == before
+    change(hub, statusLine={"type": "command", "command": f"date; {command}"})
+    shown = subprocess.run(["sh", "-c", settings(hub)["statusLine"]["command"]], capture_output=True, text=True)
+    assert shown.stdout.splitlines()[1].startswith("Kit map · ")
+    before = files(hub)
+    status, lines = machine.update()
+    assert (status, lines[2:]) == (0, [f"  {hub}: already up to date", "Nothing to do"]) and files(hub) == before
+
+
+def test_a_missing_map_is_still_named_beside_another_problem(machine):
+    """A project has one line for the one thing to do. The map then stands with what only the user can decide."""
+    hub = machine.project("site")
+    change(hub, statusLine={"type": "command", "command": "date"})
+    repo_state(hub, protection=None)
+    status, lines = machine.update()
+    assert status == 3 and lines[2].startswith(f"  {hub}: needs you: team/site main protection ")
     line, = decided(lines)
-    assert status == 0 and str(hub / ".claude/settings.json") in line
-    shown = subprocess.run(["sh", "-c", line.split("add this command to it: ")[1]], capture_output=True, text=True)
-    assert shown.stdout.startswith("Kit map · ")
+    assert line.startswith(f"  {hub}: small kit map ") and line.endswith(map_command(machine, hub))
 
 
 @pytest.mark.parametrize(("content", "problem"), [("{", "Expecting property name"), ('{"hooks": 3}', "invalid hooks"),
@@ -398,6 +425,49 @@ def test_running_work_of_any_project_changes_nothing(machine, work, named):
     assert (files(other, hub, machine.kit), machine.head()) == before
     machine.processes("/sbin/launchd")
     assert machine.update()[0] == 3 and machine.head() != before[1]
+
+
+@pytest.mark.parametrize(("script", "options", "named"), [
+    ("update_kit", (), "every project (another update)"),
+    ("update_kit", ("--kit", "/synthetic/agent-kit"), "every project (another update)"),
+    ("update_kit", ("--pulled-from", "3dc89ac"), "every project (another update)"),
+    ("daily", ("--hub", "/synthetic/production"), "/synthetic/production")])
+def test_another_update_or_daily_job_changes_nothing(machine, script, options, named):
+    """An update prepares the homes before it takes the registry's lock, and a daily job works between its scripts."""
+    hub = machine.project("site")
+    change(hub, hooks=None)
+    machine.merge("Newer kit (#2)")
+    machine.processes(python(machine.kit / f"workers/{script}.py", *options))
+    before = files(hub, machine.kit), machine.head()
+    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {named}. Try again later, when it "
+                                    "has ended"])
+    assert (files(hub, machine.kit), machine.head()) == before
+
+
+def test_an_update_does_not_wait_for_itself_or_for_what_started_it(machine):
+    """uv and the daily job wait for the update, and their command lines name a kit script too. An autopilot does not."""
+    hub = machine.project("site")
+    update, job = machine.kit / "workers/update_kit.py", (machine.kit / "workers/daily.py", "--hub", "/production")
+    own = [f"$PPID 53 {python(update)}", f"53 52 uv run python {update}", f"52 51 {python(*job)}",
+           f"51 50 uv run {python(*job)}"]  # the update started ps, so it is the parent of the fake one
+
+    def update_beside(*rows):
+        (machine.folder / "ps").write_text("#!/bin/sh\ncat <<END\n" + "\n".join([*own, *rows, "END", ""]))
+        return machine.update()
+    assert update_beside("50 1 /sbin/launchd")[0] == 0
+    for row, named in ((f"60 1 {python(update)}", "every project (another update)"),
+                       (f"60 1 {python(*job)}", "/production"),
+                       (f"50 1 {python('autopilot.py', '--repo', hub / 'site')}", hub)):
+        status, (line,) = update_beside(row)
+        assert status == 1 and f"kit work runs now in {named}. " in line
+
+
+@pytest.mark.parametrize("command", ["/usr/bin/python3 /srv/reports/daily.py", "vim workers/update_kit.py",
+                                     "/bin/zsh -c python3 /kit/workers/update_kit.py"])
+def test_a_process_that_is_no_kit_work_does_not_stop_the_update(machine, command):
+    machine.project("site")
+    machine.processes(command)
+    assert machine.update()[0] == 0
 
 
 @pytest.mark.parametrize("options", [("--repo", "team/new", "--create-repo"), ()])

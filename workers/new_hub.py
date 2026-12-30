@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -133,15 +133,13 @@ def link_skills(hub, name, retired=True, dry=False):
     missing = [skill for skill in skills() if folder / skill.name in gone or not os.path.lexists(folder / skill.name)]
     if (missing or gone) and not folder.resolve().is_relative_to(hub):
         raise ValueError(f"{folder} points outside the hub")
-    for link in gone:
-        print(f"remove retired kit link {link}")
-        if not dry:
-            link.unlink()
-    for source in missing:
-        print(f"link {folder / source.name} -> {source}")
-        if not dry:
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / source.name).symlink_to(source)
+    print(*[f"remove retired kit link {link}\n" for link in gone],
+          *[f"link {folder / source.name} -> {source}\n" for source in missing], sep="", end="")
+    for link in [] if dry else gone:
+        link.unlink()
+    for source in [] if dry else missing:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / source.name).symlink_to(source)
     return bool(missing or gone)
 
 
@@ -323,11 +321,11 @@ def permission_rules(hub, kit, hubs, check=False):
             raise ValueError(f"invalid deny rule list under {directory}")
     missing = rules.difference(deny)
     stale = set(managed).difference(rules)
-    if check:
-        errors = [f"missing {r}" for r in sorted(missing)] + [f"stale {r}" for r in sorted(stale)]
-        if errors or not settings.is_file():
-            raise ValueError(f"{settings}: " + (", ".join(errors) or "missing file"))
+    problems = [f"missing {r}" for r in sorted(missing)] + [f"stale {r}" for r in sorted(stale)]
+    if not problems and settings.is_file():  # a write would set the layout of the owner's file
         return
+    if check:
+        raise ValueError(f"{settings}: " + (", ".join(problems) or "missing file"))
     # Remember only our additions so an owner-authored deny survives a registry change.
     def save(path, value):
         write_changed(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
@@ -358,13 +356,23 @@ def open_items_hook(hub, check=False):
     write_changed(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def shows_map(line, command, hub):
+    """Whether a status line has the command of the small kit map, in itself or in a script that it names."""
+    shown = str(line.get("command")) if isinstance(line, dict) else ""
+    with suppress(OSError, ValueError):  # a script that cannot be read shows no map. A program can be large
+        files = [hub / os.path.expanduser(os.path.expandvars(word)) for word in shlex.split(shown.replace(";", " "))]
+        shown = "\n".join([shown, *(f.read_bytes()[:10**6].decode(errors="replace") for f in files if os.path.isfile(f))])
+    wanted, shown = (re.sub(r"""['"\\]| --status-line""", "", text) for text in (command, shown))
+    return re.search(rf"(?m)^(?!\s*#).*{re.escape(wanted)}(?![\w./-])", shown)
+
+
 def status_line(hub, check=False):
     """Add the status line that shows the small kit map in the hub's Claude sessions. One that the owner wrote stays."""
     settings = hub / ".claude/settings.json"
     command = shlex.join(["python3", str(KIT / "workers/kit_map.py"), "--tail", "--status-line", "--hub", str(hub)])
     ours = {"type": "command", "command": f"{command} || true", "refreshInterval": 60}  # a failure would show no row
     data = json.loads(settings.read_text(encoding="utf-8"))
-    if check and data.get("statusLine") != ours:
+    if check and not shows_map(data.get("statusLine"), command, hub):
         raise ValueError(f"the owner's own statusLine is in {settings}, and it stays. To show the small kit map too, "
                          f"add this command to it: {command.replace(' --status-line', '')}" if "statusLine" in data else
                          f"missing statusLine in {settings}. Run new_hub.py with --repo to add it")
@@ -541,20 +549,19 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
         if not dry:
             command(*create)
 
-    def prepare_parent(path):
-        if not path.parent.resolve().is_relative_to(hub):
-            raise ValueError(f"{path.parent} points outside the hub")
-        if not dry:
-            path.parent.mkdir(parents=True, exist_ok=True)
-
     def write_missing(path, content):
         if os.path.lexists(path):
             if not path.is_file():
                 raise ValueError(f"expected a file at {path}")
             return
-        prepare_parent(path)
-        print(f"create {path}")
+        if not path.parent.resolve().is_relative_to(hub):
+            raise ValueError(f"{path.parent} points outside the hub")
+        print(f"link {path} -> {content}" if isinstance(content, Path) else f"create {path}")
         if not dry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, Path) and not dry:
+            path.symlink_to(content)
+        elif not dry:
             with path.open("x", encoding="utf-8") as out:
                 out.write(content)
 
@@ -574,11 +581,6 @@ def install(hub, repo, kit_owner, adopt, dry, required_check, create_repo=False,
                 state = "differs from" if problem else "matches"
                 # /new-project hides this command's stdout.
                 print(f"keep {path}: it {state} the kit's version", file=sys.stderr)
-            elif isinstance(wanted, Path):
-                prepare_parent(path)
-                print(f"link {path} -> {wanted}")
-                if not dry:
-                    path.symlink_to(wanted)
             else:
                 write_missing(path, wanted)
 

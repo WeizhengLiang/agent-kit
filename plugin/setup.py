@@ -313,10 +313,9 @@ def hub_item(answers, new_hub):
         if not (hub / "hub.toml").is_file():
             return f"missing {hub / 'hub.toml'}"
         done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
-        if done.returncode == 0:
-            return None
-        lines = [line for line in done.stdout.splitlines() if not line.startswith(("OK ", "WARN ", "SKIP "))]
-        return "\n".join(lines) or done.stderr.strip() or f"exit {done.returncode}"
+        # The check only warns of a missing hook or map, but every project gets both.
+        lines = re.findall(r"(?m)^(?!OK |SKIP |WARN (?!open items|small kit map)).+", done.stdout)
+        return "\n".join(lines) or (done.stderr.strip() or f"exit {done.returncode}" if done.returncode else None)
 
     def create():
         install = [*worker, "--repo", repo]

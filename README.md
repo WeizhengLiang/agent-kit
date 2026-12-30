@@ -12,7 +12,7 @@ In Claude Code, run:
 
 Setup keeps the kit in `~/.agent-kit/agent-kit`. It asks where hubs go, which engines build and which repository is your first project. Then it shows a checklist and does each step that needs no person. For each login, it gives you the command to run in your own terminal and checks the result. Run `/agent-kit:setup` again at any time to repair a missing item.
 
-To update the kit and every project, run `/kit-update` in any project's Claude session. It says what changed and which Claude sessions need a restart. While kit work runs, it changes nothing and says to try again later. Your own text, notes, settings and status line stay as they are. When a newer kit is ready, the last row of the small kit map says `Kit update ready: /kit-update`.
+To update the kit and every project, run `/kit-update` in any project's Claude session. It says what changed and which Claude sessions need a restart. While kit work runs, it changes nothing and says to try again later. Your own text, notes, settings and status line stay as they are. If your own status line does not show the small kit map, the update gives you the command to add. When a newer kit is ready, the last row of the small kit map says `Kit update ready: /kit-update`.
 
 A later run of `/agent-kit:setup` starts the same update first. The kit owner's daily job starts it too, so on that machine nobody has to.
 

@@ -602,9 +602,36 @@ def own_skill(hub):
     (hub / ".claude/skills/kit-map").mkdir()
 
 
+def own_status_line(hub, command="date"):
+    settings = hub / ".claude/settings.json"
+    settings.write_text(json.dumps(json.loads(settings.read_text()) | {
+        "statusLine": {"type": "command", "command": command}}))
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_setup_waits_until_the_users_own_status_line_shows_the_map(tmp_path, registered):
+    """Without a list of the projects, as after the user deleted the kit, setup runs no update before its checklist."""
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    own_status_line(hub)
+    if not registered:
+        (home / ".agent-kit/hubs.toml").unlink()
+    done = setup()
+    assert done.returncode == 1 and "Setup is complete" not in done.stdout
+    assert ("Projects:" in done.stdout) == registered
+    step, command = next_step(done).split("add this command to it: ")
+    assert step.startswith(f"fix first project hub {hub} (team/product, private):\n  WARN small kit map ")
+    assert json.loads((hub / ".claude/settings.json").read_text())["statusLine"]["command"] == "date"
+    own_status_line(hub, f"date; {command}")
+    done = setup()
+    assert done.returncode == 0 and done.stdout.splitlines()[-1].startswith("Setup is complete.")
+    assert json.loads((hub / ".claude/settings.json").read_text())["statusLine"]["command"] == f"date; {command}"
+
+
 @pytest.mark.parametrize(("spoil", "line"), [
     (own_skill, "skill kit-map: expected a symlink to "),
     (lambda hub: (hub / ".claude/settings.json").write_text('{"hooks": 3}'), "invalid hooks in "),
+    (lambda hub: own_status_line(hub), "small kit map in Claude sessions: the owner's own statusLine is in "),
     (shutil.rmtree, "its folder is gone. If you deleted the project, remove its path from ")])
 def test_setup_is_not_complete_while_any_project_misses_a_part(tmp_path, spoil, line):
     home, setup = finished(tmp_path)
