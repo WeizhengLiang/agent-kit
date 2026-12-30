@@ -614,6 +614,11 @@ def test_only_a_file_that_github_runs_counts_as_a_test_run(offline, capsys, name
 JOBS = "jobs:\n  ci:\n    steps: []\n"
 
 
+def reports_ci(workflow):
+    from new_hub import check_names
+    return any(re.fullmatch(pattern, "ci") for pattern in check_names(workflow))
+
+
 @pytest.mark.parametrize("trigger", [
     pytest.param("on:\n  push:\n    branches: [main]\n", id="main"),
     pytest.param("on:\n  push:\n    branches:\n    - main\n    - 'release/*'\n", id="list-of-branches"),
@@ -628,10 +633,9 @@ JOBS = "jobs:\n  ci:\n    steps: []\n"
     pytest.param("on:\n  - schedule\n  - pull_request_review\n", id="list-of-other-events"),
     pytest.param("on:\n  workflow_dispatch:\n    inputs:\n      push:\n      pull_request:\n", id="names-of-inputs"),
     pytest.param("", id="no-event")])
-def test_a_workflow_that_never_runs_for_a_pull_request_is_no_test_run(offline, capsys, trigger):
+def test_a_workflow_that_never_runs_for_a_pull_request_is_no_test_run(trigger):
     """GitHub reports no check for a pull request then, so autopilot would wait for it without an end."""
-    assert failures_of_check(offline, capsys, workflow={
-        "ci.yml": trigger + JOBS, "lint.yml": "jobs:\n  lint:\non: [push, pull_request]\n"}) == NO_TEST_RUN
+    assert not reports_ci(trigger + JOBS) and not reports_ci(JOBS + trigger)
 
 
 @pytest.mark.parametrize("trigger", [
@@ -649,11 +653,15 @@ def test_a_workflow_that_never_runs_for_a_pull_request_is_no_test_run(offline, c
     pytest.param("on:\n  push:\n    paths: ['src/**']\n", id="push-with-paths"),
     pytest.param("on:\n  push:\n    branches: ['**']\n    tags: [v1]\n", id="every-branch"),
     pytest.param("on:\n  push:\n    branches-ignore: [main]\n", id="every-branch-but-main")])
-@pytest.mark.parametrize("last", [False, True], ids=["before-the-jobs", "after-the-jobs"])
-def test_a_workflow_that_runs_for_a_pull_request_is_a_test_run(offline, capsys, trigger, last):
+def test_a_workflow_that_runs_for_a_pull_request_is_a_test_run(trigger):
+    assert reports_ci(trigger + JOBS) and reports_ci(JOBS + trigger)
+
+
+@pytest.mark.parametrize(("on_main", "on_each", "expected"), [("ci", "lint", NO_TEST_RUN), ("lint", "ci", ([], []))])
+def test_the_events_of_one_workflow_do_not_count_for_another(offline, capsys, on_main, on_each, expected):
     assert failures_of_check(offline, capsys, workflow={
-        "a.yml": "on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n",
-        "ci.yml": JOBS + trigger if last else trigger + JOBS}) == ([], [])
+        "a.yml": f"on:\n  push:\n    branches: [main]\njobs:\n  {on_main}:\n",
+        "b.yml": f"jobs:\n  {on_each}:\non: [push, pull_request]\n"}) == expected
 
 
 def test_the_report_of_a_hub_check_keeps_the_reads_that_github_did_not_answer(offline, capsys):

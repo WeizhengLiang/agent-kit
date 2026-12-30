@@ -130,6 +130,17 @@ def test_setup_command_handles_every_next_step():
     assert "Next: answer yes or no:" in script and "`Next: answer yes or no: ...`" in text
 
 
+@pytest.fixture
+def tmp_path(tmp_path_factory):
+    """The same empty folder for each test here. The files of a setup hold absolute paths, so once() can copy them only
+    to the path where setup made them."""
+    path = tmp_path_factory.getbasetemp() / "scratch"
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir()
+    return path
+
+
 def make_scratch(tmp_path, missing=(), **overrides):
     """A scratch home, offline gh, claude and codex, and a kit remote built from this checkout.
 
@@ -309,19 +320,35 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     assert changes(calls(tmp_path)[count:]) == []
 
 
+def once(tmp_path, name, steps):
+    """A scratch home after the steps. Only the first test that needs them runs them, and the others get a copy of the
+    result: each run of setup takes about a second, and CI has 10 minutes for all tests."""
+    home, setup = make_scratch(tmp_path)
+    saved = tmp_path.with_name(name)
+    if saved.exists():
+        shutil.rmtree(tmp_path)
+        shutil.copytree(saved, tmp_path, symlinks=True)
+    else:
+        steps(home, setup)
+        shutil.copytree(tmp_path, saved, symlinks=True)
+    return home, setup
+
+
 def finished(tmp_path, engines="claude", visibility="private"):
     """A finished setup for team/product, with each login done as the person would."""
-    home, setup = make_scratch(tmp_path)
-    gh_login(tmp_path)
-    setup("--hubs", str(tmp_path / "dev"), "--engines", engines, "--repo", "team/product", "--visibility", visibility)
-    (home / ".claude-workers/fake-login").touch()
-    if "codex" in engines:
-        setup()
-        (home / ".codex-workers/auth.json").touch()
-    assert next_step(setup()).startswith("answer yes or no: ")
-    done = say_yes(setup, visibility)
-    assert done.returncode == 0, done.stdout + done.stderr
-    return home, setup
+    def steps(home, setup):
+        gh_login(tmp_path)
+        setup("--hubs", str(tmp_path / "dev"), "--engines", engines, "--repo", "team/product",
+              "--visibility", visibility)
+        (home / ".claude-workers/fake-login").touch()
+        if "codex" in engines:
+            setup()
+            (home / ".codex-workers/auth.json").touch()
+        assert next_step(setup()).startswith("answer yes or no: ")
+        done = say_yes(setup, visibility)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    return once(tmp_path, f"finished {engines} {visibility}", steps)
 
 
 def test_rerun_repairs_a_worker_home_that_is_no_longer_ready(tmp_path):
@@ -549,11 +576,13 @@ def test_steps_for_an_existing_public_repo_keep_its_ci_on_github_hosted_runners(
 
 def ready_for_the_project(tmp_path, visibility="private", repo="team/product", **github):
     """A setup with every login done and every question answered, so the next run comes to the first project."""
-    home, setup = make_scratch(tmp_path)
-    gh_login(tmp_path)
+    def steps(home, setup):
+        gh_login(tmp_path)
+        setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", repo, "--visibility", visibility)
+        (home / ".claude-workers/fake-login").touch()
+
+    home, setup = once(tmp_path, f"ready {repo.replace('/', ' ')} {visibility}", steps)
     gh_state(tmp_path, visibility=visibility, **github)
-    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", repo, "--visibility", visibility)
-    (home / ".claude-workers/fake-login").touch()
     return home, setup
 
 
