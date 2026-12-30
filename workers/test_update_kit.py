@@ -456,9 +456,11 @@ def python(script, *args):
     (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True),
     (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True),
     (lambda kit, hub: python(kit / "workers/review_eval.py", "--repo", hub / "site", "--reviewer", "claude"), True),
+    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", hub / "site-wt/logs", "list"), True),
     (lambda kit, hub: python(kit / "workers/new_hub.py", "--hub", hub, "--repo", "team/site", "--adopt"), True),
     (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py", "--hub", hub), True),
     (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
+    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", "site-wt/logs", "list"), False),
     (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py"), False),
 ])
 def test_running_work_of_any_project_changes_nothing(machine, work, named):
@@ -495,6 +497,29 @@ def test_work_on_what_the_projects_share_changes_nothing(machine, script, option
     assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {named}. Try again later, when it "
                                     "has ended"])
     assert (files(hub, machine.kit), machine.head()) == before
+
+
+@pytest.mark.parametrize("folder", [".", "production", "../production", "=production"])
+def test_a_daily_job_with_a_relative_hub_is_named(machine, folder):
+    """ps does not show the folder that the job started in. Only the hub that owns the kit can run the job."""
+    hub, owner = machine.project("site"), machine.kit.parent
+    job = python(machine.kit / "workers/daily.py", "--hub" + folder if folder[0] == "=" else f"--hub {folder}")
+    machine.processes(job)
+    waiting = "The update changed nothing: kit work runs now in {}. Try again later, when it has ended"
+    assert machine.update() == (1, [waiting.format("a project that its command does not name")])  # there is no owner hub
+
+    git(machine.kit, "remote", "set-url", "origin", "https://github.com/team/agent-kit")
+    assert run(owner, "--kit-owner", "--adopt", "--repo", "team/agent-kit") == 0
+    git(machine.kit, "remote", "set-url", "origin", str(machine.remote))
+    change(hub, hooks=None)
+    machine.merge("Newer kit (#2)")
+    before = files(hub, owner), machine.head()
+    assert machine.update() == (1, [waiting.format(owner)])
+    machine.processes(job, python("cleanup_worktrees.py", "--hub", hub))
+    assert machine.update() == (1, [waiting.format(f"{owner}, {hub}")])
+    machine.processes(python("daily.py", "--hub", "/another/production"))  # the job of another kit
+    assert machine.update() == (1, [waiting.format("/another/production")])
+    assert (files(hub, owner), machine.head()) == before
 
 
 def test_an_update_does_not_wait_for_itself_or_for_what_started_it(machine):
@@ -629,7 +654,8 @@ def homes(monkeypatch, tmp_path):
         monkeypatch.setattr(module, "prepare", prepare)
     home(setup_claude_home, "claude")
     home(setup_codex_home, "codex")
-    monkeypatch.setattr(update_kit.subprocess, "run", lambda cmd, **kw: noted.append(" ".join(cmd)))
+    monkeypatch.setattr(update_kit.subprocess, "run", lambda cmd, **kw: noted.append(" ".join(cmd)) or (
+        subprocess.CompletedProcess(cmd, 0, "", "")))
     monkeypatch.setattr(update_kit, "needs_codex_home", lambda: True)
     return update_kit, noted, ready
 
@@ -661,6 +687,45 @@ def test_a_codex_home_without_the_kits_command_guard_is_prepared_again(homes, re
         install_guard(tmp_path, "# an older guard\n")
     update_kit.prepare_homes()
     assert noted == ["check claude", "check codex", "codex debug models", "prepare codex", "check codex"]
+
+
+@pytest.mark.parametrize(("script", "reason"), [
+    ("echo 'synthetic: login expired' >&2", "synthetic: login expired"),
+    ("echo 'synthetic: login expired'", "synthetic: login expired"), (":", "exit 7")])
+def test_the_update_shows_why_the_model_list_of_a_codex_home_that_is_not_ready_failed(machine, script, reason):
+    hub = machine.project("site")
+    codex, home = machine.folder / "codex", setup_codex_home.worker_home()
+    codex.rename(machine.folder / "ready-codex")
+    codex.write_text(f'#!/bin/sh\n[ "$1" = debug ] || exec "{machine.folder}/ready-codex" "$@"\n{script}\nexit 7\n')
+    codex.chmod(0o755)
+    for name in ("auth.json", "models_cache.json"):
+        (home / name).unlink()
+    status, lines = machine.update()
+    assert status == 3 and lines[1] == f"The update stopped at the worker homes: codex debug models failed: {reason}"
+    assert "models_cache.json is missing" in lines[2] and lines[3] == setup_codex_home.login_command(home)
+    assert lines[-2] == f"  {hub}: needs you: fix the worker homes first, then run the update again"
+
+
+@pytest.mark.parametrize(("status", "ready_after", "shown"), [(7, False, True), (7, True, False), (0, False, False)])
+def test_the_model_list_command_is_named_only_when_it_failed_and_the_home_is_not_ready(
+        homes, ready_worker_home, monkeypatch, status, ready_after, shown):  # noqa: F811
+    update_kit, _, ready = homes
+    ready.add("claude")
+    monkeypatch.setattr(update_kit.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, status, "", "synthetic: login expired\n"))
+
+    def prepare(stack):
+        if not ready_after:
+            raise subprocess.CalledProcessError(1, ["codex", "plugin"], "", "synthetic: no marketplace")
+        ready.add("codex")
+    monkeypatch.setattr(setup_codex_home, "prepare", prepare)
+    if ready_after:
+        update_kit.prepare_homes()
+        return
+    with pytest.raises((ValueError, subprocess.CalledProcessError)) as failure:
+        update_kit.prepare_homes()
+    found = getattr(failure.value, "stderr", None) or str(failure.value)  # as finish() shows it
+    assert found == "codex debug models failed: synthetic: login expired\n" * shown + "synthetic: no marketplace"
 
 
 # Item 3: what the pull changed

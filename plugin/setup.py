@@ -108,11 +108,12 @@ def attempt(step):
 
 
 def refresh_kit(url):
-    """Clone the kit once. Later, fast-forward it on main, or update it and every project when there is a project."""
+    """Clone the kit when it is missing. Then update it and every project, or without a project, fast-forward it."""
     if not (KIT / ".git").exists():
         KIT.parent.mkdir(parents=True, exist_ok=True)
         run("git", "clone", "--quiet", url, str(KIT))
-        return None
+        if not (KIT.parent / "hubs.toml").is_file():
+            return None
     origin = run("git", "remote", "get-url", "origin", cwd=KIT).strip()
     if origin != url:
         return f"{KIT} has origin {origin}, expected {url}"
@@ -394,6 +395,8 @@ def hub_item(answers, agreed, new_hub):
         """Set up the project, or return the Question that the user must answer first."""
         exists = confirm() is not None
         if registered:  # The installer also writes the guide and the notes. A registered project has its own.
+            if Path(kit := new_hub.read_hub(hub / "hub.toml")["kit"]).resolve() != new_hub.KIT:
+                raise ValueError(f"{hub / 'hub.toml'} names another kit, {kit}. Setup changes nothing in that project")
             run("gh", "repo", "clone", repo, str(hub / hub.name))
             return None
         install, steps = [*worker, "--repo", repo], []
@@ -458,7 +461,8 @@ def main(argv=None):
         stack = setup_codex_home.load_stack()
         items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
                  *step_items(answers, agreed, new_hub, setup_claude_home, setup_codex_home),
-                 *[Item("update of every project", lambda: "do what the update above says")]
+                 *[Item("update of every project", fix=partial(refresh_kit, args.kit_url), check=lambda: (
+                     None if os.environ.get(UPDATED) == "0" else "do what the update above says"))]
                  * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
@@ -470,6 +474,7 @@ def main(argv=None):
         problem = attempt(item.check)
         if problem and item.fix and blocker is None:
             problem = attempt(item.fix) or attempt(item.check)
+            os.environ.pop(UPDATED, None)  # a repair can complete a project, so the last item's fix updates again
         if problem and item.blocks and blocker is None:
             blocker = item
         problems[item.label] = problem

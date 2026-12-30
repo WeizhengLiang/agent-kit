@@ -674,6 +674,31 @@ def test_the_daily_job_updates_the_kit_and_every_project_with_the_one_script(
     assert failures == ([f"- {failure}", *skipped] if failure else ["None."])
 
 
+def test_an_update_that_cannot_start_does_not_stop_the_backup_and_the_report(runner_hubs, monkeypatch, backup):
+    import daily
+    owner, project = runner_hubs
+    fill(project, "notes/plan.md")
+    fake_commands(monkeypatch)
+    fake_run, names = subprocess.run, []
+
+    def run(cmd, **kw):
+        names.append(Path(cmd[1]).name)
+        if names[-1] == "update_kit.py":
+            raise FileNotFoundError(2, "No such file or directory", "/synthetic/python3")
+        return fake_run(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(owner)
+    assert daily.main(["--hub", str(owner)]) == 1
+    assert (backup / "current/product hub/notes/plan.md").exists()
+    report = (owner / "notes" / f"daily-{TODAY}.md").read_text()
+    section, failures = (report.split(f"\n## {title}\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
+                         for title in ("Kit update", "Check failures"))
+    assert section == ["None."] and failures == [
+        "- update_kit.py: [Errno 2] No such file or directory: '/synthetic/python3'",
+        "- Skipped kit autopilot because the kit or registry could not be refreshed."]
+    assert "autopilot.py" not in names and {"cleanup_worktrees.py", "kit_map.py"} <= {*names}  # the rest still runs
+
+
 def test_the_daily_job_of_an_unmerged_kit_branch_starts_no_update(runner_hubs, monkeypatch):
     import daily
     owner, _ = runner_hubs

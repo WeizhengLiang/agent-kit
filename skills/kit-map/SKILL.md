@@ -27,3 +27,4 @@ The status line of a hub's Claude session always shows a small map. Code draws i
 - `For you` counts the open choices and topics, and the open issues and PRs with `needs-owner`.
 - `Problems` names a failed required check on `main`, each `needs-owner`, and each step that last ran more than 30 days ago (`idle`). A merge step that failed or still waits also counts as a run.
 - A `?` means that the numbers from GitHub are not there yet. `GitHub at <time>` means that they are older than one hour.
+- `Kit update ready: /kit-update` is the last row when GitHub has a newer kit than the kit checkout on this machine. The user types `/kit-update` to update the kit and every project. The row goes away after the update.
