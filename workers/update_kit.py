@@ -14,7 +14,7 @@ from pathlib import Path
 
 from kit_map import kit_processes
 from new_hub import (ERRORS, KIT, check_hub, command, detail, link_skills, needs_codex_home, open_items_hook,
-                     permission_rules, read_hub, registered_hubs, registry_lock, status_line)
+                     permission_rules, read_hub, registered_hubs, registry_lock, status_line, uses_codex)
 import setup_claude_home
 import setup_codex_home
 
@@ -27,13 +27,14 @@ def working(hubs):
     while own := next((row for row in scripts if row[0] == pid and row[2] in ("update_kit", "daily")), None):
         pid = scripts.pop(scripts.index(own))[1]  # this update waits neither for itself nor for the job that started it
     work = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)])
-    found = ["every project (another update)"] * any(script == "update_kit" for _, _, script, _ in scripts)
+    found = [f"every project ({shared})" for name, shared in (("update_kit", "another update"), (
+        "_home", "the setup of a worker home")) if any(script.endswith(name) for _, _, script, _ in scripts)]
     for hub in dict.fromkeys([*hubs, *map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))]):
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
             names += read_hub(hub / "hub.toml")["repos"]
         found += [str(hub)] * bool(re.search(rf"(?i)(?<![\w./-])({'|'.join(map(re.escape, names))})(?![\w.-])", work))
-    return found or ["a project that its command does not name"] * bool(work)
+    return found or ["a project that its command does not name"] * bool(scripts or worktrees)
 
 
 def prepare_homes():
@@ -55,9 +56,7 @@ def add_parts(hub, hubs, claude, codex):
         raise ValueError(f"its hub.toml names another kit, {kit}")
     settings = hub / ".claude/settings.json"
     claude += [hub] * link_skills(hub, ".claude/skills")
-    # The first links for Codex come with its command rules, which only the user adds.
-    if any((hub / name).exists() for name in (".agents/skills", ".codex/rules/agent-kit.rules")):
-        codex += [hub] * link_skills(hub, ".agents/skills")
+    codex += [hub] * (uses_codex(hub) and link_skills(hub, ".agents/skills"))  # only the user adds the first ones
     for part, *options in ((permission_rules, KIT, hubs), (open_items_hook,), (status_line,)):
         before = settings.read_bytes() if settings.is_file() else None
         part(hub, *options)
@@ -86,12 +85,11 @@ def finish(old):
             needs[hub] = f"its folder is gone. If you deleted the project, remove its path from {KIT.parent / 'hubs.toml'}"
         elif not step:
             with redirect_stdout(io.StringIO()) as out:
-                check_hub(hub, create_labels=False)
-            fails, maps, rules = (re.findall(f"(?m)^{kind}.*", out.getvalue()) for kind in (
-                "FAIL (?!hub registry:)", "WARN small kit map", "WARN Codex"))
-            # The first problem counts, or else the missing map. A missing folder of another project has its own line.
-            needs |= {hub: line[5:] for line in (fails + maps)[:1]}
-            choices += [f"  {hub}: {line[5:]}" for line in maps * bool(fails) + rules]
+                check_hub(hub, create_labels=False, codex_skills=uses_codex(hub))
+            fails, parts, rules = (re.findall(f"(?m)^{kind}.*", out.getvalue()) for kind in (
+                "FAIL (?!hub registry:|skill )", "(?:FAIL skill|WARN small kit map)", "WARN Codex"))
+            needs |= {hub: line[5:] for line in (fails + parts)[:1]}  # another project's missing folder has its own line
+            choices += [f"  {hub}: {line[5:]}" for line in parts[not fails:] + rules]
         done = "updated" if hub in claude + codex else "already up to date"
         print(f"  {hub}: {f'needs you: {needs[hub]}' if hub in needs else done}")
     if git("diff", "--name-only", old, "HEAD", "--", "skills"):  # a session keeps the skills that it started with

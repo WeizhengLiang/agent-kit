@@ -489,7 +489,8 @@ def test_now_names_the_pr_that_the_merge_tool_works_on(kit, tools, product):
 @pytest.mark.parametrize(("script", "options"), [
     ("review_eval", lambda hub: ("--repo", hub / "site", "--case", "90")),
     ("new_hub", lambda hub: ("--hub", hub, "--repo", "octo/site")), ("cleanup_worktrees", lambda hub: ("--hub", hub)),
-    ("update_kit", lambda hub: ()), ("daily", lambda hub: ("--hub", hub))])
+    ("update_kit", lambda hub: ()), ("daily", lambda hub: ("--hub", hub)), ("setup_claude_home", lambda hub: ()),
+    ("setup_codex_home", lambda hub: ())])
 def test_other_kit_work_is_no_step_of_the_loop(kit, tools, product, script, options):
     """update_kit.py waits for it. It works on no item of the project, so the map stays as it is."""
     before = run_map(kit, cwd=product).stdout

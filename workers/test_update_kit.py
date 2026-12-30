@@ -245,14 +245,58 @@ def test_the_command_for_the_users_own_codex_items_keeps_each_of_them(machine):
         (skill / "SKILL.md").write_text(f"my skill {number}")
         (hub / "AGENTS.md").unlink()
         (hub / "AGENTS.md").write_text(f"my guide {number}")
-        line, = decided(machine.update()[1])
-        assert "different: AGENTS.md, .agents/skills/kit-map. " in line
+        status, lines = machine.update()
+        line, = decided(lines)
+        assert status == 3 and "different: AGENTS.md. " in line  # the skill is no choice, so it has the project's line
         adopt, move = commands(line)
-        subprocess.run(["sh", "-c", f"{move} && {adopt}"], check=True, capture_output=True)
+        for command in (own_item_command(lines[2]), f"{move} && {adopt}"):
+            subprocess.run(["sh", "-c", command], check=True, capture_output=True)
         assert skill.samefile(machine.kit / "skills/kit-map") and (hub / "AGENTS.md").samefile(hub / "CLAUDE.md")
-        assert decided(machine.update()[1]) == []
+        status, lines = machine.update()
+        assert status == 0 and decided(lines) == []
     for name, kept in (("AGENTS.md", "my guide"), ("kit-map/SKILL.md", "my skill")):
         assert sorted(path.read_text() for path in hub.glob(f"replaced-*/{name}")) == [f"{kept} 1", f"{kept} 2"]
+
+
+def own_item_command(line):
+    return line.split(". To replace your own item, first run: ")[1]
+
+
+def own_skill(hub, folder):
+    """The user's own skill in the place of a kit skill."""
+    skill = hub / folder / "kit-map"
+    skill.unlink()
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("mine")
+    return skill
+
+
+@pytest.mark.parametrize("rules", ["kit", "own", "none"])
+def test_an_own_skill_in_the_place_of_a_codex_skill_needs_the_user(machine, rules):
+    """Where Codex is used, its skill links need no decision, so one that is missing is no choice. The command rules
+    stay one, and the command for the skill does not touch them."""
+    hub = machine.project("site")
+    skill = own_skill(hub, ".agents/skills")
+    if rules == "own":
+        (hub / CODEX_RULES).write_text("mine")
+    elif rules == "none":
+        shutil.rmtree(hub / ".codex")
+    before = files(hub)
+    status, lines = machine.update()
+    assert status == 3 and files(hub) == before
+    assert lines[2].startswith(f"  {hub}: needs you: skill kit-map for Codex: expected a symlink to "
+                               f"{machine.kit / 'skills/kit-map'}. To replace your own item, first run: ")
+    assert "--adopt" not in lines[2] and lines[-1] == "Nothing to do"
+    choices = {"kit": [], "own": [f"different: {CODEX_RULES}. "], "none": [f"missing: {CODEX_RULES}. "]}[rules]
+    assert len(decided(lines)) == len(choices) and all(map(str.__contains__, decided(lines), choices))
+
+    subprocess.run(["sh", "-c", own_item_command(lines[2])], check=True, capture_output=True)
+    status, lines = machine.update()
+    assert status == 0 and lines[2] == f"  {hub}: updated" and skill.samefile(machine.kit / "skills/kit-map")
+    assert len(decided(lines)) == len(choices)
+    assert (hub / CODEX_RULES).read_text() == "mine" if rules == "own" else (hub / CODEX_RULES).exists() == (rules == "kit")
+    kept, = hub.glob("replaced-*/kit-map/SKILL.md")
+    assert kept.read_text() == "mine"
 
 
 @pytest.mark.parametrize("lost", [".agents", ".agents/skills"])
@@ -295,15 +339,19 @@ def test_a_users_own_status_line_needs_the_user_until_it_shows_the_map(machine):
     assert (status, lines[2:]) == (0, [f"  {hub}: already up to date", "Nothing to do"]) and files(hub) == before
 
 
-def test_a_missing_map_is_still_named_beside_another_problem(machine):
-    """A project has one line for the one thing to do. The map then stands with what only the user can decide."""
+def test_each_missing_part_is_still_named_beside_another_problem(machine):
+    """A project has one line for the one thing to do. The parts then stand with what only the user can decide."""
     hub = machine.project("site")
     change(hub, statusLine={"type": "command", "command": "date"})
+    own_skill(hub, ".claude/skills")
+    own_skill(hub, ".agents/skills")
     repo_state(hub, protection=None)
     status, lines = machine.update()
     assert status == 3 and lines[2].startswith(f"  {hub}: needs you: team/site main protection ")
-    line, = decided(lines)
-    assert line.startswith(f"  {hub}: small kit map ") and line.endswith(map_command(machine, hub))
+    status_line, claude, codex = decided(lines)
+    assert status_line.startswith(f"  {hub}: small kit map ") and status_line.endswith(map_command(machine, hub))
+    assert claude.startswith(f"  {hub}: skill kit-map: ") and " mv .claude/skills/kit-map " in claude
+    assert codex.startswith(f"  {hub}: skill kit-map for Codex: ") and " mv .agents/skills/kit-map " in codex
 
 
 @pytest.mark.parametrize(("content", "problem"), [("{", "Expecting property name"), ('{"hooks": 3}', "invalid hooks"),
@@ -411,6 +459,7 @@ def python(script, *args):
     (lambda kit, hub: python(kit / "workers/new_hub.py", "--hub", hub, "--repo", "team/site", "--adopt"), True),
     (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py", "--hub", hub), True),
     (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
+    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py"), False),
 ])
 def test_running_work_of_any_project_changes_nothing(machine, work, named):
     other, hub = machine.project("other"), machine.project("site")
@@ -431,9 +480,13 @@ def test_running_work_of_any_project_changes_nothing(machine, work, named):
     ("update_kit", (), "every project (another update)"),
     ("update_kit", ("--kit", "/synthetic/agent-kit"), "every project (another update)"),
     ("update_kit", ("--pulled-from", "3dc89ac"), "every project (another update)"),
+    ("setup_claude_home", (), "every project (the setup of a worker home)"),
+    ("setup_codex_home", (), "every project (the setup of a worker home)"),
+    ("setup_codex_home", ("--stack", "/synthetic/stack.toml"), "every project (the setup of a worker home)"),
     ("daily", ("--hub", "/synthetic/production"), "/synthetic/production")])
-def test_another_update_or_daily_job_changes_nothing(machine, script, options, named):
-    """An update prepares the homes before it takes the registry's lock, and a daily job works between its scripts."""
+def test_work_on_what_the_projects_share_changes_nothing(machine, script, options, named):
+    """An update prepares the homes before it takes the registry's lock, and a daily job works between its scripts. The
+    setup of a worker home has no lock, and its command needs no option."""
     hub = machine.project("site")
     change(hub, hooks=None)
     machine.merge("Newer kit (#2)")
@@ -655,6 +708,35 @@ def test_at_most_ten_titles_are_shown(machine, count, more):
 
 
 # Items 5 and 10: how a user starts it
+
+
+@pytest.mark.parametrize("head", ["pr-7", "a detached HEAD"])
+def test_the_skill_runs_no_code_of_a_checkout_that_is_not_on_main(machine, head):
+    """The checkout can hold a PR's code, which must not run with the user's credentials. update_kit.py imports other
+    scripts before it can look at the branch, so the skill's command looks first."""
+    text = (SOURCE / "skills/kit-update/SKILL.md").read_text(encoding="utf-8")
+    command, ran = re.search(r"(?s)```sh\n(.*?)```", text)[1], machine.folder / "ran"
+    hub = machine.project("site")
+    change(hub, hooks=None)
+
+    def start():
+        done = subprocess.run(["sh", "-c", command], cwd=hub, env=os.environ | {"kit": str(machine.kit)},
+                              capture_output=True, text=True)
+        assert done.stderr == ""
+        return done.returncode, done.stdout.splitlines()
+
+    git(machine.kit, "switch", "-q", *(["--detach"] if head != "pr-7" else ["-c", head]))
+    for name in ("kit_map", "update_kit"):
+        script = machine.kit / f"workers/{name}.py"
+        script.write_text(f"open({str(ran)!r}, 'w').close()\n{script.read_text()}")
+    git(machine.kit, "commit", "-qam", "The code of a PR")
+    before = files(hub, machine.kit), machine.head()
+    assert start() == (1, [f"The update changed nothing: {machine.kit} is on {head}, expected main"])
+    assert not ran.exists() and (files(hub, machine.kit), machine.head()) == before
+
+    git(machine.kit, "switch", "-q", "main")
+    status, lines = start()
+    assert status == 0 and lines[2] == f"  {hub}: updated" and not ran.exists()
 
 
 def test_each_guide_gives_the_one_way_to_update():

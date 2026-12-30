@@ -597,9 +597,9 @@ def test_the_first_setup_runs_no_update(tmp_path):
     assert (tmp_path / "dev/product/.claude/skills/fresh").is_symlink()  # until then, setup itself pulls the kit
 
 
-def own_skill(hub):
-    (hub / ".claude/skills/kit-map").unlink()
-    (hub / ".claude/skills/kit-map").mkdir()
+def own_skill(hub, folder=".claude/skills"):
+    (hub / folder / "kit-map").unlink()
+    (hub / folder / "kit-map").mkdir()
 
 
 def own_status_line(hub, command="date"):
@@ -628,8 +628,66 @@ def test_setup_waits_until_the_users_own_status_line_shows_the_map(tmp_path, reg
     assert json.loads((hub / ".claude/settings.json").read_text())["statusLine"]["command"] == f"date; {command}"
 
 
+def own_text(hub):
+    """The user's own changes to what the installer wrote: the list of repositories, and no handoff note."""
+    guide = hub / "CLAUDE.md"
+    text = guide.read_text().replace("Repositories: `team/product`", "Repositories: `team/mine`")
+    assert "`team/mine`" in text
+    guide.write_text(text)
+    (hub / "notes/coordinator-resume.md").unlink()
+
+
+@pytest.mark.parametrize("problem", ["status line", "protection", "guide"])
+def test_setup_only_reports_a_problem_of_a_registered_project(tmp_path, problem):
+    """The installer would write the user's guide and notes again, and the update has added what needs no decision."""
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    own_text(hub)
+    if problem == "status line":
+        own_status_line(hub)
+    elif problem == "guide":
+        (hub / "CLAUDE.md").unlink()
+    else:
+        gh_state(tmp_path, protection=None)
+    before, count = snapshot(hub), len(calls(tmp_path))
+    done = setup()
+    assert done.returncode == 1 and next_step(done).startswith(f"fix first project hub {hub} (team/product, private):\n  ")
+    assert {"status line": "add this command to it: ", "protection": "main protection",
+            "guide": "CLAUDE.md. Run new_hub.py with --repo to add it"}[problem] in next_step(done)
+    assert snapshot(hub) == before and changes(calls(tmp_path)[count:]) == []
+
+
+def test_setup_clones_a_missing_checkout_of_a_registered_project_and_keeps_the_users_text(tmp_path):
+    home, setup = finished(tmp_path)
+    hub = tmp_path / "dev/product"
+    own_text(hub)
+    shutil.rmtree(hub / "product")
+    before = snapshot(hub)
+    done = setup()  # the update before the checklist said that the checkout is missing
+    assert f"  {hub}: needs you: team/product clone: missing clone " in done.stdout and (hub / "product/.git").is_dir()
+    assert setup().returncode == 0
+    assert {path: found for path, found in snapshot(hub).items() if hub / "product" not in (path, *path.parents)} == before
+
+
+def test_setup_is_not_complete_without_a_codex_skill_of_a_project_that_was_not_registered(tmp_path):
+    """No update ran before the checklist. A project that Codex does not use can stay without the Codex items."""
+    home, setup = finished(tmp_path)
+    hub, registry = tmp_path / "dev/product", home / ".agent-kit/hubs.toml"
+    own_skill(hub, ".agents/skills")
+    registry.unlink()
+    for _ in range(2):  # the first run registers the project, so the second one starts with an update
+        done = setup()
+        assert done.returncode == 1 and "Setup is complete" not in done.stdout
+        assert ".agents/skills/kit-map" in next_step(done)
+    shutil.rmtree(hub / ".agents")
+    shutil.rmtree(hub / ".codex")
+    registry.unlink()
+    assert setup().returncode == 0
+
+
 @pytest.mark.parametrize(("spoil", "line"), [
     (own_skill, "skill kit-map: expected a symlink to "),
+    (lambda hub: own_skill(hub, ".agents/skills"), "skill kit-map for Codex: expected a symlink to "),
     (lambda hub: (hub / ".claude/settings.json").write_text('{"hooks": 3}'), "invalid hooks in "),
     (lambda hub: own_status_line(hub), "small kit map in Claude sessions: the owner's own statusLine is in "),
     (shutil.rmtree, "its folder is gone. If you deleted the project, remove its path from ")])

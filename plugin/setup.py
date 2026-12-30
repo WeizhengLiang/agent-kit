@@ -279,6 +279,7 @@ def hub_item(answers, new_hub):
     repo, want = answers["repo"], answers["visibility"]
     hub = Path(answers["hubs"]) / new_hub.repo_name(repo)
     worker = [sys.executable, str(KIT / "workers/new_hub.py"), "--hub", str(hub)]
+    registered = (KIT.parent / "hubs.toml").is_file() and hub.resolve() in new_hub.registered_hubs(KIT)
 
     def confirm():
         """Check the answers against the hub folder and GitHub. Return the repo's visibility, or None before
@@ -294,7 +295,7 @@ def hub_item(answers, new_hub):
                 raise ValueError(f"{hub} is the hub for {', '.join(repos)}, not {repo}. {elsewhere}")
         elif hub.is_dir() and any(hub.iterdir()):
             raise ValueError(f"{hub} holds other files. {elsewhere}")
-        elif (KIT.parent / "hubs.toml").is_file() and hub in new_hub.registered_hubs(KIT):
+        elif registered:
             raise ValueError(f"{hub} is gone. Restore it, or remove it from hubs.toml to create it again. {elsewhere}")
         try:
             actual = json.loads(run("gh", "api", f"repos/{repo}"))["visibility"]
@@ -313,17 +314,19 @@ def hub_item(answers, new_hub):
         if not (hub / "hub.toml").is_file():
             return f"missing {hub / 'hub.toml'}"
         done = subprocess.run([*worker, "--check"], capture_output=True, text=True)
-        # The check only warns of a missing hook or map, but every project gets both.
-        lines = re.findall(r"(?m)^(?!OK |SKIP |WARN (?!open items|small kit map)).+", done.stdout)
+        parts = "open items|small kit map" + r"|Codex.* \.agents/skills/" * new_hub.uses_codex(hub)  # each only warns
+        lines = re.findall(rf"(?m)^(?!OK |SKIP |WARN (?!{parts})).+", done.stdout)
         return "\n".join(lines) or (done.stderr.strip() or f"exit {done.returncode}" if done.returncode else None)
 
     def create():
         install = [*worker, "--repo", repo]
         if confirm() is None:
             install += ["--create-repo", "--public"] if want == "public" else ["--create-repo"]
-        run(*install)
+        # The installer also writes the guide and the notes. A registered project has its own, so it gets only a clone.
+        run(*["gh", "repo", "clone", repo, str(hub / hub.name)] if registered else install)
 
-    return Item(f"first project hub {hub} ({repo}, {want})", problem, fix=create)
+    return Item(f"first project hub {hub} ({repo}, {want})", problem,
+                fix=None if registered and (hub / hub.name).exists() else create)
 
 
 def show(label, problem):
