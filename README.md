@@ -80,25 +80,31 @@ At the end, you see `Setup is complete`, the folder of your project and the firs
 
    The coordinator first shows what autopilot will do. If it is right, say yes. Keep the Mac awake while autopilot runs.
 
-5. **Look at the result.** A small map at the bottom of the session shows which step runs now. The finished work appears on GitHub, in your repository under **Pull requests**, then **Closed**. A pull request (PR) is one proposed change with its tests and its review. To get the new files on your Mac, type:
+   - **Your session:** you may close the Claude session, because autopilot runs without it.
+   - **After the hours:** autopilot stops unfinished work, and a new start goes on from the last state on GitHub.
+   - **A newly approved issue:** start autopilot again only if it has ended, for example because it ran out of work.
+
+   A stopped worker can leave its folder and its Git branch on your Mac. Its issue cannot start again until both are gone. When the coordinator names such a folder, ask it to check for unfinished changes there. Removal deletes those changes, so say which ones to keep. Then tell the coordinator to remove both the folder and its branch.
+
+5. **Look at the result.** The status line is the area at the bottom of the session. The small map there shows which step runs now. The finished work appears on GitHub, in your repository under **Pull requests**, then **Closed**. A pull request (PR) is one proposed change with its tests and its review. To get the new files on your Mac, type:
 
    ```text
    Update my copy of the project and tell me how to try the result.
    ```
 
-6. **Go on.** Type `What is next?`. The small map counts what waits for your answer after `For you`.
+6. **Go on.** Type `What is next?`. The small map counts what waits for your answer after `For you`. For example, a pull request waits when two fix rounds, the repairs by a worker, were not enough. Then type `What waits for me?`. The coordinator names the reason and the next action, and you decide.
 
 ## Add a second project, and update the kit
 
 To add a project, type this in any Claude Code session. `OWNER` is your GitHub name, and `NAME` is the project:
 
 ```text
-/new-project OWNER/NAME --create-repo
+/new-project OWNER/NAME --create-repo --public
 ```
 
-This creates a private repository. Add `--public` for a public one. Leave out `--create-repo` for a repository that you have already. At the end, you see the folder in which to start `claude`.
+This creates a public repository, which everyone can read. For a private one, leave out `--public`. A private repository needs a paid GitHub plan. For a repository that you have already, leave out both options. At the end, you see the folder in which to start `claude`.
 
-To update the kit and every project, type `/kit-update` in the Claude session of any project. It says what changed and which sessions need a restart. Your own text, notes, settings and status line stay as they are. While workers run, it changes nothing and says to try again later. When a newer kit is ready, the small map says `Kit update ready: /kit-update`. A later run of `/agent-kit:setup` starts the same update first.
+To update the kit and every project, type `/kit-update` in the Claude session of any project. It says what changed, with one line for each project. The update worked when each of these lines says `updated` or `already up to date`. If a line says `needs you`, do what it asks, then type `/kit-update` again. The last line names the sessions to restart, or says `Nothing to do`. Your own text, notes, settings and status line stay as they are. While workers run, it changes nothing and says to try again later. When a newer kit is ready, the small map says `Kit update ready: /kit-update`. A later run of `/agent-kit:setup` starts the same update first.
 
 ## The kit's own words
 
@@ -106,7 +112,9 @@ The [dictionary](skills/coordinator/references/words.md) explains each word that
 
 ## How the kit works
 
-Each phase of a project is a GitHub milestone with its issues. Each issue goes through a loop of 7 steps. Autopilot runs Build to Merge for the issues that the owner approved.
+Each phase of a project is a GitHub milestone, a named group of issues. Each issue goes through a loop of 7 steps. Autopilot runs Build to Merge for the issues that the owner approved. The required check is the test run that a PR must pass before its merge.
+
+Only the kit owner, the person who maintains the kit itself, gets the daily report. In your projects, the loop ends with Merge.
 
 ```mermaid
 flowchart LR
@@ -117,10 +125,10 @@ flowchart LR
     Check -->|failed| Fix
     Fix --> Check
     Review -->|approved| Merge[Merge: a script merges the PR]
-    Merge --> Report[Report: the daily report]
+    Merge --> Report[Report: the daily report, only for the kit owner]
 ```
 
-In a fix round, a worker repairs what the review or the failed check found. A PR gets at most two fix rounds. After that, it waits for the owner.
+In a fix round, a worker repairs what the review or the failed check found. A PR gets at most two fix rounds. After that, it waits for you: type `What waits for me?`.
 
 Codex reviews the PRs when you chose it in setup. If you chose Claude alone, Claude reviews them.
 
@@ -129,7 +137,7 @@ In a hub, use these commands in Claude Code:
 - `/kit-map` shows the phases of the project, who made its last merged PRs, and the loop. For each step, it names the agent, the model, and the issue or PR that the step works on now. `/kit-map all` shows every project.
 - `/kit-help` lists every kit command with one line each.
 - `/kit-update` updates the kit and every project.
-- `/tidy-memory` audits the hub's memory and its handoff note. It asks before it changes them.
+- `/tidy-memory` audits the hub's memory and the note that tells the next session where the work stands. It asks before it changes them.
 
 The [coordinator guide](skills/coordinator/guide.md) describes the folders of a hub, more commands and the work with Codex as the coordinator.
 
