@@ -48,7 +48,7 @@ if __name__ == "__main__" and "--tail" in sys.argv:
                         os.killpg(proc.pid, signal.SIGKILL)  # the shell alone would leave its programs running
 
 import tomllib  # an old python3 lacks it
-from autopilot import DEFAULT_REVIEWER
+from autopilot import default_reviewer
 from autopilot_ci import failed
 from autopilot_github import approved, gh, refs, run, tags
 from issue_check import WORKER_COMMANDS
@@ -162,7 +162,7 @@ def steps(stack, autopilots):
         return chosen_worker(stack, engine) if engine else default
 
     def review(reviewer):
-        reviewer = reviewer or DEFAULT_REVIEWER
+        reviewer = reviewer or default_reviewer()
         model, effort = home_model(stack, ENGINES[reviewer].tool)
         return f"{reviewer} reviewer", with_effort(model or "home default", effort)
 
@@ -261,7 +261,7 @@ def running(repos, launches=True):
             if script == "autopilot" and (target.search(args) or pid in coordinators) and not re.search(
                     r"(?<!\S)--(?:dry-run|work-item)(?!\S)", args):
                 autopilots[repo] = {"engine": option(args, "engine"),
-                                    "reviewer": option(args, "reviewer") or DEFAULT_REVIEWER}
+                                    "reviewer": option(args, "reviewer") or default_reviewer()}
     return now, autopilots
 
 

@@ -1,8 +1,19 @@
 # agent-kit
 
-## New user
+Tell Claude what you want to build, and the kit turns it into tested and reviewed code on GitHub. You approve each piece of work, and then it runs without you.
 
-In Claude Code, run:
+## What you need
+
+- **A Mac.** The kit runs in your terminal.
+- **Claude Code and a Claude plan**, with a claude.ai login. An API key does not work.
+- **A GitHub account.** A free one is enough for public repositories. A private repository needs a paid GitHub plan.
+- **Optional: a ChatGPT plan for Codex.** Then Codex reviews what Claude writes.
+
+The kit starts workers. A worker is one AI run that does one piece of work and then ends. Workers use up the limits of your Claude and ChatGPT plans, so less is left for your own sessions.
+
+## Set up the kit
+
+Start `claude` in any folder. Type these three commands there, one after the other:
 
 ```text
 /plugin marketplace add WeizhengLiang/agent-kit
@@ -10,19 +21,92 @@ In Claude Code, run:
 /agent-kit:setup
 ```
 
-Setup keeps the kit in `~/.agent-kit/agent-kit`. It asks where hubs go, which engines build and which repository is your first project. Then it shows a checklist and does each step that needs no person. For each login, it gives you the command to run in your own terminal and checks the result. Run `/agent-kit:setup` again at any time to repair a missing item.
+Setup shows a checklist and does each step that it can do alone. It asks you these questions:
 
-To update the kit and every project, run `/kit-update` in any project's Claude session. It says what changed and which Claude sessions need a restart. While kit work runs, it changes nothing and says to try again later. Your own text, notes, settings and status line stay as they are. If your own status line does not show the small kit map, the update gives you the command to add. When a newer kit is ready, the last row of the small kit map says `Kit update ready: /kit-update`.
+| Question | Default answer |
+| --- | --- |
+| What is the folder for your projects? Each project gets its own folder there. | `~/dev` |
+| Which AI writes the code: Claude alone, or Claude with Codex as the reviewer? | Claude alone |
+| What is the GitHub repository of your first project? Name a new one, or one that you have. | `my-project` in your GitHub account |
+| Who can read the repository: everyone (public), or only people with access (private)? | public |
+| Shall setup create this repository? Setup asks this only for a new one. The question shows its name, and `public` or `private`. | none: setup waits for your yes |
+| Shall setup start with this repository? Setup asks this only for one that you have, when it misses parts on GitHub. The question lists the steps that you must do there. | none: setup waits for your yes |
 
-A later run of `/agent-kit:setup` starts the same update first. The kit owner's daily job starts it too, so on that machine nobody has to.
+You see at most one of the last two questions for a repository. If one that you have misses nothing on GitHub, setup starts with it and asks neither.
+
+Setup also gives you commands to run in your own terminal:
+
+- **A tool:** if one is missing or too old, setup says how to install it. A later version is fine, except for Codex. Workers need exactly the Codex version that setup names.
+- **A GitHub login:** the kit works on GitHub in your name.
+- **A second Claude login:** workers have their own settings folder, the worker home. Your own settings then do not change their work. Claude keeps one login for each settings folder. Use the same claude.ai account.
+- **A second Codex login**, only if you chose Codex: the reason is the same.
+
+At the end, you see `Setup is complete`, the folder of your project and the first sentence to type there. If setup stops earlier, its last lines say what to do. Then run `/agent-kit:setup` again. It keeps your answers.
+
+## Do your first piece of work
+
+1. **Open the project.** Setup shows this command with your folder. Run it in your terminal:
+
+   ```sh
+   cd ~/dev/my-project && claude
+   ```
+
+   This folder is the hub of your project. It holds the code, the notes and the settings. The Claude session in it is the coordinator: it plans with you and starts the workers.
+
+2. **Type the first sentence:**
+
+   ```text
+   Help me plan the first piece of work for this project.
+   ```
+
+   Say what you want in your own words, and answer the questions. The coordinator splits the project into phases. A phase is a part with a result that you can check. Then it shows you a draft issue, the description of one piece of work.
+
+3. **Approve the issue.** You are the owner, the person who decides. Read two parts of the draft:
+
+   - The **Done check** is the numbered list that says when the work is finished.
+   - The **Allowed paths** are the files that the worker may change.
+
+   Ask for changes until both are right. The `autopilot` label on an issue is your approval. Autopilot is the script that takes approved issues to finished work without you. Type:
+
+   ```text
+   I approve this issue. File it and add the autopilot label.
+   ```
+
+4. **Start autopilot:**
+
+   ```text
+   Start autopilot for 2 hours.
+   ```
+
+   The coordinator first shows what autopilot will do. If it is right, say yes. Keep the Mac awake while autopilot runs.
+
+5. **Look at the result.** A small map at the bottom of the session shows which step runs now. The finished work appears on GitHub, in your repository under **Pull requests**, then **Closed**. A pull request (PR) is one proposed change with its tests and its review. To get the new files on your Mac, type:
+
+   ```text
+   Update my copy of the project and tell me how to try the result.
+   ```
+
+6. **Go on.** Type `What is next?`. The small map counts what waits for your answer after `For you`.
+
+## Add a second project, and update the kit
+
+To add a project, type this in any Claude Code session. `OWNER` is your GitHub name, and `NAME` is the project:
+
+```text
+/new-project OWNER/NAME --create-repo
+```
+
+This creates a private repository. Add `--public` for a public one. Leave out `--create-repo` for a repository that you have already. At the end, you see the folder in which to start `claude`.
+
+To update the kit and every project, type `/kit-update` in the Claude session of any project. It says what changed and which sessions need a restart. Your own text, notes, settings and status line stay as they are. While workers run, it changes nothing and says to try again later. When a newer kit is ready, the small map says `Kit update ready: /kit-update`. A later run of `/agent-kit:setup` starts the same update first.
+
+## The kit's own words
+
+The [dictionary](skills/coordinator/references/words.md) explains each word that the kit uses in its own way, such as hub, owner and worker.
 
 ## How the kit works
 
-The [dictionary](skills/coordinator/references/words.md) explains the kit's own words, such as hub, owner and worker.
-
-A project has phases, which the owner agrees with the coordinator. Each phase is a GitHub milestone with its issues.
-
-Each issue goes through a loop of 7 steps. The autopilot runs Build to Merge for the issues that the owner approved.
+Each phase of a project is a GitHub milestone with its issues. Each issue goes through a loop of 7 steps. Autopilot runs Build to Merge for the issues that the owner approved.
 
 ```mermaid
 flowchart LR
@@ -36,33 +120,40 @@ flowchart LR
     Merge --> Report[Report: the daily report]
 ```
 
-A PR gets at most two fix rounds. After that, it waits for the owner.
+In a fix round, a worker repairs what the review or the failed check found. A PR gets at most two fix rounds. After that, it waits for the owner.
 
-The kit map shows a project's phases, who made its last merged PRs, and the loop. For each step of the loop, it names the agent, the model, and the issue or PR that the step works on now. From the kit checkout, map one hub with `--hub`, or every registered hub:
+Codex reviews the PRs when you chose it in setup. If you chose Claude alone, Claude reviews them.
+
+In a hub, use these commands in Claude Code:
+
+- `/kit-map` shows the phases of the project, who made its last merged PRs, and the loop. For each step, it names the agent, the model, and the issue or PR that the step works on now. `/kit-map all` shows every project.
+- `/kit-help` lists every kit command with one line each.
+- `/kit-update` updates the kit and every project.
+- `/tidy-memory` audits the hub's memory and its handoff note. It asks before it changes them.
+
+The [coordinator guide](skills/coordinator/guide.md) describes the folders of a hub, more commands and the work with Codex as the coordinator.
+
+## For the kit owner: other readers can skip this part
+
+The kit owner is the person who maintains the kit itself. The kit owner's machine has a kit-owner hub, and every hub there uses the kit checkout in it. The kit checkout is the one copy of the kit on a machine.
+
+Run the commands of this part in the kit checkout, unless the text names another folder.
+
+**Install `/new-project`.** Run `uv run python workers/new_hub.py --install-user-skills` once. Then use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` in any Claude Code session. If you omit `FOLDER`, the command uses the session's start folder when it is empty. If it contains files, the command uses a folder named `NAME` beside the kit-owner hub. Restart `claude` if you created the hub in the start folder. Otherwise, start `claude` in the new hub.
+
+**Prepare the worker homes.** Workers build with Claude Code by default, and with Codex when you add `--engine codex`. Each engine has its own worker home. Prepare both once with `uv run python workers/setup_claude_home.py` and `uv run python workers/setup_codex_home.py`. Each script prints a one-time login command. The [workers reference](skills/coordinator/references/workers.md) describes both engines.
+
+**Map the hubs.** Map one hub with `--hub`, or every registered hub:
 
 ```sh
 python3 workers/kit_map.py --hub DIR
 python3 workers/kit_map.py --all
 ```
 
-The daily report starts with the map of every hub.
+**Read the daily report.** From the kit-owner hub, run `python3 agent-kit/workers/daily.py --hub .` for a production report on demand. It starts with the map of every hub. The daily job also updates the kit and every project, so on this machine nobody has to.
 
-In a hub, use these commands in Claude Code:
+To schedule the report on macOS, run `python3 agent-kit/workers/new_hub.py --hub . --install-daily 06:30` in the kit-owner hub. Then use the printed `launchctl bootstrap` command. `--uninstall-daily` removes the plist. Reports are in `notes/daily-YYYY-MM-DD.md`, or in the hub folder itself while `notes` is missing or cannot be used.
 
-- `/kit-map` shows the map of the hub's project. `/kit-map all` shows every project.
-- `/kit-help` lists every kit command with one line each.
-- `/kit-update` updates the kit and every project.
+**Restore from the backup.** The daily job copies each hub's notes and review records to `~/agent-kit-backup` on the internal disk. Each daily run updates `current`. The first run after `current` is seven days old replaces `previous` with it before the update. Both copies wait while a hub's `notes` folder is missing or cannot be read: `current` gets no update from that hub, and `previous` is not replaced.
 
-## Kit owner
-
-Shared tooling for the owner's product repositories. Each hub uses the same kit checkout. Start Claude Code in a hub and ask for work in plain words. The coordinator skill handles planning, issues, workers, review, and merging the checked PR head.
-
-From the kit checkout, run `uv run python workers/new_hub.py --install-user-skills` once. Then use `/new-project OWNER/NAME [FOLDER] [--create-repo [--public]]` in any Claude Code session. Add `--create-repo` to create a new private repository, or a public one with `--public`. If you omit `FOLDER`, setup uses the session's start folder when empty. If it contains files, setup uses a folder named `NAME` beside the kit-owner hub. Restart `claude` if you created the hub in the start folder. Otherwise, start `claude` in the new hub.
-
-Workers build with Claude Code by default, and with Codex when you add `--engine codex`. Each engine has its own worker home. Prepare both once from the kit checkout with `uv run python workers/setup_claude_home.py` and `uv run python workers/setup_codex_home.py`. Each setup prints a one-time login command for the owner. The [workers reference](skills/coordinator/references/workers.md) describes both engines.
-
-`/tidy-memory` audits the hub's memory and resume note and asks before applying changes. For the hub layout and pstack commands, see the [coordinator guide](skills/coordinator/guide.md).
-
-From the kit-owner hub, run `python3 agent-kit/workers/daily.py --hub .` for an on-demand production report. To schedule it on macOS, run `python3 agent-kit/workers/new_hub.py --hub . --install-daily 06:30` and use the printed `launchctl bootstrap` command. `--uninstall-daily` removes the plist. Reports are in `notes/daily-YYYY-MM-DD.md`, or in the hub folder itself while `notes` is missing or cannot be used.
-
-The daily job also copies each hub's notes and review records to `~/agent-kit-backup` on the internal disk. Each daily run updates `current`, and the first one after `current` is seven days old replaces `previous` with it before the update. Both copies wait while a hub's `notes` folder is missing or cannot be read: `current` gets no update from that hub, and `previous` is not replaced. To restore a folder, move the damaged one away and copy it back, for example with `cp -Rp ~/agent-kit-backup/current/HUB/notes PATH/TO/HUB/`. The `Backup` section of the daily report shows the size of each copy and the date that it was made, not the date of its last update.
+To restore a folder, move the damaged one away and copy it back, for example with `cp -Rp ~/agent-kit-backup/current/HUB/notes PATH/TO/HUB/`. The `Backup` section of the daily report shows the size of each copy and the date that it was made. It does not show the date of the last update.

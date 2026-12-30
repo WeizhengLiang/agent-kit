@@ -98,6 +98,7 @@ MUTATING = (["repo", "create"], ["repo", "edit"], ["label", "create"], ["plugin"
             ["plugin", "marketplace", "add"], ["plugin", "marketplace", "remove"], ["debug", "models"])
 ROWS = {row["tool"]: row for row in tomllib.loads((KIT / "stack.toml").read_text())["row"]}
 PINS = {tool: row["version"] for tool, row in ROWS.items()}
+FIRST_SENTENCE = "Help me plan the first piece of work for this project."
 
 
 def test_marketplace_lists_a_plugin_that_holds_only_setup():
@@ -126,6 +127,7 @@ def test_setup_command_handles_every_next_step():
         assert line in script and line.removesuffix(":") in text
     for flag in ("--hubs", "--engines", "--repo", "--visibility"):
         assert flag in script and f"`{flag}`" in text
+    assert "Next: answer yes or no:" in script and "`Next: answer yes or no: ...`" in text
 
 
 def make_scratch(tmp_path, missing=(), **overrides):
@@ -169,6 +171,7 @@ def make_scratch(tmp_path, missing=(), **overrides):
         done = subprocess.run([sys.executable, str(PLUGIN / "setup.py"), "--kit-url", str(remote), *args],
                               env=env, capture_output=True, text=True)
         assert "Traceback" not in done.stderr, done.stderr
+        print("$ setup", *args, f"\n{done.stdout}")  # pytest shows it for a failed test, and with -rP for each one
         return done
 
     setup.env = env
@@ -178,6 +181,30 @@ def make_scratch(tmp_path, missing=(), **overrides):
 def panel(done):
     """Each checklist line's label, in order, with done or missing."""
     return {label: state for state, label in re.findall(r"^  (done|missing) +([^:\n]+)", done.stdout, re.M)}
+
+
+def state_of(done, start):
+    """The state of the one checklist line whose label starts so."""
+    found, = [state for label, state in panel(done).items() if label.startswith(start)]
+    return found
+
+
+def tool(name, installed=None, least=None):
+    """The label of a tool's checklist line."""
+    purpose = {"claude-code": "plans and writes the code", "codex": "reviews the code", "gh": "works with GitHub",
+               "uv": "runs setup and the kit's tests", "python3": "runs the kit's scripts"}[name]
+    label = f"{name} {least or PINS[name]} or later, which {purpose}" + f" ({installed} installed)" * bool(installed)
+    return label + (". This line accepts a later version, but the Codex worker home below needs exactly "
+                    f"{PINS['codex']}") * (name == "codex")
+
+
+def project_label(hub, repo="team/product", visibility="private"):
+    return f"first project {repo} ({visibility}) in its hub {hub}, the folder with its code, notes and settings"
+
+
+def say_yes(setup, visibility="private", repo="team/product"):
+    """Answer the question that setup asks before it creates a repository, or starts with one that exists."""
+    return setup("--repo", repo, "--visibility", visibility)
 
 
 def next_step(done):
@@ -218,44 +245,57 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
 
     first = setup()
     assert first.returncode == 1 and (kit / ".git").is_dir()
-    assert next_step(first) == "answer --hubs DIR (default ~/dev) and --engines claude|claude,codex (default claude)"
-    assert panel(first)[f"kit checkout {kit}"] == "done" and not claude_home.exists()
+    hubs_question, engines_question = next_step(first).removeprefix("answer these questions:\n").splitlines()
+    assert re.fullmatch(r"  --hubs DIR: the folder for your projects\. .+ Default: ~/dev", hubs_question)
+    assert re.fullmatch(r"  --engines claude\|claude,codex: which AI writes the code\. .+ Default: claude",
+                        engines_question)
+    assert panel(first)[f"kit checkout {kit}, the one copy of the kit on this Mac"] == "done"
+    assert not claude_home.exists()
 
     waiting = setup("--hubs", str(hubs), "--engines", engines)
-    assert next_step(waiting) == "you run: gh auth login --scopes workflow" and not claude_home.exists()
+    command, why = next_step(waiting).split("\n  ")
+    assert command == "you run: gh auth login --scopes workflow" and "on GitHub in your name" in why
+    assert not claude_home.exists()
     gh_login(tmp_path)
 
     claude_login = setup()
-    assert next_step(claude_login) == f"you run: CLAUDE_CONFIG_DIR={claude_home} claude auth login"
-    assert panel(claude_login)[f"Claude worker home {claude_home}"] == "done"
+    command, why = next_step(claude_login).split("\n  ")
+    assert command == f"you run: CLAUDE_CONFIG_DIR={claude_home} claude auth login"
+    assert "so workers need a second login." in why and "An API key does not work." in why
+    assert state_of(claude_login, f"Claude worker home {claude_home}, ") == "done"
     (claude_home / "fake-login").touch()
 
     if engines == "claude,codex":
         # A new Codex home takes the login first, then the model cache refresh, then the home's setup.
         codex_login = setup()
-        assert next_step(codex_login) == f"you run: CODEX_HOME={codex_home} codex login"
+        command, why = next_step(codex_login).split("\n  ")
+        assert command == f"you run: CODEX_HOME={codex_home} codex login" and "one login for each folder" in why
         assert codex_home.is_dir() and not (codex_home / "config.toml").exists()  # Codex logs in only to a home
         assert not any(cmd[1:] == ["debug", "models"] for cmd in calls(tmp_path))
         (codex_home / "auth.json").touch()
 
     project = setup()
-    assert next_step(project) == ("answer --repo OWNER/NAME (default team/my-project) "
-                                  "and --visibility public|private (default public)")
+    repo_question, visibility_question = next_step(project).removeprefix("answer these questions:\n").splitlines()
+    assert re.fullmatch(r"  --repo OWNER/NAME: the GitHub repository .+ Default: team/my-project", repo_question)
+    assert re.fullmatch(r"  --visibility public\|private: who can read .+ Default: public", visibility_question)
     assert (home / ".claude/skills/new-project").resolve() == kit / "skills/new-project"
     if engines == "claude,codex":
-        assert panel(project)[f"Codex worker home {codex_home}"] == "done"
+        assert state_of(project, f"Codex worker home {codex_home}, ") == "done"
         assert ["codex", "debug", "models"] in calls(tmp_path)
 
-    done = setup("--repo", "team/product", "--visibility", "public")
+    assert next_step(setup("--repo", "team/product", "--visibility", "public")).startswith("answer yes or no: ")
+    done = say_yes(setup, "public")
     assert done.returncode == 0, done.stdout + done.stderr
     assert set(panel(done).values()) == {"done"}
     assert ["repo", "create", "team/product", "--public"] in calls(tmp_path)
-    assert done.stdout.splitlines()[-1] == f"Setup is complete. Start `claude` in {hubs / 'product'}."
+    assert done.stdout.splitlines()[-5:] == [
+        f"Setup is complete. Your project is in {hubs / 'product'}.", "To start, run this command in your terminal:",
+        f"  cd {hubs / 'product'} && claude", "Then type this sentence:", f"  {FIRST_SENTENCE}"]
     codex = "codex" in engines
     expected = ["kit checkout", "claude-code ", *(["codex "] if codex else []), "gh ", "uv ", "python3 3.11 or later",
-                "git 2.38 or later", "gh login", "gh workflow scope", "Claude worker home", "Claude worker login",
+                "git 2.38 or later", "GitHub login", "GitHub permission", "Claude worker home", "Claude worker login",
                 *(["Codex worker login", "Codex worker home"] if codex else []),
-                "/new-project user skill", f"first project hub {hubs / 'product'} (team/product, public)"]
+                "/new-project, the command", project_label(hubs / "product", visibility="public")]
     labels = list(panel(done))
     assert len(labels) == len(expected) and all(map(str.startswith, labels, expected)), labels
 
@@ -278,7 +318,8 @@ def finished(tmp_path, engines="claude", visibility="private"):
     if "codex" in engines:
         setup()
         (home / ".codex-workers/auth.json").touch()
-    done = setup()
+    assert next_step(setup()).startswith("answer yes or no: ")
+    done = say_yes(setup, visibility)
     assert done.returncode == 0, done.stdout + done.stderr
     return home, setup
 
@@ -333,39 +374,70 @@ def test_a_rejected_kit_checkout_runs_none_of_its_code(tmp_path, fault):
     (kit / "plugin/setup.py").write_text("print('kit copy')\nraise SystemExit(7)\n")
     rejected = setup()
     assert rejected.returncode == 1 and "kit copy" not in rejected.stdout
-    assert panel(rejected) == {f"kit checkout {kit}": "missing"}
-    assert next_step(rejected).startswith(f"fix kit checkout {kit}:")
+    label = f"kit checkout {kit}, the one copy of the kit on this Mac"
+    assert panel(rejected) == {label: "missing"} and next_step(rejected).startswith(f"fix {label}:")
 
 
 def version_after(pin, step):
-    *head, last = pin.split(".")
-    return ".".join([*head, str(int(last) + step)])
+    """The pin with its last number moved by step. Below 0, the version is an older one with a high last number."""
+    *head, minor, last = map(int, pin.split("."))
+    return ".".join(map(str, [*head, minor, last + step] if last + step >= 0 else [*head, minor - 1, 99]))
 
 
-@pytest.mark.parametrize(("step", "state"), [(0, "done"), (10, "done"), (-1, "missing")])
-def test_claude_code_at_or_above_its_pin_is_done(tmp_path, step, state):
-    """Claude Code updates itself, so a newer version is done. The other tools keep exact pins."""
-    pin, installed = PINS["claude-code"], version_after(PINS["claude-code"], step)
-    home, setup = make_scratch(tmp_path, FAKE_CLAUDE_VERSION=installed)
-    gh_state(tmp_path, version=version_after(PINS["gh"], 1))
-    lines = panel(setup("--hubs", str(tmp_path / "dev"), "--engines", "claude"))
-    assert lines[f"claude-code {pin} or later ({installed} installed)"] == state
-    assert lines[f"gh {PINS['gh']}"] == "missing"
+@pytest.mark.parametrize(("step", "suffix", "state"), [
+    (0, "", "done"), (10, "", "done"), (-1, "", "missing"), (0, "-alpha.1", "missing"), (1, "-alpha.1", "done")])
+def test_a_tool_at_or_above_its_pin_is_done(tmp_path, step, suffix, state):
+    """The line shows the installed version. A pre-release of the pin comes before the pin."""
+    names = ("claude-code", "codex", "gh", "uv")
+    found = {name: version_after(PINS[name], step) + suffix for name in names}
+    home, setup = make_scratch(tmp_path, FAKE_CLAUDE_VERSION=found["claude-code"],
+                               FAKE_CODEX_VERSION=found["codex"])
+    gh_state(tmp_path, version=found["gh"])
+    (tmp_path / "bin/uv").write_text(f"#!/bin/sh\necho 'uv {found['uv']} (Homebrew 2026-12-01)'\n")
+    done = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude,codex")
+    lines = panel(done)
+    assert {name: lines[tool(name, found[name])] for name in names} == dict.fromkeys(names, state)
+    assert next_step(done).startswith("you run: gh auth login")  # an older tool does not stop the next steps
+    if state == "missing":
+        assert f"{tool('gh', found['gh'])}: found gh version {found['gh']} (2026-11-12). To update it, get version " \
+               f"{PINS['gh']} or later from {ROWS['gh']['source']}\n" in done.stdout
 
 
-@pytest.mark.parametrize(("tool", "fault", "problem"), [
-    ("gh", "missing", "not installed. Install: "), ("codex", "missing", "not installed. Install: "),
-    ("codex", "broken", "cannot run codex: env: node: No such file or directory. Install: ")])
-def test_a_missing_or_broken_tool_stops_the_steps_that_need_it(tmp_path, tool, fault, problem):
-    home, setup = make_scratch(tmp_path, missing=(tool,))
+def test_a_codex_that_the_worker_home_cannot_use_names_the_version_to_install(tmp_path):
+    """The worker home reads the model list of exactly the pinned Codex, so a newer one stops there with its reason.
+    Its own line is done, and both lines say that they need different versions."""
+    home, setup = make_scratch(tmp_path, FAKE_CODEX_VERSION=version_after(PINS["codex"], 1))
+    gh_login(tmp_path)
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude,codex")
+    (home / ".claude-workers/fake-login").touch()
+    setup()
+    (home / ".codex-workers/auth.json").touch()
+    blocked = setup()
+    assert panel(blocked)[tool("codex", version_after(PINS["codex"], 1))] == "done"
+    label, problem = next_step(blocked).split(":\n  ")
+    assert label.startswith("fix Codex worker home ") and label.endswith(f"It needs exactly Codex {PINS['codex']}")
+    assert problem.split("\n  ") == [
+        f"workers need exactly Codex {PINS['codex']}, and you have another version. "
+        f"To install it, run: npm install -g @openai/codex@{PINS['codex']}",
+        "The codex line of the checklist checks only the program, so it accepts a later version.",
+        f"Workers also need the list of AI models that Codex writes. The kit accepts only the list of {PINS['codex']}.",
+        f"After the installation, your own Codex sessions use {PINS['codex']} too."]
+
+
+@pytest.mark.parametrize(("name", "fault", "problem"), [
+    ("gh", "missing", "not installed. To install it, "),
+    ("codex", "missing", "not installed. To install it, run: npm "),
+    ("codex", "broken", "cannot run codex: env: node: No such file or directory. To install it again, run: npm ")])
+def test_a_missing_or_broken_tool_stops_the_steps_that_need_it(tmp_path, name, fault, problem):
+    home, setup = make_scratch(tmp_path, missing=(name,))
     if fault == "broken":  # on PATH but unable to run, as an npm codex without node
-        script = tmp_path / "bin" / tool
+        script = tmp_path / "bin" / name
         script.write_text("#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n")
         script.chmod(0o755)
     gh_login(tmp_path)
     blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude,codex")
     assert blocked.returncode == 1
-    assert next_step(blocked).startswith(f"fix {tool} {PINS[tool]}:\n  {problem}")
+    assert next_step(blocked).startswith(f"fix {tool(name)}:\n  {problem}")
     assert "you run:" not in blocked.stdout
     assert not (home / ".claude-workers").exists() and not (home / ".codex-workers").exists()
 
@@ -376,8 +448,8 @@ def test_an_existing_hub_for_another_repo_is_a_folder_collision(tmp_path):
     before, count = snapshot(hub), len(calls(tmp_path))
     collision = setup("--repo", "other/product")
     assert collision.returncode == 1 and "Setup is complete" not in collision.stdout
-    assert panel(collision)[f"first project hub {hub} (other/product, private)"] == "missing"
-    assert next_step(collision).startswith(f"fix first project hub {hub} (other/product, private):\n"
+    assert panel(collision)[project_label(hub, "other/product")] == "missing"
+    assert next_step(collision).startswith(f"fix {project_label(hub, 'other/product')}:\n"
                                            f"  {hub} is the hub for team/product, not other/product.")
     assert snapshot(hub) == before and changes(calls(tmp_path)[count:]) == []
 
@@ -393,14 +465,14 @@ def test_a_folder_with_other_files_at_the_hub_path_is_a_folder_collision(tmp_pat
     count = len(calls(tmp_path))
     collision = setup()
     assert collision.returncode == 1
-    assert next_step(collision).startswith(f"fix first project hub {hub} (team/product, private):\n"
+    assert next_step(collision).startswith(f"fix {project_label(hub)}:\n"
                                            f"  {hub} holds other files.")
     assert [p.name for p in hub.iterdir()] == ["notes.txt"] and changes(calls(tmp_path)[count:]) == []
 
 
 @pytest.mark.parametrize(("actual", "advice"), [
-    ("public", "Answer --visibility public, or change the repo on GitHub."),
-    ("internal", "Answer another --repo, or change the repo on GitHub.")])  # --visibility has no internal
+    ("public", "Answer --visibility public, or change the repository on GitHub."),
+    ("internal", "Answer another --repo, or change the repository on GitHub.")])  # --visibility has no internal
 def test_a_repo_at_another_visibility_is_reported_and_left_unchanged(tmp_path, actual, advice):
     home, setup = finished(tmp_path, visibility="private")
     gh_state(tmp_path, visibility=actual)
@@ -408,7 +480,7 @@ def test_a_repo_at_another_visibility_is_reported_and_left_unchanged(tmp_path, a
     mismatch = setup()
     hub = tmp_path / "dev/product"
     assert mismatch.returncode == 1
-    assert panel(mismatch)[f"first project hub {hub} (team/product, private)"] == "missing"
+    assert panel(mismatch)[project_label(hub)] == "missing"
     assert f"team/product is {actual}, not private." in next_step(mismatch) and advice in next_step(mismatch)
     assert changes(calls(tmp_path)[count:]) == []
 
@@ -424,26 +496,152 @@ def test_python_is_checked_on_the_shell_path_from_before_uv_run(tmp_path):
     gh_login(tmp_path)
     setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "public")
     (home / ".claude-workers/fake-login").touch()
-    blocked = setup()
-    line = "python3 3.11 or later (3.9.6 installed)"
+    assert next_step(setup()).startswith("answer yes or no: ")  # an older tool does not stop the project
+    blocked = say_yes(setup, "public")
+    line = tool("python3", "3.9.6", least="3.11")
     assert blocked.returncode == 1 and "Setup is complete" not in blocked.stdout
     assert [label for label, state in panel(blocked).items() if state == "missing"] == [line]
-    assert next_step(blocked) == f"fix {line}:\n  found Python 3.9.6. Install: uv python install --default"
+    assert next_step(blocked) == f"fix {line}:\n  found Python 3.9.6. To update it, run: uv python install --default"
 
 
 @pytest.mark.parametrize("visibility", ["public", "private"])
 def test_steps_for_an_existing_public_repo_keep_its_ci_on_github_hosted_runners(tmp_path, visibility):
     """A self-hosted runner must never run a public repo's PR code, so the copied workflow names ubuntu-latest."""
-    home, setup = make_scratch(tmp_path)
-    gh_login(tmp_path)
-    gh_state(tmp_path, exists=True, visibility=visibility)  # without the task form, the workflow or protection
-    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", visibility)
-    (home / ".claude-workers/fake-login").touch()
-    steps = setup()
+    home, setup = existing_repo(tmp_path, visibility=visibility)
+    setup()
+    steps = say_yes(setup, visibility)
     assert steps.returncode == 1
-    assert next_step(steps).startswith(f"fix first project hub {tmp_path / 'dev/product'} (team/product, {visibility}):")
+    assert next_step(steps).startswith(f"fix {project_label(tmp_path / 'dev/product', visibility=visibility)}:")
     copy, = [line.strip() for line in next_step(steps).splitlines() if line.strip().startswith("2. ")]
     assert "templates/github" in copy and ("ubuntu-latest" in copy) == (visibility == "public")
+
+
+# Issue #203, items 4 and 8: setup asks before it creates a repository, or starts with one that exists
+
+
+def ready_for_the_project(tmp_path, visibility="private", repo="team/product", **github):
+    """A setup with every login done and every question answered, so the next run comes to the first project."""
+    home, setup = make_scratch(tmp_path)
+    gh_login(tmp_path)
+    gh_state(tmp_path, visibility=visibility, **github)
+    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", repo, "--visibility", visibility)
+    (home / ".claude-workers/fake-login").touch()
+    return home, setup
+
+
+def existing_repo(tmp_path, visibility="private", **github):
+    """The first project's repository is on GitHub, without the task form, the workflow, the protection and labels."""
+    return ready_for_the_project(tmp_path, visibility, exists=True, **github)
+
+
+def created(tmp_path):
+    return [cmd[2:] for cmd in calls(tmp_path) if cmd[:2] == ["repo", "create"]]
+
+
+@pytest.mark.parametrize(("visibility", "readers"), [("public", "everyone"), ("private", "only people with access")])
+def test_setup_creates_a_repository_only_after_a_yes_to_its_name_and_visibility(tmp_path, visibility, readers):
+    home, setup = ready_for_the_project(tmp_path, visibility)
+    question = (f"answer yes or no: Shall setup create the {visibility} repository team/product on GitHub, "
+                f"which {readers} can read?\n  yes: --repo team/product --visibility {visibility}\n"
+                "  no: another --repo or another --visibility")
+    for _ in range(2):  # a run without an answer asks again
+        asked = setup()
+        assert asked.returncode == 1 and next_step(asked) == question
+        assert panel(asked)[project_label(tmp_path / "dev/product", visibility=visibility)] == "missing"
+    assert created(tmp_path) == [] and not (tmp_path / "dev").exists()
+    assert say_yes(setup, visibility).returncode == 0
+    assert created(tmp_path) == [["team/product", f"--{visibility}"]]
+    assert "asked" not in json.loads((home / ".agent-kit/setup.json").read_text())
+
+
+@pytest.mark.parametrize(("answer", "asks_for"), [
+    (("--repo", "team/other", "--visibility", "private"), "private repository team/other"),
+    (("--repo", "team/product", "--visibility", "public"), "public repository team/product"),
+    (("--repo", "team/other"), "private repository team/other"),
+    (("--visibility", "public"), "public repository team/product")])
+def test_another_answer_than_yes_asks_about_the_new_name_and_visibility(tmp_path, answer, asks_for):
+    home, setup = ready_for_the_project(tmp_path)
+    setup()
+    other = setup(*answer)
+    assert f"Shall setup create the {asks_for} on GitHub" in next_step(other) and created(tmp_path) == []
+    assert next_step(say_yes(setup)).startswith("answer yes or no: ")  # the first question is no longer open
+    assert created(tmp_path) == []
+
+
+def test_the_answers_from_before_the_question_are_no_yes(tmp_path):
+    """The user can give all answers in the first run, before setup showed the question."""
+    home, setup = ready_for_the_project(tmp_path)
+    assert next_step(say_yes(setup)).startswith("answer yes or no: ") and created(tmp_path) == []
+    (home / ".claude-workers/fake-login").unlink()
+    assert next_step(say_yes(setup)).startswith("you run: ")  # this yes is used up, although setup stopped earlier
+    (home / ".claude-workers/fake-login").touch()
+    assert next_step(say_yes(setup)).startswith("answer yes or no: ") and created(tmp_path) == []
+
+
+STEPS = {"merge": "Allow only squash merges", "form": "Merge one pull request with the kit's files",
+         "protection": "Protect the main branch", "labels": "Create the kit's labels"}
+DONE = {"merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False}, "form": True,
+        "protection": {"strict": True, "contexts": ["ci"]},
+        "labels": ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2", "autopilot-invalid-review-1",
+                   "autopilot-invalid-review-2"]}
+
+
+@pytest.mark.parametrize("finished_parts", [(), ("merge", "labels"), ("form",)])
+def test_setup_names_the_steps_on_github_before_it_starts_with_an_existing_repo(tmp_path, finished_parts):
+    home, setup = existing_repo(tmp_path, **{part: DONE[part] for part in finished_parts})
+    hub = tmp_path / "dev/product"
+    asked = setup()
+    question, changes, *steps, after, yes, no = next_step(asked).splitlines()
+    assert question == ("answer yes or no: Shall setup start with your private repository team/product, "
+                        "which is on GitHub already?")
+    assert "You must do these steps there" in changes and after == "After your yes, setup shows how to do each step."
+    assert yes == "  yes: --repo team/product --visibility private" and no.startswith("  no: ")
+    expected = [text for part, text in STEPS.items() if part not in finished_parts]
+    assert [line[:len(f"  {i}. {text}")] for i, (line, text) in enumerate(zip(steps, expected), 1)] == [
+        f"  {i}. {text}" for i, text in enumerate(expected, 1)] and len(steps) == len(expected)
+    assert not hub.exists() and changes_nothing_on_github(tmp_path)
+    started = say_yes(setup)
+    assert (hub / "hub.toml").is_file() and changes_nothing_on_github(tmp_path)
+    assert next_step(started).startswith(f"fix {project_label(hub)}:\n  team/product misses parts on GitHub that "
+                                         "the kit needs. The last lines say how to add them\n")
+    assert "First setup for team/product" in next_step(started)
+
+
+def changes_nothing_on_github(tmp_path):
+    return not any(cmd[0] in ("repo", "label") and cmd[1] in ("create", "edit") or "PUT" in cmd
+                   for cmd in calls(tmp_path))
+
+
+def test_a_part_that_github_does_not_show_is_a_step_too(tmp_path):
+    """GitHub answers so for the protection of a private repository on a plan without it."""
+    refusal = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+    home, setup = existing_repo(tmp_path, **DONE | {"protection": None, "read_error": refusal})
+    asked = next_step(setup())
+    assert STEPS["protection"] in asked and "this needs a paid GitHub plan" in asked
+
+
+def test_an_existing_repo_that_misses_nothing_starts_without_a_question(tmp_path):
+    home, setup = existing_repo(tmp_path, **DONE)
+    done = setup()
+    assert done.returncode == 0, done.stdout
+    assert (tmp_path / "dev/product/hub.toml").is_file() and created(tmp_path) == []
+
+
+YES_OR_NO = ("Shall setup create ", "Shall setup start with ")
+
+
+def test_the_readme_has_each_question_with_its_default_and_the_first_sentence():
+    text = (KIT / "README.md").read_text()
+    script = (PLUGIN / "setup.py").read_text()
+    for words in ("folder for your projects", "which AI writes the code", FIRST_SENTENCE):
+        assert words.casefold() in text.casefold() and words in script
+    assert all(default in text for default in ("`~/dev`", "`my-project`"))
+    # A yes or no question has no default. Setup asks it for a new repository, or for one that misses parts on GitHub.
+    rows = [line.strip("| ").split(" | ") for line in text.splitlines() if line.startswith("| Shall setup ")]
+    assert [(question[:len(start)], default) for (question, default), start in zip(rows, YES_OR_NO, strict=True)] == [
+        (start, "none: setup waits for your yes") for start in YES_OR_NO]
+    assert all(start in script for start in YES_OR_NO)
+    assert "misses nothing on GitHub, setup starts with it and asks neither" in text
 
 
 def test_an_https_login_without_the_workflow_scope_is_refreshed_before_setup_creates_the_repo(tmp_path):
@@ -453,14 +651,16 @@ def test_an_https_login_without_the_workflow_scope_is_refreshed_before_setup_cre
     gh_state(tmp_path, login=True, protocol="https", scopes="gist, read:org, repo")
     blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product",
                     "--visibility", "public")
-    assert panel(blocked)["gh login"] == "done" and panel(blocked)["gh workflow scope"] == "missing"
-    assert next_step(blocked) == "you run: gh auth refresh --hostname github.com --scopes workflow"
+    assert state_of(blocked, "GitHub login") == "done" and state_of(blocked, "GitHub permission") == "missing"
+    assert next_step(blocked).startswith("you run: gh auth refresh --hostname github.com --scopes workflow\n"
+                                         "  Without this permission, ")
     assert not any(cmd[:2] == ["repo", "create"] for cmd in calls(tmp_path))
 
     gh_state(tmp_path, scopes="gist, read:org, repo, workflow")  # what the person's refresh leaves behind
     setup()
     (home / ".claude-workers/fake-login").touch()
-    done = setup()
+    setup()
+    done = say_yes(setup, "public")
     assert done.returncode == 0, done.stdout + done.stderr
     assert ["repo", "create", "team/product", "--public"] in calls(tmp_path)
 
@@ -482,6 +682,7 @@ os.execv({str(offline)!r}, sys.argv)
     return partial(offline.replace, gh)
 
 
+PERMISSION = "GitHub permission to add a test run to a project"
 # What gh 2.104.0 prints for a flag it does not know, shortened: the error, then the command's help.
 UNKNOWN_FLAG = "unknown flag: {flag}\n\nDisplay active account and authentication state on each known GitHub host.\n" \
                "\nUSAGE\n  gh auth status [flags]\n"
@@ -496,33 +697,33 @@ def test_a_gh_too_old_for_the_scope_probe_is_updated_before_any_refresh(tmp_path
     restore = gh_scope_probe_answers(tmp_path, 1, err=UNKNOWN_FLAG.format(flag=flag))
     blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product",
                     "--visibility", "public")
-    lines = panel(blocked)
-    assert blocked.returncode == 1 and lines["gh login"] == "done"
-    assert lines[f"gh {PINS['gh']}"] == lines["gh workflow scope"] == "missing"
-    assert next_step(blocked) == (f"fix gh workflow scope:\n  this gh cannot check the token's scopes (unknown flag: "
-                                  f"{flag}). Install: install gh {PINS['gh']} from {ROWS['gh']['source']}")
+    assert blocked.returncode == 1 and state_of(blocked, "GitHub login") == "done"
+    assert panel(blocked)[tool("gh", "2.40.0")] == state_of(blocked, "GitHub permission") == "missing"
+    assert next_step(blocked) == (f"fix {PERMISSION}:\n  this gh cannot check the token's scopes (unknown flag: "
+                                  f"{flag}). To update it, get version {PINS['gh']} or later from "
+                                  f"{ROWS['gh']['source']}")
     assert "gh auth refresh" not in blocked.stdout
     assert not (home / ".claude-workers").exists() and not any(cmd[:2] == ["repo", "create"] for cmd in calls(tmp_path))
 
     restore()
     gh_state(tmp_path, version=PINS["gh"])  # what the person's install of the pinned gh leaves behind
     refresh = setup()
-    assert panel(refresh)[f"gh {PINS['gh']}"] == "done" and panel(refresh)["gh workflow scope"] == "missing"
-    assert next_step(refresh) == "you run: gh auth refresh --hostname github.com --scopes workflow"
+    assert panel(refresh)[tool("gh", PINS["gh"])] == "done" and state_of(refresh, "GitHub permission") == "missing"
+    assert next_step(refresh).startswith("you run: gh auth refresh --hostname github.com --scopes workflow\n")
 
 
 @pytest.mark.parametrize(("code", "out", "err", "problem"), [
     (1, "", "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
      "error connecting to api.github.com\n  check your internet connection or https://githubstatus.com"),
-    (0, '{"hosts": {}}', "", "waiting for a gh login to github.com")])  # logged in to another host only
+    (0, '{"hosts": {}}', "", "waiting for a login to github.com")])  # logged in to another host only
 def test_a_scope_probe_that_shows_no_scopes_asks_for_no_refresh(tmp_path, code, out, err, problem):
     """A refresh adds the workflow scope, so setup asks for one only when the probe showed the scope missing."""
     home, setup = make_scratch(tmp_path)
     gh_login(tmp_path)
     gh_scope_probe_answers(tmp_path, code, out, err)
     blocked = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude")
-    assert blocked.returncode == 1 and panel(blocked)["gh login"] == "done"
-    assert next_step(blocked) == f"fix gh workflow scope:\n  {problem}"
+    assert blocked.returncode == 1 and state_of(blocked, "GitHub login") == "done"
+    assert next_step(blocked) == f"fix {PERMISSION}:\n  {problem}"
     assert "gh auth refresh" not in blocked.stdout and not (home / ".claude-workers").exists()
 
 
@@ -531,8 +732,8 @@ def test_a_login_that_pushes_over_ssh_or_lists_no_scopes_needs_no_refresh(tmp_pa
     """An SSH push does not use the gh token, and a fine-grained token has permissions instead of scopes."""
     home, setup = make_scratch(tmp_path)
     gh_state(tmp_path, login=True, protocol=protocol, scopes=scopes)
-    lines = panel(setup("--hubs", str(tmp_path / "dev"), "--engines", "claude"))
-    assert lines["gh login"] == lines["gh workflow scope"] == "done"
+    done = setup("--hubs", str(tmp_path / "dev"), "--engines", "claude")
+    assert state_of(done, "GitHub login") == state_of(done, "GitHub permission") == "done"
 
 
 # Issue #202, items 5 and 8: a later setup updates the kit and every project
@@ -579,7 +780,7 @@ def test_a_later_setup_first_updates_the_kit_and_every_project_once(tmp_path):
     lines = update.splitlines()
     assert re.fullmatch(r"Kit: \w+ \(\d{4}-\d\d-\d\d\) → \w+ \(\d{4}-\d\d-\d\d\)", lines[0])
     assert lines[1:5] == ["  Newer kit (#2)", "Projects:", f"  {tmp_path / 'dev/product'}: updated", f"  {hub}: updated"]
-    assert done.stdout.count("Kit: ") == 1 and checklist.splitlines()[-1].startswith("Setup is complete.")
+    assert done.stdout.count("Kit: ") == 1 and "\nSetup is complete. " in checklist
     assert {"hooks", "statusLine"} <= json.loads(settings.read_text()).keys()
     assert all((tmp_path / "dev" / name / ".claude/skills/fresh").is_symlink() for name in ("product", "second"))
 
@@ -591,8 +792,8 @@ def test_the_first_setup_runs_no_update(tmp_path):
                      "private").stdout]
     (home / ".claude-workers/fake-login").touch()
     merge(tmp_path, "Newer kit (#2)", **{"skills/fresh/SKILL.md": "---\nname: fresh\n---\n"})
-    outputs.append(setup().stdout)
-    assert outputs[1].splitlines()[-1].startswith("Setup is complete.")
+    outputs += [setup().stdout, say_yes(setup).stdout]
+    assert "\nSetup is complete. " in outputs[2]
     assert not any("Projects:" in out for out in outputs)
     assert (tmp_path / "dev/product/.claude/skills/fresh").is_symlink()  # until then, setup itself pulls the kit
 
@@ -620,11 +821,11 @@ def test_setup_waits_until_the_users_own_status_line_shows_the_map(tmp_path, reg
     assert done.returncode == 1 and "Setup is complete" not in done.stdout
     assert ("Projects:" in done.stdout) == registered
     step, command = next_step(done).split("add this command to it: ")
-    assert step.startswith(f"fix first project hub {hub} (team/product, private):\n  WARN small kit map ")
+    assert step.startswith(f"fix {project_label(hub)}:\n  WARN small kit map ")
     assert json.loads((hub / ".claude/settings.json").read_text())["statusLine"]["command"] == "date"
     own_status_line(hub, f"date; {command}")
     done = setup()
-    assert done.returncode == 0 and done.stdout.splitlines()[-1].startswith("Setup is complete.")
+    assert done.returncode == 0 and "\nSetup is complete. " in done.stdout
     assert json.loads((hub / ".claude/settings.json").read_text())["statusLine"]["command"] == f"date; {command}"
 
 
@@ -651,7 +852,7 @@ def test_setup_only_reports_a_problem_of_a_registered_project(tmp_path, problem)
         gh_state(tmp_path, protection=None)
     before, count = snapshot(hub), len(calls(tmp_path))
     done = setup()
-    assert done.returncode == 1 and next_step(done).startswith(f"fix first project hub {hub} (team/product, private):\n  ")
+    assert done.returncode == 1 and next_step(done).startswith(f"fix {project_label(hub)}:\n  ")
     assert {"status line": "add this command to it: ", "protection": "main protection",
             "guide": "CLAUDE.md. Run new_hub.py with --repo to add it"}[problem] in next_step(done)
     assert snapshot(hub) == before and changes(calls(tmp_path)[count:]) == []
@@ -698,7 +899,7 @@ def test_setup_is_not_complete_while_any_project_misses_a_part(tmp_path, spoil, 
     done = setup()
     assert done.returncode == 1 and "Setup is complete" not in done.stdout
     assert f"  {hub}: needs you: {line}" in done.stdout
-    assert panel(done)["every project"] == "missing" and next_step(done).startswith("fix ")
+    assert panel(done)["update of every project"] == "missing" and next_step(done).startswith("fix ")
 
 
 def test_setup_does_not_create_a_deleted_first_project_again(tmp_path):
@@ -710,7 +911,7 @@ def test_setup_does_not_create_a_deleted_first_project_again(tmp_path):
     for _ in range(2):
         done = setup()
         assert done.returncode == 1 and not hub.exists() and f"  {hub}: needs you: its folder is gone. " in done.stdout
-        assert next_step(done).startswith(f"fix first project hub {hub} (team/product, private):\n  {hub} is gone. "
+        assert next_step(done).startswith(f"fix {project_label(hub)}:\n  {hub} is gone. "
                                           "Restore it, or remove it from hubs.toml to create it again. ")
     registry.write_text(f'hubs = ["{tmp_path / "dev/second"}"]\n')  # the user's decision, as the line says
     assert setup().returncode == 0 and (hub / "hub.toml").is_file()
@@ -725,9 +926,9 @@ def test_setup_changes_nothing_while_kit_work_runs(tmp_path):
     before, count = snapshot(home, hub), len(calls(tmp_path))
     kit = home / ".agent-kit/agent-kit"
     head = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"])
-    waiting = setup()
-    assert waiting.returncode == 1 and panel(waiting) == {f"kit checkout {kit}": "missing"}
-    assert next_step(waiting) == (f"fix kit checkout {kit}:\n  The update changed nothing: kit work runs now in {hub}. "
+    waiting, label = setup(), f"kit checkout {kit}, the one copy of the kit on this Mac"
+    assert waiting.returncode == 1 and panel(waiting) == {label: "missing"}
+    assert next_step(waiting) == (f"fix {label}:\n  The update changed nothing: kit work runs now in {hub}. "
                                   "Try again later, when it has ended")
     assert snapshot(home, hub) == before and calls(tmp_path)[count:] == []
     assert subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"]) == head
@@ -742,7 +943,8 @@ def test_a_kit_from_before_the_update_script_gets_it_and_runs_it(tmp_path):
     gh_login(tmp_path)
     setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", "team/product", "--visibility", "private")
     (home / ".claude-workers/fake-login").touch()
-    assert setup().returncode == 0
+    setup()
+    assert say_yes(setup).returncode == 0
     hub, kit = tmp_path / "dev/product", home / ".agent-kit/agent-kit"
     settings = drop_hook(hub)
     merge(tmp_path, "Update script (#2)", **{"workers/update_kit.py": content})
@@ -794,4 +996,4 @@ def test_a_worker_login_that_is_gone_is_the_next_step_after_the_update(tmp_path)
     (home / ".claude-workers/fake-login").unlink()
     done = setup()
     assert done.returncode == 1 and "The update stopped at the worker homes: Worker Claude home is not ready" in done.stdout
-    assert next_step(done) == f"you run: CLAUDE_CONFIG_DIR={home / '.claude-workers'} claude auth login"
+    assert next_step(done).startswith(f"you run: CLAUDE_CONFIG_DIR={home / '.claude-workers'} claude auth login\n")

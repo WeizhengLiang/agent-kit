@@ -440,6 +440,38 @@ def test_reviewer_defaults_to_the_shared_constant(world, monkeypatch):
     assert reviewers == ["codex", "claude"]
 
 
+def user_machine(owner, answers):
+    """Leave no kit-owner hub, and save the answers of /agent-kit:setup beside the kit, if any. Return their file."""
+    (owner / "hub.toml").unlink()
+    saved = owner / "setup.json"
+    if answers is not None:
+        saved.write_text(answers)
+    return saved
+
+
+@pytest.mark.parametrize(("answers", "options", "reviewer"), [
+    ('{"engines": "claude"}', (), "claude"), ('{"engines": "claude,codex"}', (), "codex"), (None, (), "codex"),
+    ('{"engines": "claude"}', ("--reviewer", "codex"), "codex")])
+def test_default_reviewer_follows_the_engines_saved_by_setup(world, runner_hubs, ready_worker_home, monkeypatch,
+                                                             answers, options, reviewer):
+    """Without setup.json, Codex stays the reviewer, also on a machine without a worker Codex home."""
+    shutil.rmtree(ready_worker_home)
+    user_machine(runner_hubs[0], answers)
+    monkeypatch.setattr(ap, "KIT", runner_hubs[0] / "agent-kit")
+    reviewers, queue = [], ap.Queue
+    monkeypatch.setattr(ap, "Queue", lambda args, *rest: reviewers.append(args.reviewer) or queue(args, *rest))
+    assert world.execute("--dry-run", *options) == 0
+    assert reviewers == [reviewer]
+
+
+def test_unreadable_setup_answers_stop_the_run_with_the_name_of_their_file(world, runner_hubs, monkeypatch, capsys):
+    saved = user_machine(runner_hubs[0], "{")
+    monkeypatch.setattr(ap, "KIT", runner_hubs[0] / "agent-kit")
+    assert world.execute() == 1
+    assert capsys.readouterr().err.startswith(f"cannot read {saved}: ")
+    assert not world.has("gh") and world.execute("--dry-run", "--reviewer", "claude") == 0
+
+
 def test_empty_ticks_and_distinct_run_logs(world):
     world.prs = world.issues = []
     for _ in range(2):
