@@ -156,7 +156,7 @@ def plan(repo, body):
     texts = {i["number"]: i["body"] for i in listed if approved(i) or i["number"] in dict(active.items())}
     lists = {n: names.listed(texts[n]) for n in sorted(texts)}
     files = sorted({file for own in (draft, *lists.values()) for part in own for file, _ in part})
-    query = " ".join(f"f{i}: object(expression: {json.dumps(f'main:{file}')}) {{ ... on Blob {{ text }} }}"
+    query = " ".join(f"f{i}: object(expression: {json.dumps(f'refs/heads/main:{file}')}) {{ ... on Blob {{ text }} }}"
                      for i, file in enumerate(files))
     query = 'query={{ repository(owner: "{}", name: "{}") {{ {} }} }}'.format(*repo.split("/"), query)
     blobs = gh(None, "api", "graphql", "-f", query)["data"]["repository"] if files else {}
@@ -211,7 +211,8 @@ def main(argv=None):
     print(f"OK {args.file}")
     try:
         print(plan(args.repo, body))
-    except launcher.FAILURES as exc:  # the plan only informs
+    except launcher.FAILURES as exc:  # the plan only informs. A program can write its reason only to stdout
+        exc.stderr = getattr(exc, "stderr", None) or getattr(exc, "stdout", None)
         print(f"warning: the plan cannot be read: {detail(exc)}")
     return 0
 

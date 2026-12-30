@@ -2,7 +2,9 @@
 
 import argparse
 import ast
+import os
 import re
+import sys
 from collections import namedtuple
 from itertools import accumulate, chain, pairwise
 from pathlib import Path
@@ -31,12 +33,12 @@ def listed(body):
 
 def meet(a, b, there):
     """The names that two issues both change, and those that one of them changes and the other one uses. A class holds
-    its methods, `*` each name of its file, and `new *` each name that is not there: in {file: its names on main}."""
+    its methods, a heading only itself, `*` its file, and `new *` each name that there, {file: names on main}, lacks."""
     def shared(left, right):
         return sorted({f"{file}: {max(x, y, key=lambda name: (name[-1] != WHOLE, len(name)))}"
                        for file, x in left for path, y in right if file == path and (
                            WHOLE in (x, y) or NEW in (x, y) and not {x, y} & there[file].keys()
-                           or f"{x}.".startswith(f"{y}.") or f"{y}.".startswith(f"{x}."))})
+                           or x == y or x[0] != "#" and (x.startswith(f"{y}.") or y.startswith(f"{x}.")))})
     return shared(a.changes, b.changes), shared(a.changes, b.uses) + shared(a.uses, b.changes)
 
 
@@ -60,9 +62,10 @@ def split(path, text):
             owners[i] = {heading}
     except (SyntaxError, ValueError, RecursionError):
         return {WHOLE: None}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):  # from here on, an import is an empty line
-            lines[node.lineno:node.end_lineno + 1] = [""] * (node.end_lineno - node.lineno + 1)
+    named = {node.lineno for node in ast.walk(tree) if hasattr(node, "decorator_list")}  # functions and classes
+    for i in {i for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+              for i in range(node.lineno, node.end_lineno + 1)}:  # now empty, but `def f(): import a` is `def f():`
+        lines[i] = re.sub(r"(?<=[:;])\s*(import|from)\b[^;#]*(;|#.*)?", "", lines[i]).rstrip(";") * (i in named)
     top_comment = [*accumulate(range(len(lines) + 1), lambda top, i: top if re.match(r"\s*(#|$)", lines[i - 1]) else i)]
     tree.names = {WHOLE}
     for outer in ast.walk(tree):  # a statement comes after the one around it, so a line keeps its innermost name
@@ -80,8 +83,13 @@ def split(path, text):
             for name in ({WHOLE}.union(*owners) if lines else ())}
 
 
-def read(checkout, commit, path):  # None when the commit does not have the file
-    file = github.run(["git", "show", f"{commit}:{path}"], cwd=checkout, check=False, errors="surrogateescape")
+def read(checkout, commit, path):
+    """The text of a file, or None when the commit does not have it. A file that Git cannot read is one name."""
+    file = github.run(["git", "show", f"{commit}:{path}", "--"], cwd=checkout, check=False, errors="surrogateescape")
+    entry = file.returncode and github.run(["git", "ls-tree", commit, f":(literal){path}"], cwd=checkout, check=False)
+    if failed := entry and (entry if entry.returncode else entry.stdout and file):  # empty when the path is not there
+        print(f"names: {path} counts as one name:", *(failed.stderr or failed.stdout).split(), file=sys.stderr)
+        return f"\udcff{commit}"  # no UTF-8, and different in each commit
     return None if file.returncode else file.stdout
 
 
@@ -112,8 +120,8 @@ def watch(checkout):
             continue
         pr, lists = prs[commit]["number"], listed("\n".join(bodies[n] for n in numbers))
         changed = changed_names(checkout, parent, commit)
-        missing = [f"{path}: {name}" for path, found in changed.items() for name, new in found.items() if not any(
-            own in (WHOLE, NEW * new) or f"{name}.".startswith(f"{own}.") for at, own in lists.changes if at == path)]
+        missing = [f"{path}: {y}" for path, found in changed.items() for y, new in found.items() if not any(
+            x in (WHOLE, NEW * new, y) or x[0] != "#" and y.startswith(f"{x}.") for p, x in lists.changes if p == path)]
         rows.append(f"- #{pr} changed names that its issue does not list: {', '.join(missing) or 'none'}")
         if last and last[4] == parent and last[2].keys() & changed.keys():
             there = {file: split(file, read(checkout, last[3], file)) for file in dict(chain(*last[1], *lists))}
@@ -131,7 +139,8 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, required=True, metavar="CHECKOUT")
     try:
         print(*watch(parser.parse_args(argv).repo.expanduser().resolve()), sep="\n")
-    except github.ERRORS as exc:
+    except github.ERRORS as exc:  # git diff writes bytes, and a program can write its reason only to stdout
+        exc.stderr = os.fsdecode(getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or "")
         raise SystemExit(f"names: {launcher.detail(exc)}") from exc
 
 

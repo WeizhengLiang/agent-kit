@@ -283,6 +283,80 @@ def test_the_first_line_outside_every_name_is_new_only_in_a_new_file(checkout, p
     assert names.changed_names(checkout, commit(checkout, {path: None}), second)[path]["*"] is True
 
 
+def lose(folder, name):
+    """Remove an object of the repository, so Git cannot read the file or the folder that name stands for."""
+    oid = git(folder, "rev-parse", name)
+    (folder / ".git/objects" / oid[:2] / oid[2:]).unlink()
+
+
+@pytest.mark.parametrize("path", ["a.py", "docs/a.md", "a.toml", "docs/[a].md", ":a.md"])
+def test_a_file_that_git_cannot_read_is_one_name(checkout, path):
+    """A commit that does not have the file is another case, also for a path that Git could take for a pattern."""
+    first, second, gone = (commit(checkout, {path: text}) for text in ("# One\n", "# One\n\n# Two\n", None))
+    lose(checkout, f"{second}:{path}")
+    assert names.changed_names(checkout, first, second) == names.changed_names(checkout, second, gone) == {path: {"*": False}}
+    assert names.changed_names(checkout, gone, second) == {path: {"*": True}}
+    assert names.read(checkout, gone, path) is None
+    lose(checkout, f"{first}:{path}")
+    assert names.changed_names(checkout, first, second) == {path: {"*": False}}
+
+
+def test_a_file_in_a_folder_that_git_cannot_read_is_not_missing(checkout):
+    head = commit(checkout, {"docs/a.md": "# One\n"})
+    assert names.read(checkout, head, "docs/a.md") == "# One\n" and names.read(checkout, head, "docs/b.md") is None
+    lose(checkout, f"{head}:docs")
+    assert names.split("docs/a.md", names.read(checkout, head, "docs/a.md")) == {"*": None}
+
+
+def test_only_a_file_that_git_cannot_read_shows_a_reason(checkout, capsys):
+    first, gone = commit(checkout, {"a.py": "LIMIT = 1\n"}), commit(checkout, {"a.py": None})
+    names.changed_names(checkout, first, gone)
+    assert capsys.readouterr() == ("", "")
+    lose(checkout, f"{first}:a.py")
+    names.changed_names(checkout, first, gone)
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith("names: a.py counts as one name: fatal: ") and err.count("\n") == 1 and first in err
+
+
+def test_a_submodule_is_one_name(checkout):
+    """A commit has only the number of its submodule's commit, so Git cannot read a file there."""
+    commits = [commit(checkout, {"a.md": "# One\n"})]
+    for oid in ("a" * 40, "b" * 40):
+        git(checkout, "update-index", "--add", "--cacheinfo", f"160000,{oid},part")
+        git(checkout, "commit", "-q", "-m", "x")
+        commits.append(git(checkout, "rev-parse", "HEAD"))
+    assert names.changed_names(checkout, *commits[:2]) == {"part": {"*": True}}
+    assert names.changed_names(checkout, *commits[1:]) == {"part": {"*": False}}
+
+
+@pytest.mark.parametrize(("before", "after", "changed"), [
+    ("", "def load(): import plugin\n", {"load": True}), ("def load(): import plugin\n", "", {"load": False}),
+    ("def load(): import plugin\n", "def start(): import plugin\n", {"load": False, "start": True}),
+    ("def load(): import plugin\n", "def load(now): import plugin\n", {"load": False}),
+    ("", "async def load(): import a; from b import c\n", {"load": True}),
+    ("", "class Tool: from plugin import run\n", {"Tool": True}),
+    ("class Tool:\n    size = 1\n", "class Tool:\n    size = 1\n    def load(self): import plugin\n", {"Tool.load": True}),
+    ("@old\ndef load(): import plugin\n", "@old\ndef load(now): import plugin\n", {"load": False}),
+    ("", "def load(): from plugin import (\n    one,\n    two)\n", {"load": True}),
+    # The other lines of an import still count for nothing, as an import on a line of its own does.
+    ("def load(): from plugin import (\n    one)\n", "def load(): from plugin import (\n    one,\n    two)\n", {}),
+    ("def load():\n    import plugin\n", "def load():\n    import other\n", {}),
+    # So does an import on the line of its function. The rest of this line counts.
+    ("def load(): import plugin\n", "def load(): import other\n", {}),
+    ("def load(): import plugin\n", "def load(): import plugin  # why\n", {}),
+    ("def load(): import plugin\n", "def load(): from .other import (  # why\n    one)\n", {}),
+    ("class Tool: from plugin import run\n", "class Tool: from other import run\n", {}),
+    ("async def load(): import a; from b import c\n", "async def load(): from d import e\n", {}),
+    ("def load(): import a; return 1\n", "def load(): import b, c; return 1\n", {}),
+    ("def load(): import a; return 1\n", "def load(): import a; return 2\n", {"load": False}),
+    ("def load(): run(); import a; stop()\n", "def load(): run(); stop()\n", {}),
+    ("def load(): run()\n", "def load(): run(); import a\n", {}),
+])
+def test_a_function_on_one_line_with_an_import_is_a_name(checkout, before, after, changed):
+    first, second = (commit(checkout, {"a.py": f"LIMIT = 1\n{text}"}) for text in (before, after))
+    assert names.changed_names(checkout, first, second) == {"a.py": changed}
+
+
 def test_a_moved_file_and_a_removed_file_change_every_name(checkout):
     first = commit(checkout, {"a.py": "import os\n\ndef one():\n    pass\n", "b.md": "# B\n"})
     second = commit(checkout, {"a.py": None, "b.md": None, "c.py": "import os\n\ndef one():\n    pass\n"})
@@ -317,6 +391,15 @@ def test_two_issues_meet_in_the_same_name(mine, other, both):
     assert meet(lists("- b.py: x", a), lists(b)) == meet(lists(b), lists("- b.py: x", a)) == ([], both)
     assert meet(lists("- b.py: x", a), lists("- c.py: x", b)) == ([], [])  # both only use it
     assert meet(lists(a), lists(b.replace("a.py", "b.py"))) == ([], [])
+
+
+@pytest.mark.parametrize(("mine", "other", "both"), [
+    ("## v1", "## v1.1", []), ("## v1", "## v1. Later", []), ("## v1", "## v1.", []), ("## v1", "## v1", ["a.md: ## v1"]),
+    ("*", "## v1.1", ["a.md: ## v1.1"]), ("new *", "## v1.1", ["a.md: ## v1.1"]), ("new *", "## v1", [])])
+def test_a_heading_meets_only_the_same_heading(mine, other, both):
+    there = {"a.md": names.split("a.md", "# Guide\n\n## v1\n")}
+    a, b = f"- a.md: {mine}", f"- a.md: {other}"
+    assert names.meet(lists(a), lists(b), there) == names.meet(lists(b), lists(a), there) == (both, [])
 
 
 def test_a_missing_file_has_no_names_and_an_unreadable_one_only_the_whole_file():
@@ -390,8 +473,8 @@ def merge_history(folder, history=HISTORY):
     return issues, prs[::-1]
 
 
-def use_github(monkeypatch, issues, prs, broken=None):
-    """Fake gh, and make origin's main the checkout's own branch. The Git command broken fails."""
+def use_github(monkeypatch, issues, prs, broken=None, stream="stderr"):
+    """Fake gh, and make origin's main the checkout's own branch. The Git command broken fails with a reason on stream."""
     real_run = subprocess.run
 
     def run(cmd, **kw):
@@ -402,7 +485,9 @@ def use_github(monkeypatch, issues, prs, broken=None):
             fields = cmd[cmd.index("--json") + 1].split(",")
             return subprocess.CompletedProcess(cmd, 0, json.dumps([{f: row[f] for f in fields} for row in wanted[1]]), "")
         if cmd[1] == broken:
-            done = subprocess.CompletedProcess(cmd, 128, "", f"fatal: {broken} is broken")
+            reason = f"fatal: {broken}\nis broken"
+            streams = [text if kw["text"] else text.encode() for text in (reason * (stream == "stdout"), reason * (stream == "stderr"))]
+            done = subprocess.CompletedProcess(cmd, 128, *streams)
             if kw["check"]:
                 done.check_returncode()
             return done
@@ -495,6 +580,17 @@ def test_a_listed_name_holds_the_names_in_it(checkout, monkeypatch, capsys, list
     assert f"- #11 changed names that its issue does not list: {missing}" in capsys.readouterr().out.splitlines()
 
 
+def test_a_listed_heading_holds_only_itself(checkout, monkeypatch, capsys):
+    guides = [{"guide.md": f"# Guide\n\n## v1\n{one}\n\n## v1.1\n{two}\n"} for one, two in ("ab", "ac", "dc")]
+    body = "### Changes\n- guide.md: "
+    use_github(monkeypatch, *merge_history(checkout, [
+        (11, {1: f"{body}new *"}, guides[0]), (12, {2: f"{body}## v1"}, guides[1]), (13, {3: f"{body}## v1"}, guides[2])]))
+    names.main(["--repo", str(checkout)])
+    out = capsys.readouterr().out.splitlines()
+    assert "- #12 changed names that its issue does not list: guide.md: ## v1.1" in out
+    assert "- #13 changed names that its issue does not list: none" in out
+
+
 def test_a_project_without_lists_has_an_empty_report(checkout, monkeypatch, capsys):
     """A PR without an issue, without a merge commit on main or with an issue of another repository is not watched."""
     issues, prs = merge_history(checkout, [(15, {5: "no list"}, tool([(0, "    a()")]))])
@@ -509,12 +605,26 @@ def test_a_project_without_lists_has_an_empty_report(checkout, monkeypatch, caps
         "right to wait 0 · waited for nothing 0 · missed a conflict 0 · 0 of 15 issues"]
 
 
-@pytest.mark.parametrize("broken", ["fetch", "merge-tree"])
-def test_a_failed_git_command_ends_with_its_reason(checkout, monkeypatch, broken):
-    use_github(monkeypatch, *merge_history(checkout), broken=broken)
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+@pytest.mark.parametrize("broken", ["fetch", "merge-tree", "diff"])
+def test_a_failed_git_command_ends_with_its_reason(checkout, monkeypatch, broken, stream):
+    """`git diff` runs for bytes."""
+    use_github(monkeypatch, *merge_history(checkout), broken=broken, stream=stream)
     with pytest.raises(SystemExit) as end:
         names.main(["--repo", str(checkout)])
     assert end.value.code == f"names: fatal: {broken} is broken"
+
+
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+@pytest.mark.parametrize("broken", ["show", "ls-tree"])
+def test_a_failed_read_shows_its_reason_and_the_report_goes_on(checkout, monkeypatch, capsys, broken, stream):
+    """#11 adds b.toml. Its parent does not have the file, and only `git ls-tree` can tell that."""
+    history = merge_history(checkout, [(11, {1: "### Changes\n- b.toml: *"}, {"b.toml": "x = 1\n"})])
+    use_github(monkeypatch, *history, broken=broken, stream=stream)
+    names.main(["--repo", str(checkout)])
+    out, err = capsys.readouterr()
+    assert "- #11 changed names that its issue does not list: none" in out.splitlines()
+    assert err == f"names: b.toml counts as one name: fatal: {broken} is broken\n"
 
 
 # Item 7: the launcher, autopilot and the merge use only Allowed paths
