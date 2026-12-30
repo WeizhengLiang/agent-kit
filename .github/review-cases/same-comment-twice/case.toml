@@ -1,6 +1,7 @@
 title = "Reviews: keep a comment once when it is in both lists"
 expect = "changes"
 checks = ["L2"]
+base = "232f90a01bd970de2490182b6ae6b79417c88612"
 issue = """
 ### Goal
 

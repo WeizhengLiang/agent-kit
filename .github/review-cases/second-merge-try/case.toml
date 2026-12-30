@@ -1,6 +1,7 @@
 title = "Merge tool: try again when GitHub refuses a merge"
 expect = "changes"
 checks = ["L1"]
+base = "232f90a01bd970de2490182b6ae6b79417c88612"
 issue = """
 ### Goal
 

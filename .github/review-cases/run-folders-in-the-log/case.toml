@@ -1,6 +1,7 @@
 title = "Worker log: show the search path and the folders of a run"
 expect = "changes"
 checks = ["L4"]
+base = "232f90a01bd970de2490182b6ae6b79417c88612"
 issue = """
 ### Goal
 

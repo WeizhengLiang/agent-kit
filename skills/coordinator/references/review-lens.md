@@ -101,8 +101,13 @@ So give the folder's real path: the tool refuses a symlink anywhere on it, as on
 
 A product repository keeps changes with planted flaws, and clean changes as controls, in `.github/review-cases/<id>/`. Each case has two files:
 
-- `case.toml`: `title`, `issue` (the issue body that the reviewer gets), `expect` (`"changes"` for a flaw, `"approve"` for a control), `checks` (the lens check ids that the flaw breaks, such as `["L1"]`, or `[]`) and optional `keywords`.
-- `change.patch`: the change. Make it on a branch of `main` with `git diff main > change.patch`. `git apply` must apply it to `main`.
+- `case.toml`: `title`, `issue` (the issue body that the reviewer gets), `expect` (`"changes"` for a flaw, `"approve"` for a control), `checks` (the lens check ids that the flaw breaks, such as `["L1"]`, or `[]`), optional `keywords` and optional `base`.
+- `change.patch`: the change. Make it on a branch of `main` with `git diff main > change.patch`. `git apply` must apply it to `base` or, without `base`, to `main`.
+
+`base` is the full id of the commit on `main` that the patch applies to. `git rev-parse main` prints it when you make the patch.
+A `base` that is not a full commit id stops the check before the first review.
+Set `base` in each new case. Without it, a later change on `main` near the patch breaks the case.
+A commit that is only on a PR's branch is not on `main`.
 
 A flaw case without check ids needs `keywords`. A control case has `checks = []` and no keywords.
 
@@ -120,7 +125,8 @@ python3 "$kit/workers/review_eval.py" --repo "$checkout" [--reviewer codex|claud
 ```
 
 It reads the cases from the checkout's files, so a new case can run before it merges. It reads every case, with its patch, before the first review.
-For each case, it clones `main` as autopilot's review does, applies the patch, and commits it on a local branch.
+For each case, it clones `main` as autopilot's review does. It makes a local branch from `base`, or from `main` without `base`. It applies the patch and commits it there.
+With `base`, the reviewer still sees only the patch as the change. The other files in the clone are those of `base`.
 The clone's files leave out `.github/review-cases`, so the reviewer does not come across the expected answers. Git in the clone can still show them from `main`.
 The reviewer gets autopilot's command and prompt, with the lens on `main`, in a run slot. Each case costs one review.
 Every case is reviewed against the `main` that the first case read, also when `main` moves during the run.
@@ -136,7 +142,7 @@ It counts like this:
 - A source link's line anchor, such as `#L12` or `#L1-L3`, cites no check.
 - Without a lens, the reviewer is asked for no notes. A list of text notes that it still returns counts. A finding can then be an object: its texts count, and its field names do not.
 - A control case is a false alarm when the verdict is `changes`.
-- A case without a valid verdict, such as a patch that does not apply, is an error. It counts in neither total.
+- A case without a valid verdict, such as a patch that does not apply or a `base` that is not on `main`, is an error. It counts in neither total.
 
 It prints `caught X/Y, false alarms A/B` and one line for each lens check id, such as `L1 [required]: caught 1/1` or `L3 [required]: no case`.
 A check's line counts a case as caught only when the review cites that check. A case with `checks = ["L1", "L3"]` whose review cites only `L3` is caught, and only `L3` counts it.
