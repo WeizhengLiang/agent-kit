@@ -147,14 +147,14 @@ def test_wait_that_would_pass_the_deadline(network, deadline, timeouts):
     assert network.timeouts == timeouts and network.waits == [5, 15][:len(timeouts) - 1]
 
 
-def test_new_try_can_run_another_step(network):
-    """A write needs a check before each new try. A network failure of that check counts as a failed try."""
+def test_new_try_first_looks_for_the_result_of_the_failed_one(network):
+    """A network failure of the look counts as a failed try, so the write does not run without an answer to it."""
     network.errors = [HANDSHAKE, HANDSHAKE]
 
-    def again():
-        autopilot_github.run(["git", "status"])  # a check, which does not run again by itself
+    def done():
+        autopilot_github.run(["git", "status"])  # a look, which does not run again by itself
         return "found"
-    assert run_workers.retry(lambda: autopilot_github.run(["gh", "pr", "create"]), again=again) == "found"
+    assert run_workers.retry(lambda: autopilot_github.run(["gh", "pr", "create"]), done=done) == "found"
     assert network.calls == [["gh", "pr", "create"], ["git", "status"], ["git", "status"]]
     assert network.waits == [5, 15]
 

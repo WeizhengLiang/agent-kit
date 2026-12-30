@@ -1619,10 +1619,11 @@ PUSH, CREATE, LOOK = ["git", "push"], ["gh", "pr", "create"], ["gh", "pr", "list
 @pytest.fixture
 def github(tmp_path, monkeypatch):
     """An offline GitHub for one launch of issue 1. errors holds, for each command, what its next tries fail with.
-    A failed `gh pr create` still makes its PR when answer_lost is set. steps are the tries and waits of the launch."""
+    answer_lost names each `gh pr create` by its number that makes its PR although it fails. steps are the tries and
+    waits of the launch."""
     base, _ = fake()
     monkeypatch.setattr(subprocess, "run", base)
-    hub = type("GitHub", (), dict(errors={}, answer_lost=False, prs=[], steps=[], bodies=[]))()
+    hub = type("GitHub", (), dict(errors={}, answer_lost=(), prs=[], steps=[], bodies=[]))()
 
     def run(cmd, **kw):
         name = " ".join(cmd[:2] if cmd[0] == "git" else cmd[:3])
@@ -1635,7 +1636,7 @@ def github(tmp_path, monkeypatch):
         if cmd[:3] == CREATE:
             assert cmd[cmd.index("--head") + 1] == branch
             hub.bodies.append(kw["input"])
-            if not error or hub.answer_lost:
+            if not error or len(hub.bodies) in hub.answer_lost:
                 hub.prs.append({"url": PR_URL, "isCrossRepository": False, "headRefName": branch})
         if error:
             raise subprocess.CalledProcessError(1, cmd, stderr=error)
@@ -1653,7 +1654,7 @@ def test_push_runs_again_after_a_network_failure(github, capsys):
     assert capsys.readouterr().out == f"#1: {PR_URL}\n"
 
 
-@pytest.mark.parametrize("answer_lost", [True, False], ids=["PR on GitHub", "no PR on GitHub"])
+@pytest.mark.parametrize("answer_lost", [(1,), ()], ids=["PR on GitHub", "no PR on GitHub"])
 def test_new_try_of_a_pr_looks_for_the_pr_of_the_lost_answer(github, capsys, answer_lost):
     """2026-12-30: the worker of #221 finished and its branch was on GitHub. Then `gh pr create` ended with this error,
     and the work had no PR until a person opened it."""
@@ -1662,6 +1663,21 @@ def test_new_try_of_a_pr_looks_for_the_pr_of_the_lost_answer(github, capsys, ans
     assert github.steps == ["git push", "gh pr create", 5, "gh pr list", *["gh pr create"] * (not answer_lost)]
     assert len(github.prs) == 1 and len(set(github.bodies)) == 1
     assert capsys.readouterr().out == f"#1: {PR_URL}\n"
+
+
+@pytest.mark.parametrize(("answer_lost", "last_look"), [((4,), None), ((), None), ((4,), IO_TIMEOUT)],
+                         ids=["PR on GitHub", "no PR on GitHub", "no answer to the look"])
+def test_last_try_of_a_pr_is_followed_by_one_more_look(github, capsys, answer_lost, last_look):
+    """Codex review of PR #228: three tries did not reach GitHub, the fourth one made the PR and its answer was lost.
+    The launch reported a failure."""
+    github.errors = {"gh pr create": [IO_TIMEOUT] * 4, "gh pr list": [None] * 3 + [last_look]}
+    github.answer_lost = answer_lost
+    found = bool(answer_lost) and not last_look
+    assert github.launch() == (not found)
+    look, create = "gh pr list", "gh pr create"
+    assert github.steps == ["git push", create, 5, look, create, 15, look, create, 30, look, create, look]
+    out = capsys.readouterr().out
+    assert out == f"#1: {PR_URL}\n" if found else out.startswith("#1: failed: ") and IO_TIMEOUT in out
 
 
 def test_pr_from_a_fork_with_the_same_branch_name_is_not_the_launchs_pr(github, capsys):
@@ -1673,7 +1689,7 @@ def test_pr_from_a_fork_with_the_same_branch_name_is_not_the_launchs_pr(github, 
 
 
 def test_no_new_pr_without_an_answer_to_the_look_for_the_first(github, capsys):
-    github.errors, github.answer_lost = {"gh pr create": [IO_TIMEOUT], "gh pr list": [IO_TIMEOUT] * 2}, True
+    github.errors, github.answer_lost = {"gh pr create": [IO_TIMEOUT], "gh pr list": [IO_TIMEOUT] * 2}, (1,)
     assert github.launch() == 0
     assert github.steps == ["git push", "gh pr create", 5, "gh pr list", 15, "gh pr list", 30, "gh pr list"]
     assert capsys.readouterr().out == f"#1: {PR_URL}\n"

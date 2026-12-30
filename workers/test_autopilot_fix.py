@@ -4,20 +4,25 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
+from contextvars import Context
+from dataclasses import asdict
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
 import autopilot as ap
 import run_workers
 import setup_claude_home
-from test_autopilot import (COMMIT, HEAD, MAIN, SECOND_COMMIT, UPDATED_AGAIN, World, check, claude_world, labels,
-                            ready_claude_home, ready_worker_home, runner_hubs, world)
+from test_autopilot import (COMMIT, HEAD, MAIN, REPO, SECOND_COMMIT, UPDATED_AGAIN, URL, World, check, claude_world,
+                            inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
 from test_autopilot import issue as make_issue
+from test_new_hub import write_inventory
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, stream
 from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
-from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache
+from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache, write_test_stack
 
 
 @pytest.fixture(autouse=True)
@@ -578,14 +583,18 @@ NO_HOST = "fatal: unable to access 'https://github.com/octo/project.git/': Could
 @pytest.fixture
 def bad_network(world, monkeypatch):
     """The world's commands on a bad network. fail(prefix, errors, arrives) makes the next runs of a command fail with
-    these errors, and arrives says whether GitHub still does what the failed run asked. waits are the launcher's."""
-    faults, world.waits, world.during_wait = [], [], lambda: None
+    these errors, and arrives says whether GitHub still does what the failed run asked. waits are the launcher's, and
+    ends are the latest times at which its pushes and new PRs can end. Each item starts without the coordinator's
+    context, as in its own process: it knows only what the job's JSON holds."""
+    faults, world.waits, world.ends, world.during_wait = [], [], [], lambda: None
 
     def run(cmd, **kw):
         if cmd[:3] == ["gh", "pr", "list"] and "--head" in cmd:
             world.calls.append(list(cmd))
             found = [p for p in world.prs if p["state"] == "OPEN" and p["headRefName"] == cmd[cmd.index("--head") + 1]]
             return subprocess.CompletedProcess(cmd, 0, json.dumps(found), "")
+        if cmd[:2] == ["git", "push"] or cmd[:3] == ["gh", "pr", "create"]:
+            world.ends.append(world.clock + kw["timeout"])
         prefix, errors, arrives = next((f for f in faults if cmd[:len(f[0])] == f[0] and f[1]), (None, [], True))
         if arrives:
             done = world.run(cmd, **kw)
@@ -601,10 +610,15 @@ def bad_network(world, monkeypatch):
         world.waits.append(seconds)
         world.clock += seconds
         world.during_wait()
+
+    def start(job, scratch):
+        data = json.dumps(asdict(job))
+        return Context().run(lambda: inline_job(ap.Job(**json.loads(data)), scratch))
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(run_workers, "monotonic", lambda: world.clock)
     monkeypatch.setattr(run_workers, "sleep", sleep)
     world.fail = lambda prefix, errors, arrives=False: faults.append((prefix.split(), errors, arrives))
+    world.execute = lambda *options: ap.main(["--repo", str(world.repo), "--interval", "1", *options], start_job=start)
     world.count = lambda prefix: sum(c[:len(prefix.split())] == prefix.split() for c in world.calls)
     return world
 
@@ -618,6 +632,19 @@ def test_launch_whose_pr_answer_is_lost_records_one_pr(bad_network, arrives):
     assert w.execute() == 0
     assert w.waits == [5, 5] and w.count("git push") == 2 and w.count("gh pr create") == 2 - arrives
     assert len(w.prs) == 1 and w.prs[0]["state"] == "MERGED"
+    rows = [r[2:4] for r in w.rows() if r[1] == "issue#1"]
+    assert [r for r in rows if r[0] in ("opened", "failure")] == [["opened", f"#1: {w.prs[0]['url']}"]], rows
+
+
+@pytest.mark.parametrize(("lost", "seconds", "waits"), [(3, 28800, [5, 15, 30]), (0, 4, [])],
+                         ids=["last try", "no time for a second try"])
+def test_launch_finds_the_pr_of_a_lost_answer_when_no_new_try_follows(bad_network, lost, seconds, waits):
+    w = bad_network
+    w.prs = []
+    w.fail("gh pr create", [IO_TIMEOUT] * lost)
+    w.fail("gh pr create", [IO_TIMEOUT], arrives=True)
+    assert w.execute("--hours", str(seconds / 3600)) == 0
+    assert w.waits == waits and w.count("gh pr create") == lost + 1 and len(w.prs) == 1
     rows = [r[2:4] for r in w.rows() if r[1] == "issue#1"]
     assert [r for r in rows if r[0] in ("opened", "failure")] == [["opened", f"#1: {w.prs[0]['url']}"]], rows
 
@@ -646,20 +673,25 @@ def test_no_new_try_passes_the_time_limit_of_the_run(bad_network, step, seconds,
     w.fail(command, [IO_TIMEOUT] * 9)
     w.execute("--hours", str(seconds / 3600))
     assert w.waits == waits and w.count(command) == len(waits) + 1
+    assert max(w.ends) <= seconds + 1e-6  # a try that hangs ends by then too
     assert any(r[2] == "failure" and "i/o timeout" in r[3] for r in w.rows())
 
 
 @pytest.mark.parametrize("round_", [1, 2])
-@pytest.mark.parametrize("arrives", [True, False], ids=["origin took the push", "origin got no push"])
-def test_push_of_a_fix_round_runs_again_after_a_network_failure(bad_network, arrives, round_):
+@pytest.mark.parametrize(("failed", "arrives", "waits", "count"), [
+    (2, False, [5, 15], 3), (0, True, [5], 1), (3, True, [5, 15, 30], 4),
+], ids=["origin got no push", "origin took the push", "origin took the last push"])
+def test_push_of_a_fix_round_runs_again_after_a_network_failure(bad_network, failed, arrives, waits, count, round_):
+    """After failed pushes that did not reach origin, one more reaches it. arrives says whether its answer is lost."""
     w = bad_network
     pull = w.prs[0]
     pull["labels"] = labels(*ap.FIX_LABELS[:round_ - 1])
     w.checks = [check(conclusion="failure")]
-    w.fail("git push", [NO_HOST, "Connection reset by peer"], arrives)
+    w.fail("git push", [NO_HOST, "Connection reset by peer", NO_HOST][:failed])
+    w.fail("git push", [NO_HOST] * arrives, arrives=True)
     assert w.execute() == 0
     pushes = [c for c in w.calls if c[:2] == ["git", "push"]]
-    assert w.waits == [5, 15] and pushes == [["git", "push", "origin", f"{COMMIT}:refs/heads/topic-20"]] * 3
+    assert w.waits == waits and pushes == [["git", "push", "origin", f"{COMMIT}:refs/heads/topic-20"]] * count
     rows = [r[2:4] for r in w.rows() if r[1] == "pr#20"]
     assert [r[1].split(",")[0] for r in rows if r[0] == "push"] == [f"{ap.FIX_LABELS[round_ - 1]} {COMMIT}"]
     assert not any(r[0] == "failure" for r in rows) and pull["state"] == "MERGED"
@@ -675,3 +707,76 @@ def test_owner_can_pause_a_fix_round_between_two_pushes(bad_network):
     assert w.waits == [5] and w.count("git push") == 1 and w.prs[0]["headRefOid"] == HEAD
     assert ["skip", "PR has needs-owner"] in [r[2:4] for r in w.rows()]
     assert ap.tags(w.prs[0]) == {ap.FIX_LABELS[0], "needs-owner"}
+
+
+# The commands of a launch whose pushes all end with a network failure.
+LAUNCH_TOOLS = """
+import json, os, sys
+from pathlib import Path
+root, tool, args = Path(os.environ["FIXTURE"]), Path(sys.argv[0]).name, sys.argv[1:]
+with (root / "commands").open("a") as log:
+    log.write(" ".join([tool, *args[:2]]) + "\\n")
+if tool == "git":
+    if args[0] == "push":
+        sys.exit("fatal: unable to access 'https://github.com/octo/project.git/': i/o timeout")
+    elif "get-url" in args:
+        print("https://github.com/octo/project.git")
+    elif args[:2] == ["worktree", "add"]:
+        Path(args[-2]).mkdir(parents=True)
+    elif args[0] == "branch":
+        print("1-task-1")
+    elif args[0] == "rev-parse":
+        print("a" * 40 + "\\n" + "a" * 40)
+    elif args[0] == "diff":
+        print("src/change", end="\\0")
+elif tool == "gh":
+    print("[]" if args[1] == "list" else (root / "issue").read_text())
+elif tool == "uv":
+    print(root)
+elif args[:2] == ["plugin", "list"]:
+    print('{"installed":[{"pluginId":"pstack@cursor-plugins","version":"1.2.3","enabled":true}]}')
+"""
+
+
+def test_item_process_starts_no_new_try_past_the_time_limit_of_the_run(tmp_path, monkeypatch):
+    """Codex review of PR #228: an item's own interpreter did not know the run's deadline. While the coordinator still
+    deleted another item's folder, the item pushed again two seconds past the deadline. Here no coordinator stops the
+    real item process, and a wait takes longer than the time left."""
+    repo, workers, tools = tmp_path / "project", tmp_path / "production/agent-kit/workers", tmp_path / "bin"
+    (repo / ".git").mkdir(parents=True)
+    logs = tmp_path / "project-wt/logs"
+    scratch = logs / "item-test"
+    for folder in (workers, tools, scratch):
+        folder.mkdir(parents=True)
+    write_test_stack(tmp_path)
+    shutil.copyfile(tmp_path / "stack.toml", workers.parent / "stack.toml")
+    write_inventory(tmp_path, workers.parent, REPO)
+    (workers.parents[1] / "hubs.toml").write_text("hubs = " + json.dumps([str(tmp_path)]))
+    for source in Path(ap.__file__).parent.glob("*.py"):
+        if not source.name.startswith("test_"):
+            text = source.read_text().replace("RETRY_WAITS = (5, 15, 30)", "RETRY_WAITS = (120, 120, 120)")
+            (workers / source.name).write_text(text)
+    assert "(120, 120, 120)" in (workers / "run_workers.py").read_text()
+    (tmp_path / "issue").write_text(json.dumps(make_issue()))
+    (tools / "command").write_text(f"#!{sys.executable}\n{LAUNCH_TOOLS}")
+    (tools / "command").chmod(0o755)
+    for name in ("git", "gh", "uv", "codex"):
+        (tools / name).symlink_to(tools / "command")
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("FIXTURE", str(tmp_path))
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(ap, "__file__", str(workers / "autopilot.py"))  # which start_job runs
+    log = logs / "autopilot-2026-12-30.tsv"
+    token = ap.DEADLINE.set(monotonic() + 60)
+    try:
+        proc = ap.start_job(ap.Job(str(repo), REPO, URL, "codex", str(log), make_issue(), "launch", start=HEAD,
+                                   engine="codex"), scratch)
+    finally:
+        ap.DEADLINE.reset(token)
+    try:
+        assert proc.wait(timeout=60) == 1
+    finally:
+        ap.stop_job(proc)
+    rows = [line.split("\t")[2:4] for line in log.read_text().splitlines()]
+    assert [r[0] for r in rows] == ["started", "failure"] and "i/o timeout" in rows[1][1], rows
+    assert (tmp_path / "commands").read_text().count("git push") == 1

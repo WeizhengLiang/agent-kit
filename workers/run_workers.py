@@ -97,8 +97,7 @@ Run = Callable[..., subprocess.CompletedProcess]
 # What a failed command, a file that cannot be read, or output of an unexpected form raises.
 FAILURES = (subprocess.SubprocessError, OSError, KeyError, ValueError)
 # A read, a push or a new PR that fails with one of these errors runs again after each of these waits, in seconds.
-NETWORK_ERROR = re.compile(r"(?i)handshake timeout|i/o timeout|timed out|connection reset|no such host"
-                           r"|could not resolve host")
+NETWORK_ERROR = re.compile(r"(?i)(handshake|i/o) timeout|timed out|connection reset|(no such|could not resolve) host")
 RETRY_WAITS = (5, 15, 30)
 
 
@@ -285,18 +284,20 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, **kw)
 
 
-def retry(step: Callable, deadline: float = math.inf, again: Callable | None = None):
-    """Run step. After a short network failure, wait and run `again`, by default step, if the deadline leaves time."""
-    for wait in (*RETRY_WAITS, math.inf):
+def retry(step: Callable, deadline: float = math.inf, done: Callable = lambda: None):
+    """Run step. After a short network failure, wait and run it again if the deadline leaves time for a new try.
+    A failed try can have worked: before each new try and after the last one, `done` returns its result, if any."""
+    for failures, wait in enumerate((*RETRY_WAITS, math.inf)):
         try:
-            return step()
+            return failures and done() or step()
         except subprocess.CalledProcessError as exc:
-            # The error can be bytes. A wait that takes all the time left would leave none for the new try, and the
-            # last wait, inf, always does.
-            if not NETWORK_ERROR.search(str(exc.stderr)) or deadline - monotonic() <= wait:
+            if not NETWORK_ERROR.search(str(exc.stderr)):  # the error can be bytes
+                raise
+            if deadline - monotonic() <= wait:  # always so for the last wait, inf
+                if result := done():
+                    return result
                 raise
         sleep(wait)
-        step = again or step
 
 
 def worker_env(gh_config: str | Path, engine: str) -> dict[str, str]:
@@ -596,11 +597,11 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         return run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", issue["title"],
                     "--body-file", "-"], input=body, cwd=wt, check=True).stdout.strip()
 
-    def find_or_create():  # GitHub can make the PR although its answer is lost
+    def find():  # GitHub can make the PR although its answer is lost
         prs = json.loads(run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json",
                               "url,isCrossRepository"], cwd=wt, check=True).stdout)
-        return next((pr["url"] for pr in prs if not pr["isCrossRepository"]), None) or create()
-    return f"#{n}: {retry(create, deadline, find_or_create)}"
+        return next((pr["url"] for pr in prs if not pr["isCrossRepository"]), None)
+    return f"#{n}: {retry(create, deadline, find)}"
 
 
 def main(argv: list[str] | None = None, run: Run = _run) -> int:
