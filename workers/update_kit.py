@@ -55,7 +55,7 @@ def prepare_homes():
         except (*ERRORS, KeyError) as exc:
             if not models or not models.returncode:
                 raise
-            reason = models.stderr.strip() or models.stdout.strip() or f"exit {models.returncode}"
+            reason = f"{models.stderr.strip()}\n{models.stdout.strip()}".strip() or f"exit {models.returncode}"
             home_reason = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or exc
             raise ValueError(f"codex debug models failed: {reason}\n{home_reason}") from exc
 

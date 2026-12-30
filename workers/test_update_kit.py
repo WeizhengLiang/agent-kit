@@ -706,6 +706,20 @@ def test_the_update_shows_why_the_model_list_of_a_codex_home_that_is_not_ready_f
     assert lines[-2] == f"  {hub}: needs you: fix the worker homes first, then run the update again"
 
 
+def test_the_update_shows_what_a_failed_model_list_command_wrote_to_both_streams(machine):
+    """Issue #224, item 5."""
+    machine.project("site")
+    codex = machine.folder / "codex"
+    codex.write_text("#!/bin/sh\necho 'synthetic: HTTP 401 for the model list'\n"
+                     "echo 'synthetic: login expired' >&2\nexit 7\n")
+    (setup_codex_home.worker_home() / "models_cache.json").unlink()
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert status == 3 and lines[1:3] == [
+        "The update stopped at the worker homes: codex debug models failed: synthetic: login expired",
+        "synthetic: HTTP 401 for the model list"]
+
+
 @pytest.mark.parametrize(("status", "ready_after", "shown"), [(7, False, True), (7, True, False), (0, False, False)])
 def test_the_model_list_command_is_named_only_when_it_failed_and_the_home_is_not_ready(
         homes, ready_worker_home, monkeypatch, status, ready_after, shown):  # noqa: F811

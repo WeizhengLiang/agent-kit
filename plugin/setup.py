@@ -7,7 +7,6 @@ first item that needs the person: an answer, a login or a fix.
 """
 
 import argparse
-import io
 import json
 import os
 import re
@@ -15,11 +14,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Callable
 
 KIT_URL = "https://github.com/WeizhengLiang/agent-kit.git"
@@ -41,7 +41,9 @@ READERS = {"public": "everyone", "private": "only people with access"}
 # What only the user can do in a repository that exists, by the name of the part in the hub check of new_hub.py
 GITHUB_STEPS = {
     "squash merges only": "Allow only squash merges in the settings of the repository.",
-    "issue form on main": "Merge one pull request with the kit's files: the issue form, the test run and the guides.",
+    "issue form on main": "Merge one pull request with the kit's files: the issue form and the guides.",
+    "test run on main": "Merge the test run, the workflow that tests each change. "
+                        "It can be in one pull request with the kit's other files.",
     "main protection": "Protect the main branch, so that only tested changes get in. "
                        "For a private repository, this needs a paid GitHub plan.",
     "label": "Create the kit's labels, such as autopilot.",
@@ -285,7 +287,20 @@ def step_items(answers, agreed, new_hub, claude, codex):
         guard = codex.KIT / "hooks/codex-guard.rules"  # setup_codex_home.py installs it in the home's rules
         installed_guard = codex_home / "rules" / guard.name
 
+        def wrong_codex():
+            """The problem of a Codex at another version, which the saved list of models does not show."""
+            if shutil.which("codex") is None or exact in version_text("codex", "--version").split():
+                return None
+            return (f"workers need exactly Codex {exact}, and you have another version. "
+                    f"To install it, {install_hint(build)}\n"
+                    "The codex line of the checklist checks only the program, so it accepts a later version.\n"
+                    "Workers also need the list of AI models that Codex writes. "
+                    f"The kit accepts only the list of {exact}.\n"
+                    f"After the installation, your own Codex sessions use {exact} too.")
+
         def codex_home_problem():
+            if problem := wrong_codex():
+                return problem
             if not auth.is_file():
                 return "waiting for the login in the line above"
             stale = not installed_guard.is_file() or installed_guard.read_bytes() != guard.read_bytes()
@@ -297,18 +312,7 @@ def step_items(answers, agreed, new_hub, claude, codex):
                 codex.accepted_models(build, codex_home)
             except ValueError:  # the model cache is missing or stale. Its refresh needs the login.
                 run("codex", "debug", "models", env={"CODEX_HOME": str(codex_home)})
-                try:
-                    codex.accepted_models(build, codex_home)
-                except ValueError as exc:
-                    if "client_version" not in str(exc):
-                        raise
-                    raise ValueError(
-                        f"workers need exactly Codex {exact}, and you have another version. "
-                        f"To install it, {install_hint(build)}\n"
-                        "The codex line of the checklist checks only the program, so it accepts a later version.\n"
-                        "Workers also need the list of AI models that Codex writes. "
-                        f"The kit accepts only the list of {exact}.\n"
-                        f"After the installation, your own Codex sessions use {exact} too.") from exc
+                codex.accepted_models(build, codex_home)
             kit_script("workers/setup_codex_home.py")
 
         # A new Codex home takes the login, then the model cache refresh, then setup_codex_home.py.
@@ -321,7 +325,7 @@ def step_items(answers, agreed, new_hub, claude, codex):
                  why="Codex workers have their own settings folder too, and Codex keeps one login for each folder. "
                      "Use the ChatGPT account that has your plan."),
             Item(f"Codex worker home {codex_home}, the settings folder for workers that use Codex. "
-                 f"It needs exactly Codex {exact}", codex_home_problem, fix=prepare_codex_home),
+                 f"It needs exactly Codex {exact}", codex_home_problem, lambda: wrong_codex() or prepare_codex_home()),
         ]
     link = new_hub.user_skill_link()
     items.append(Item("/new-project, the command that adds your next project",
@@ -385,11 +389,21 @@ def hub_item(answers, agreed, new_hub):
 
     def github_steps():
         """What the user must do on GitHub before the kit can work in the repo: each part that the hub check does not
-        see there. A part that GitHub does not show, as on a plan without it, is a step too."""
-        with redirect_stdout(io.StringIO()) as out:
-            new_hub.check_repo(new_hub.Report(), hub, repo, new_hub.default_check(repo), create_labels=False)
-        failed = re.findall(rf"(?m)^FAIL {re.escape(repo)} (.+)", out.getvalue())
-        return [step for part, step in GITHUB_STEPS.items() if any(line.startswith(part) for line in failed)]
+        see there. A read that GitHub does not answer shows no missing part, so its error stops setup."""
+        missing = []
+
+        @contextmanager
+        def item(name, setup=None):
+            try:
+                yield
+            except new_hub.MissingRepoSetup:
+                missing.append(name.removeprefix(f"{repo} "))
+            except ERRORS as exc:
+                if name != f"{repo} clone":  # setup clones the repository after the yes
+                    raise ValueError(f"could not check {name}: {detail(exc)}") from exc
+
+        new_hub.check_repo(SimpleNamespace(item=item), hub, repo, new_hub.default_check(repo), create_labels=False)
+        return [step for part, step in GITHUB_STEPS.items() if any(name.startswith(part) for name in missing)]
 
     def create():
         """Set up the project, or return the Question that the user must answer first."""
@@ -459,11 +473,11 @@ def main(argv=None):
     try:
         answers, agreed = record(args, new_hub)
         stack = setup_codex_home.load_stack()
-        items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"),
-                 *step_items(answers, agreed, new_hub, setup_claude_home, setup_codex_home),
-                 *[Item("update of every project", fix=partial(refresh_kit, args.kit_url), check=lambda: (
-                     None if os.environ.get(UPDATED) == "0" else "do what the update above says"))]
-                 * (os.environ.get(UPDATED) == "3")]
+        *steps, project = step_items(answers, agreed, new_hub, setup_claude_home, setup_codex_home)
+        update = Item("update of every project", fix=partial(refresh_kit, args.kit_url), check=lambda: (
+            None if os.environ.get(UPDATED) == "0" else "do what the update above says"))
+        items = [kit, *tool_items(stack, answers.get("engines") == "claude,codex"), *steps, project,
+                 *[update] * (os.environ.get(UPDATED) == "3")]
     except ERRORS as exc:
         print(f"setup: {detail(exc)}", file=sys.stderr)
         return 1
@@ -471,7 +485,9 @@ def main(argv=None):
     blocker = Item("answers", lambda: None, ask=[QUESTIONS[key] for key in unanswered]) if unanswered else None
     problems = {}
     for item in items:
-        problem = attempt(item.check)
+        # A worker home that setup repaired can have stopped the update, which adds what the first project misses.
+        again = item is project and update in items and blocker is None and UPDATED not in os.environ
+        problem = again and attempt(update.fix) or attempt(item.check)
         if problem and item.fix and blocker is None:
             problem = attempt(item.fix) or attempt(item.check)
             os.environ.pop(UPDATED, None)  # a repair can complete a project, so the last item's fix updates again

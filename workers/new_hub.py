@@ -654,7 +654,7 @@ def protection(repo, check):
             create = shlex.join(protect_main(repo, check))
             raise MissingRepoSetup(f"missing strict protection for {check!r}. Owner command: {create}") from exc
         message = f"{detail(exc)}. Owner can verify with: gh api {endpoint}"
-        if "(HTTP 404)" in exc.stderr:
+        if "(HTTP 404)" in exc.stderr or "upgrade to github" in exc.stderr.lower():  # the plan has no protection
             raise MissingRepoSetup(message) from exc
         raise ValueError(message) from exc
 
@@ -707,6 +707,15 @@ def check_repo(report, hub, repo, check, create_labels):
             raise
         if form.get("type") != "file":
             raise MissingRepoSetup("expected .github/ISSUE_TEMPLATE/task.yml")
+    with report.item(f"{repo} test run on main", setup=(repo, "form")):  # the same first PR adds both
+        query = ('query={ repository(owner: "%s", name: "%s") { '
+                 'object(expression: "refs/heads/main:.github/workflows") { ... on Tree { entries { object { '
+                 "... on Blob { text } } } } } } }") % tuple(repo.split("/"))
+        texts = command("gh", "api", "graphql", "-f", query, "--jq",
+                        ".data.repository.object.entries[]?.object.text // empty")
+        job = re.escape(re.split(r" [(/]", check)[0])  # a matrix adds " (...)" to the name, a called workflow " / ..."
+        if not re.search(rf"""(?m)^ +(?:["']?{job}["']?:|name: *["']?{job}["']?)\s*(?:[#(/]|$)""", texts):
+            raise MissingRepoSetup(f"no workflow in .github/workflows has the job {check!r}")
     labels = None
     with report.item(f"{repo} autopilot label list"):
         labels = repo_labels(repo)
