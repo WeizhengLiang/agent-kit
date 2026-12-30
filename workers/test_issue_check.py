@@ -240,17 +240,26 @@ def test_warns_for_a_running_claude_build(check, tmp_path):
 
 # Issue #213: the names of an issue and the plan
 
-# As GH, and the files of the folder main for `gh api graphql`. Each command goes to the file calls.
+# As GH, and the files of the folder main for `gh api graphql`. Each command goes to the file calls. The file broken
+# holds a word and a stream: a command with this word fails, with its reason on this stream.
 PLAN_GH = """#!/usr/bin/env python3
 import json, re, sys
 from pathlib import Path
 with open('calls', 'a') as calls:
     calls.write(' '.join(sys.argv[1:3]) + '\\n')
+if Path('broken').exists():
+    word, stream = Path('broken').read_text().split()
+    if word in ' '.join(sys.argv):
+        print('HTTP 502:\\nno answer', file=getattr(sys, stream))
+        sys.exit(1)
 if sys.argv[1:3] == ['api', 'graphql']:
     query = sys.argv[sys.argv.index('-f') + 1]
     assert re.match(r'query=\\{ repository\\(owner: "[\\w-]+", name: "[\\w-]+"\\) \\{ f0: ', query), query
-    files = {name: Path('main', json.loads(path)[len('main:'):])
-             for name, path in re.findall(r'(f\\d+): object\\(expression: ("[^"]*")\\) \\{ ... on Blob \\{ text \\} \\}', query)}
+    files = {name: json.loads(path) for name, path in re.findall(
+        r'(f\\d+): object\\(expression: ("[^"]*")\\) \\{ ... on Blob \\{ text \\} \\}', query)}
+    # A tag main could take the place of the branch, so only its full name counts.
+    assert files and all(path.startswith('refs/heads/main:') for path in files.values()), query
+    files = {name: Path('main', path.removeprefix('refs/heads/main:')) for name, path in files.items()}
     found = {name: {'text': path.read_text()} if path.is_file() else {} if path.is_dir() else None
              for name, path in files.items()}
     print(json.dumps({'data': {'repository': found}}))
@@ -458,6 +467,14 @@ def test_a_plan_that_cannot_be_read_is_only_a_warning(plan, blocked, reason):
     issues = [filed(1, named("- tool.py: main", blocked=blocked), "autopilot"), filed(2, named(blocked="#1"), "autopilot")]
     assert plan(named("- tool.py: main"), *issues) == (
         ["warning: follow-up of #1: tool.py: main"], f"warning: the plan cannot be read: {reason}")
+
+
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+@pytest.mark.parametrize("command", ["graphql", "number,state,labels,body"])
+def test_a_failed_command_of_the_plan_shows_its_reason(plan, tmp_path, command, stream):
+    """The draft is still checked: the plan only informs."""
+    (tmp_path / "broken").write_text(f"{command} {stream}")
+    assert plan(named("- tool.py: main")) == ([], "warning: the plan cannot be read: HTTP 502: no answer")
 
 
 def test_the_plan_also_works_as_a_module_of_the_package(plan, tmp_path):
