@@ -1,14 +1,18 @@
 """Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from autopilot_github import Stale, blockers, gh, remaining, run, tags
+from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
 from new_hub import FIX_LABELS
 import run_workers as launcher
 
 
+@dataclass
 class FixSteps:
+    deadline: float = field(default_factory=DEADLINE.get, kw_only=True)  # an item's process gets it with its job
+
     @property
     def pstack(self):
         """Whether the owner chose pstack for the issue. Its worker and fix rounds then start in poteto-mode."""
@@ -32,9 +36,10 @@ class FixSteps:
                 cmd = [*cmd, "--repo", self.remote]
             return run(cmd, **kw)
 
+        DEADLINE.set(self.deadline)
         try:
-            report = launcher.work(self.issue["number"], Path(self.repo), self.pstack, False, guarded,
-                                   start_point=self.start, engine=self.engine, issue=self.issue)
+            report = launcher.work(self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
+                                   start_point=self.start, engine=self.engine, deadline=self.deadline)
         except launcher.IssueChanged as exc:
             raise Stale(str(exc)) from exc
         evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
@@ -129,8 +134,11 @@ class FixSteps:
                 launcher._check_changed_paths(launcher._changed_paths(wt, run, baseline, commit), allowed)
                 self.live()
         # After the round, whose stop as stale gives the label back: Git can publish the commit and still fail.
+        DEADLINE.set(self.deadline)  # not for the engine's run: the commands that it started would outlive it
         try:
-            run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt)
+            # The owner can pause the PR during a wait. A push whose answer was lost made the commit the PR's head.
+            launcher.retry(lambda: run(["git", "push", "origin", f"{commit}:refs/heads/{branch}"], cwd=wt),
+                           self.deadline, lambda: self.live(check_revisions=False)[1]["headRefOid"] == commit)
         except Exception:
             if label == FIX_LABELS[-1]:
                 with suppress(Stale):  # the PR changed, so the next poll takes it from there
