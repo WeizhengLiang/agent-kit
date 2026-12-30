@@ -638,6 +638,15 @@ def test_setup_names_the_steps_on_github_before_it_starts_with_an_existing_repo(
     assert "First setup for team/product" in next_step(started)
 
 
+def test_setup_lists_the_test_run_when_its_job_reports_another_check(tmp_path):
+    """A job with the ID `ci` and the name `Tests` reports the check `Tests`, so autopilot would wait for `ci`."""
+    home, setup = existing_repo(tmp_path, **DONE | {"workflow": "jobs:\n  ci:\n    name: Tests\n"})
+    asked = next_step(setup())
+    assert asked.startswith("answer yes or no: ") and [
+        part for part, text in STEPS.items() if text in asked] == ["workflow"]
+    assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
 def changes_nothing_on_github(tmp_path):
     return not any(cmd[0] in ("repo", "label") and cmd[1] in ("create", "edit") or "PUT" in cmd
                    for cmd in calls(tmp_path))
@@ -675,6 +684,19 @@ def test_a_read_that_github_does_not_answer_is_an_error_and_no_missing_part(tmp_
     gh_state(tmp_path, errors={})
     again = setup()
     assert again.returncode == 0 if parts else next_step(again).startswith("answer yes or no: ")
+
+
+@pytest.mark.parametrize("github", [DONE, {}, {"exists": False}], ids=["ready-repo", "repo-without-parts", "no-repo"])
+def test_setup_starts_nothing_after_one_failed_lookup_of_the_repository(tmp_path, github):
+    """GitHub answers the second lookup, but setup does not look a second time in the same run."""
+    home, setup = existing_repo(tmp_path)
+    error = "gh: Service Unavailable (HTTP 503)"
+    gh_state(tmp_path, errors={"api repos/team/product": error}, errors_once=True, **github)
+    failed = setup()
+    assert failed.returncode == 1 and next_step(failed) == f"fix {project_label(tmp_path / 'dev/product')}:\n  {error}"
+    assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+    again = setup()
+    assert again.returncode == 0 if github == DONE else next_step(again).startswith("answer yes or no: ")
 
 
 def test_a_yes_starts_nothing_when_github_does_not_answer_a_read(tmp_path):

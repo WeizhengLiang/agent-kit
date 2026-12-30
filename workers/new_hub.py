@@ -629,6 +629,7 @@ class MissingRepoSetup(ValueError):
 class Report:
     def __init__(self):
         self.failed = False
+        self.failures = []
         self.needs_setup = {}
 
     @contextmanager
@@ -638,6 +639,7 @@ class Report:
         except ERRORS as exc:
             print(f"FAIL {name}: {detail(exc)}")
             self.failed = True
+            self.failures.append((name, exc))
             if setup and isinstance(exc, MissingRepoSetup):
                 repo, item = setup
                 self.needs_setup.setdefault(repo, set()).add(item)
@@ -685,6 +687,19 @@ def kit_label(hub, create):
     ensure_label(repo, f"from:{hub.name}", repo_labels(repo), create)
 
 
+def check_names(workflows):
+    """A pattern for each check that the jobs report. The hub commands have no YAML parser: this reads block style."""
+    lines = re.sub(r"(?m)^\s*(?:#.*)?\n", "", workflows + "\n")  # without comments and empty lines
+    for jobs in re.findall(r"(?m)^jobs:.*\n((?: .*\n)+)", lines):
+        for _, job, body in re.findall(r"""(?m)^( +)["']?([\w-]+)["']?: *(?:[#&].*)?\n((?:\1 .*\n)*)""", jobs):
+            indent = re.match(" *", body)[0]
+            keys = dict(re.findall(rf"""(?m)^{indent}([\w-]+): *(".*?"|'.*?'|.*?)(?: +#.*)? *$""", body))
+            words = re.split(r"\$\{\{.*?\}\}", keys.get("name", "").strip("\"'") or job)  # the name replaces the ID
+            matrix = "strategy" in keys and "matrix:" in body and len(words) == 1  # GitHub adds its values to the name
+            if any(words):  # a name that is only an expression does not show its check
+                yield ".+".join(map(re.escape, words)) + r" \(.+\)" * matrix + " / .+" * ("uses" in keys)
+
+
 def check_repo(report, hub, repo, check, create_labels):
     """Report the repo's setup items. Return its visibility, or None when the check could not read it."""
     visibility = None
@@ -708,14 +723,12 @@ def check_repo(report, hub, repo, check, create_labels):
         if form.get("type") != "file":
             raise MissingRepoSetup("expected .github/ISSUE_TEMPLATE/task.yml")
     with report.item(f"{repo} test run on main", setup=(repo, "form")):  # the same first PR adds both
-        query = ('query={ repository(owner: "%s", name: "%s") { '
-                 'object(expression: "refs/heads/main:.github/workflows") { ... on Tree { entries { object { '
-                 "... on Blob { text } } } } } } }") % tuple(repo.split("/"))
+        query = ('query={ repository(owner: "%s", name: "%s") { object(expression: "refs/heads/main:.github/workflows"'
+                 ") { ... on Tree { entries { object { ... on Blob { text } } } } } } }") % tuple(repo.split("/"))
         texts = command("gh", "api", "graphql", "-f", query, "--jq",
                         ".data.repository.object.entries[]?.object.text // empty")
-        job = re.escape(re.split(r" [(/]", check)[0])  # a matrix adds " (...)" to the name, a called workflow " / ..."
-        if not re.search(rf"""(?m)^ +(?:["']?{job}["']?:|name: *["']?{job}["']?)\s*(?:[#(/]|$)""", texts):
-            raise MissingRepoSetup(f"no workflow in .github/workflows has the job {check!r}")
+        if not any(re.fullmatch(pattern, check) for pattern in check_names(texts)):
+            raise MissingRepoSetup(f"no job in .github/workflows reports the check {check!r}")
     labels = None
     with report.item(f"{repo} autopilot label list"):
         labels = repo_labels(repo)

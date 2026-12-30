@@ -32,6 +32,8 @@ with (root / "calls").open("a") as log:
     print(json.dumps(args), file=log)
 for part, error in state.get("errors", {}).items():  # GitHub does not answer a call that holds the part
     if part in " ".join(args):
+        if state.get("errors_once"):  # GitHub answers the same call again
+            (root / "state").write_text(json.dumps(state | {"errors": {}}))
         sys.exit(error)
 if args == ["--version"]:
     print("gh version " + state.get("version", "2.104.0") + " (2026-11-12)")
@@ -554,21 +556,35 @@ def failures_of_check(hub, capsys, check="ci", **updates):
     return failures, [line.split()[0] for line in steps.splitlines()]
 
 
+MATRIX = "    strategy:\n      matrix:\n        python: ['3.11', '3.12']\n"
+
+
 @pytest.mark.parametrize("workflow", [
     None, "name: ci\njobs:\n  lint:\n", "jobs:\n  ci-lint:\n    name: ci lint\n", "jobs:\n#  ci:\n  lint:\n",
-    "on:\n  push:\n    branches: [ci]\njobs:\n  lint:\n    env:\n      ci: true\n"],
-    ids=["no-workflow", "workflow-name", "longer-names", "comment", "other-places"])
+    "on:\n  push:\n    branches: [ci]\njobs:\n  lint:\n    env:\n      ci: true\n",
+    "jobs:\n  ci:\n    name: Tests\n", "jobs:\n  ci:  # the tests\n\n # old\n    steps: []\n    name: 'Tests' # ci\n",
+    "jobs:\n  lint:\n    steps:\n    - uses: a/b\n      name: ci\n      with:\n        name: ci\n",
+    "jobs:\n  ci:\n" + MATRIX, "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n",
+    "jobs:\n  test:\n    name: ${{ matrix.name }}\n" + MATRIX,
+    "jobs:\n  ci:\n    name: Tests\n\nname: ci\njobs:\n  lint:\n    steps: []\nenv:\n  ci:\n"],
+    ids=["no-workflow", "workflow-name", "longer-names", "comment", "other-places", "name-replaces-id",
+         "name-after-other-keys", "step-name", "matrix", "called-workflow", "name-from-matrix", "two-workflows"])
 def test_check_names_a_test_run_that_is_missing_beside_the_issue_form(offline, capsys, workflow):
     assert failures_of_check(offline, capsys, workflow=workflow) == (
-        ["FAIL team/product test run on main: no workflow in .github/workflows has the job 'ci'"], ["2.", "3."])
+        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."])
 
 
 @pytest.mark.parametrize(("check", "workflow"), [
     ("ci", "jobs:\n  ci:\n"), ("ci", "jobs:\r\n    'ci':  # the tests\r\n"), ("ci", 'jobs:\n  test:\n    name: "ci"\n'),
-    ("ci (3.11)", "jobs:\n  ci:\n"), ("ci (3.11)", "jobs:\n  test:\n    name: ci (${{ matrix.python }})\n"),
+    ("ci", "jobs:\n  ci:\n    steps:\n      - name: Tests\n        with:\n          name: Tests\n"),
+    ("ci", "jobs:\n  lint:\n    name: Lint\n\n  ci: &tests\n    # name: Tests\n    name:\n    steps: []\n"),
+    ("ci", "jobs:\n  lint:\n    steps: []\nname: Lint\njobs:\n    test:\n        name: ci # the tests\n"),
+    ("Tests", "jobs:\n  ci:\n    name: Tests\n"), ("ci (3.11)", "jobs:\n  ci:\n" + MATRIX),
+    ("ci (3.11)", "jobs:\n  test:\n    name: ci\n" + MATRIX),
+    ("ci (3.11)", "jobs:\n  test:\n    name: ci (${{ matrix.python }})\n" + MATRIX),
     ("ci / test", "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n"), ("a.b", "jobs:\n  x:\n    name: a.b\n")])
 def test_check_finds_the_job_of_the_required_check(offline, capsys, check, workflow):
-    """A matrix and a reusable workflow add to the name of the job."""
+    """The name of a job replaces its ID. A matrix and a called workflow add to the name."""
     assert failures_of_check(offline, capsys, check, workflow=workflow) == ([], [])
 
 
