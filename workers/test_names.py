@@ -308,6 +308,16 @@ def test_a_file_in_a_folder_that_git_cannot_read_is_not_missing(checkout):
     assert names.split("docs/a.md", names.read(checkout, head, "docs/a.md")) == {"*": None}
 
 
+def test_only_a_file_that_git_cannot_read_shows_a_reason(checkout, capsys):
+    first, gone = commit(checkout, {"a.py": "LIMIT = 1\n"}), commit(checkout, {"a.py": None})
+    names.changed_names(checkout, first, gone)
+    assert capsys.readouterr() == ("", "")
+    lose(checkout, f"{first}:a.py")
+    names.changed_names(checkout, first, gone)
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith("names: a.py counts as one name: fatal: ") and err.count("\n") == 1 and first in err
+
+
 def test_a_submodule_is_one_name(checkout):
     """A commit has only the number of its submodule's commit, so Git cannot read a file there."""
     commits = [commit(checkout, {"a.md": "# One\n"})]
@@ -331,6 +341,16 @@ def test_a_submodule_is_one_name(checkout):
     # The other lines of an import still count for nothing, as an import on a line of its own does.
     ("def load(): from plugin import (\n    one)\n", "def load(): from plugin import (\n    one,\n    two)\n", {}),
     ("def load():\n    import plugin\n", "def load():\n    import other\n", {}),
+    # So does an import on the line of its function. The rest of this line counts.
+    ("def load(): import plugin\n", "def load(): import other\n", {}),
+    ("def load(): import plugin\n", "def load(): import plugin  # why\n", {}),
+    ("def load(): import plugin\n", "def load(): from .other import (  # why\n    one)\n", {}),
+    ("class Tool: from plugin import run\n", "class Tool: from other import run\n", {}),
+    ("async def load(): import a; from b import c\n", "async def load(): from d import e\n", {}),
+    ("def load(): import a; return 1\n", "def load(): import b, c; return 1\n", {}),
+    ("def load(): import a; return 1\n", "def load(): import a; return 2\n", {"load": False}),
+    ("def load(): run(); import a; stop()\n", "def load(): run(); stop()\n", {}),
+    ("def load(): run()\n", "def load(): run(); import a\n", {}),
 ])
 def test_a_function_on_one_line_with_an_import_is_a_name(checkout, before, after, changed):
     first, second = (commit(checkout, {"a.py": f"LIMIT = 1\n{text}"}) for text in (before, after))
@@ -593,6 +613,18 @@ def test_a_failed_git_command_ends_with_its_reason(checkout, monkeypatch, broken
     with pytest.raises(SystemExit) as end:
         names.main(["--repo", str(checkout)])
     assert end.value.code == f"names: fatal: {broken} is broken"
+
+
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+@pytest.mark.parametrize("broken", ["show", "ls-tree"])
+def test_a_failed_read_shows_its_reason_and_the_report_goes_on(checkout, monkeypatch, capsys, broken, stream):
+    """#11 adds b.toml. Its parent does not have the file, and only `git ls-tree` can tell that."""
+    history = merge_history(checkout, [(11, {1: "### Changes\n- b.toml: *"}, {"b.toml": "x = 1\n"})])
+    use_github(monkeypatch, *history, broken=broken, stream=stream)
+    names.main(["--repo", str(checkout)])
+    out, err = capsys.readouterr()
+    assert "- #11 changed names that its issue does not list: none" in out.splitlines()
+    assert err == f"names: b.toml counts as one name: fatal: {broken} is broken\n"
 
 
 # Item 7: the launcher, autopilot and the merge use only Allowed paths

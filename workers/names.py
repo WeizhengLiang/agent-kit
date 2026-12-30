@@ -4,6 +4,7 @@ import argparse
 import ast
 import os
 import re
+import sys
 from collections import namedtuple
 from itertools import accumulate, chain, pairwise
 from pathlib import Path
@@ -62,10 +63,9 @@ def split(path, text):
     except (SyntaxError, ValueError, RecursionError):
         return {WHOLE: None}
     named = {node.lineno for node in ast.walk(tree) if hasattr(node, "decorator_list")}  # functions and classes
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):  # from here on, an import is an empty line
-            first = node.lineno + (node.lineno in named)  # but `def load(): import plugin` stays
-            lines[first:node.end_lineno + 1] = [""] * (node.end_lineno + 1 - first)
+    for i in {i for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+              for i in range(node.lineno, node.end_lineno + 1)}:  # now empty, but `def f(): import a` is `def f():`
+        lines[i] = re.sub(r"(?<=[:;])\s*(import|from)\b[^;#]*(;|#.*)?", "", lines[i]).rstrip(";") * (i in named)
     top_comment = [*accumulate(range(len(lines) + 1), lambda top, i: top if re.match(r"\s*(#|$)", lines[i - 1]) else i)]
     tree.names = {WHOLE}
     for outer in ast.walk(tree):  # a statement comes after the one around it, so a line keeps its innermost name
@@ -86,10 +86,11 @@ def split(path, text):
 def read(checkout, commit, path):
     """The text of a file, or None when the commit does not have it. A file that Git cannot read is one name."""
     file = github.run(["git", "show", f"{commit}:{path}", "--"], cwd=checkout, check=False, errors="surrogateescape")
-    if not file.returncode:
-        return file.stdout
-    entry = github.run(["git", "--literal-pathspecs", "ls-tree", commit, "--", path], cwd=checkout, check=False)
-    return f"\udcff{commit}" if entry.returncode or entry.stdout else None  # no UTF-8, and different in each commit
+    entry = file.returncode and github.run(["git", "ls-tree", commit, f":(literal){path}"], cwd=checkout, check=False)
+    if failed := entry and (entry if entry.returncode else entry.stdout and file):  # empty when the path is not there
+        print(f"names: {path} counts as one name:", *(failed.stderr or failed.stdout).split(), file=sys.stderr)
+        return f"\udcff{commit}"  # no UTF-8, and different in each commit
+    return None if file.returncode else file.stdout
 
 
 def changed_names(checkout, old, new):
@@ -119,9 +120,8 @@ def watch(checkout):
             continue
         pr, lists = prs[commit]["number"], listed("\n".join(bodies[n] for n in numbers))
         changed = changed_names(checkout, parent, commit)
-        missing = [f"{path}: {name}" for path, found in changed.items() for name, new in found.items() if not any(
-            own in (WHOLE, NEW * new, name) or own[0] != "#" and name.startswith(f"{own}.")
-            for at, own in lists.changes if at == path)]
+        missing = [f"{path}: {y}" for path, found in changed.items() for y, new in found.items() if not any(
+            x in (WHOLE, NEW * new, y) or x[0] != "#" and y.startswith(f"{x}.") for p, x in lists.changes if p == path)]
         rows.append(f"- #{pr} changed names that its issue does not list: {', '.join(missing) or 'none'}")
         if last and last[4] == parent and last[2].keys() & changed.keys():
             there = {file: split(file, read(checkout, last[3], file)) for file in dict(chain(*last[1], *lists))}
