@@ -372,6 +372,8 @@ def hub_item(answers, agreed, new_hub):
         """A check's report and output. A read that GitHub does not answer shows no missing part, so it stops setup."""
         with redirect_stdout(io.StringIO()) as out:
             check(report := new_hub.Report(), hub.resolve(), *args, create_labels=False)
+            if check is new_hub.check_repo:  # check_hub() reads the guides itself
+                new_hub.check_agent_guide(report, repo)
         if report.unanswered:
             raise ValueError("\n".join(f"could not check {read}" for read in report.unanswered))
         return report, out.getvalue()
@@ -470,7 +472,7 @@ def main(argv=None):
     for item in items:
         # A worker home that setup repaired can have stopped the update, which adds what the first project misses.
         again = item is project and update in items and blocker is None and UPDATED not in os.environ
-        problem = again and attempt(update.fix) or attempt(item.check)
+        problem = again and Failed(attempt(update.fix) or "") or attempt(item.check)  # a refusal stops the project too
         if problem and item.fix and blocker is None and not (item is project and isinstance(problem, Failed)):
             problem = attempt(item.fix) or attempt(item.check)
             os.environ.pop(UPDATED, None)  # a repair can complete a project, so the last item's fix updates again

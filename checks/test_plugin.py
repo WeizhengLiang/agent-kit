@@ -611,7 +611,7 @@ STEPS = {"merge": "Allow only squash merges", "form": "Merge one pull request wi
          "workflow": "Merge the test run, the workflow that tests each change.",
          "protection": "Protect the main branch", "labels": "Create the kit's labels"}
 DONE = {"merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False}, "form": True,
-        "workflow": "jobs:\n  ci:\n", "protection": {"strict": True, "contexts": ["ci"]},
+        "workflow": "on: pull_request\njobs:\n  ci:\n", "protection": {"strict": True, "contexts": ["ci"]},
         "labels": ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2", "autopilot-invalid-review-1",
                    "autopilot-invalid-review-2"]}
 
@@ -638,7 +638,7 @@ def test_setup_names_the_steps_on_github_before_it_starts_with_an_existing_repo(
     assert "First setup for team/product" in next_step(started)
 
 
-@pytest.mark.parametrize("workflow", ["jobs:\n  ci:\n    name: Tests\n", {"ci.yml.disabled": DONE["workflow"]}],
+@pytest.mark.parametrize("workflow", [DONE["workflow"] + "    name: Tests\n", {"ci.yml.disabled": DONE["workflow"]}],
                          ids=["another-check", "no-workflow-file"])
 def test_setup_lists_the_test_run_when_no_workflow_reports_its_check(tmp_path, workflow):
     """A job with the ID `ci` and the name `Tests` reports the check `Tests`, so autopilot would wait for `ci`. GitHub
@@ -648,6 +648,22 @@ def test_setup_lists_the_test_run_when_no_workflow_reports_its_check(tmp_path, w
     assert asked.startswith("answer yes or no: ") and [
         part for part, text in STEPS.items() if text in asked] == ["workflow"]
     assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
+PUSH_TO_MAIN = "name: Tests\n\non:\n  push:\n    branches: [main]\n\njobs:\n  ci:\n    runs-on: ubuntu-latest\n"
+
+
+def test_setup_lists_the_test_run_when_its_workflow_runs_only_on_pushes_to_main(tmp_path):
+    """Issue #232, item 1. GitHub reports no check for a pull request then. A push without a filter runs for each."""
+    home, setup = existing_repo(tmp_path, **DONE | {"workflow": PUSH_TO_MAIN})
+    asked = next_step(setup())
+    assert asked.startswith("answer yes or no: ") and [
+        part for part, text in STEPS.items() if text in asked] == ["workflow"]
+    assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+    started = next_step(say_yes(setup))
+    assert "no job in .github/workflows reports the check 'ci' for a pull request\n" in started
+    gh_state(tmp_path, workflow=PUSH_TO_MAIN.replace("    branches: [main]\n", ""))
+    assert setup().returncode == 0
 
 
 def changes_nothing_on_github(tmp_path):
@@ -712,6 +728,39 @@ def test_a_yes_starts_nothing_when_github_does_not_answer_a_read(tmp_path):
     failed = say_yes(setup)
     assert "test run on main: gh: Bad Gateway (HTTP 502)" in next_step(failed) and "yes or no" not in failed.stdout
     assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
+@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "repo-without-parts"])
+@pytest.mark.parametrize("guide", ["AGENTS.md", "CLAUDE.md"])
+def test_setup_asks_and_starts_nothing_when_github_does_not_answer_a_read_of_a_guide(tmp_path, parts, guide):
+    """Issue #232, item 2. The hub check reads the guides too, but only after the installation."""
+    error = "gh: Service Unavailable (HTTP 503)"
+    home, setup = existing_repo(tmp_path, **parts | {"errors": {f"contents/{guide}": error}})
+    for run in (setup, partial(say_yes, setup)):
+        failed = run()
+        assert failed.returncode == 1 and "yes or no" not in failed.stdout
+        assert next_step(failed) == (f"fix {project_label(tmp_path / 'dev/product')}:\n  could not check team/product "
+                                     f"agent guide on main, {guide}: {error}")
+        assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+    gh_state(tmp_path, errors={})
+    again = setup()
+    assert again.returncode == 0 if parts else next_step(again).startswith("answer yes or no: ")
+
+
+@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "repo-without-parts"])
+def test_a_guide_that_is_missing_adds_no_step_and_no_question(tmp_path, parts):
+    home, setup = existing_repo(tmp_path, **parts)
+    if not parts:
+        complete = next_step(setup())
+        gh_state(tmp_path, guides={})
+        assert next_step(setup()) == complete and complete.startswith("answer yes or no: ")
+        return
+    gh_state(tmp_path, guides={})
+    assert setup().returncode == 0
+    check = subprocess.run([sys.executable, str(home / ".agent-kit/agent-kit/workers/new_hub.py"), "--hub",
+                            str(tmp_path / "dev/product"), "--check"], env=setup.env, capture_output=True, text=True)
+    assert check.returncode == 0
+    assert "WARN team/product agent guide on main: AGENTS.md is missing, CLAUDE.md is missing\n" in check.stdout
 
 
 @pytest.mark.parametrize("registered", [True, False])
@@ -1095,6 +1144,26 @@ def test_setup_says_why_the_update_after_a_repaired_worker_home_cannot_run(tmp_p
         f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in {hub}. "
         "Try again later, when it has ended")
     assert (hub / ".claude/settings.json").read_bytes() == before
+
+
+def test_setup_clones_no_checkout_when_its_second_update_waits_for_kit_work(tmp_path):
+    """Issue #232, item 3. The first update stopped at a worker home, which setup repaired. The checkout is gone, and
+    only the update could have changed the project."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    hub = tmp_path / "dev/product"
+    drop_hook(hub)
+    shutil.rmtree(hub / "product")
+    offline_once(tmp_path, home)
+    (tmp_path / "bin/ps").write_text(  # the work begins when the first update has ended
+        f"#!/bin/sh\n[ ! -e {tmp_path}/failed-once ] || echo '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
+    before, count = snapshot(hub), len(calls(tmp_path))
+    waiting = setup()
+    assert waiting.returncode == 1 and state_of(waiting, "Codex worker home") == "done"
+    assert next_step(waiting) == (f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in "
+                                  f"{hub}. Try again later, when it has ended")
+    assert snapshot(hub) == before and not any(cmd[:2] == ["repo", "clone"] for cmd in calls(tmp_path)[count:])
+    (tmp_path / "bin/ps").write_text("#!/bin/sh\n")
+    assert setup().returncode == 0 and (hub / "product/.git").is_dir()
 
 
 def test_setup_does_not_update_again_while_an_earlier_step_waits_for_the_user(tmp_path):

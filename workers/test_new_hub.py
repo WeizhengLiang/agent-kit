@@ -76,17 +76,19 @@ elif args[:2] == ["auth", "status"] and "--json" in args:
                "scopes": state.get("scopes", "gist, read:org, repo, workflow")}
     print(json.dumps({"hosts": {"github.com": [account]} if state["login"] else {}}))
 elif args[:3] == ["api", "graphql", "-f"] and args[4:] == [
-        "--jq", '.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty']:
+        "--jq", '[.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty]']:
     # The text of each workflow file: the one that --create-repo pushed, else the state's, by name or only the text.
     query = args[3]
     assert query.startswith('query={ repository(owner: "') and query.count("{") == query.count("}"), query
     assert 'object(expression: "refs/heads/main:.github/workflows")' in query, query
     assert "entries { name object {" in query, query
     if remote.exists():
-        print(subprocess.check_output(["git", "--git-dir", remote, "show", "main:.github/workflows/ci.yml"], text=True))
-    elif workflow := state.get("workflow"):
+        files = {"ci.yml": subprocess.check_output(
+            ["git", "--git-dir", remote, "show", "main:.github/workflows/ci.yml"], text=True)}
+    else:
+        workflow = state.get("workflow") or {}
         files = workflow if isinstance(workflow, dict) else {"ci.yml": workflow}
-        print(*[text for name, text in files.items() if name.endswith((".yml", ".yaml"))], sep="\\n")
+    print(json.dumps([text for name, text in files.items() if name.endswith((".yml", ".yaml"))]))
 elif args[0] == "api" and args[1:-1] in ([], ["-H", "Accept: application/vnd.github.raw+json"]):
     endpoint = args[-1]
     if endpoint.endswith("/branches/main/protection"):
@@ -202,7 +204,7 @@ print(json.dumps({"installed": [{"pluginId": "pstack@cursor-plugins", "enabled":
     codex.chmod(0o755)
     state = {"exists": True, "login": True, "protection": {"strict": True, "contexts": ["ci"]},
              "merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False},
-             "form": True, "workflow": "jobs:\n  ci:\n  check:\n  build:\n", "labels": LABELS,
+             "form": True, "workflow": "on: pull_request\njobs:\n  ci:\n  check:\n  build:\n", "labels": LABELS,
              "kit_labels": [*LABELS, "from:hub with spaces"]}
     (tmp_path / "state").write_text(json.dumps(state))
     return tmp_path / "hub with spaces"
@@ -559,45 +561,99 @@ def failures_of_check(hub, capsys, check="ci", **updates):
 
 
 MATRIX = "    strategy:\n      matrix:\n        python: ['3.11', '3.12']\n"
+NO_TEST_RUN = (["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci' for a pull "
+                "request"], ["2.", "3."])
+
+
+def on_pull_requests(workflow):
+    """The same workflow, or each of the files, with the trigger that makes GitHub run it for a pull request."""
+    if isinstance(workflow, dict):
+        return {name: on_pull_requests(text) for name, text in workflow.items()}
+    return workflow and "on: pull_request\n" + workflow
 
 
 @pytest.mark.parametrize("workflow", [
     None, "name: ci\njobs:\n  lint:\n", "jobs:\n  ci-lint:\n    name: ci lint\n", "jobs:\n#  ci:\n  lint:\n",
-    "on:\n  push:\n    branches: [ci]\njobs:\n  lint:\n    env:\n      ci: true\n",
+    "defaults:\n  ci:\njobs:\n  lint:\n    env:\n      ci: true\n",
     "jobs:\n  ci:\n    name: Tests\n", "jobs:\n  ci:  # the tests\n\n # old\n    steps: []\n    name: 'Tests' # ci\n",
     "jobs:\n  lint:\n    steps:\n    - uses: a/b\n      name: ci\n      with:\n        name: ci\n",
     "jobs:\n  ci:\n" + MATRIX, "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n",
     "jobs:\n  test:\n    name: ${{ matrix.name }}\n" + MATRIX,
-    "jobs:\n  ci:\n    name: Tests\n\nname: ci\njobs:\n  lint:\n    steps: []\nenv:\n  ci:\n"],
+    {"a.yml": "jobs:\n  ci:\n    name: Tests\n", "b.yml": "name: ci\njobs:\n  lint:\n    steps: []\nenv:\n  ci:\n"}],
     ids=["no-workflow", "workflow-name", "longer-names", "comment", "other-places", "name-replaces-id",
          "name-after-other-keys", "step-name", "matrix", "called-workflow", "name-from-matrix", "two-workflows"])
 def test_check_names_a_test_run_that_is_missing_beside_the_issue_form(offline, capsys, workflow):
-    assert failures_of_check(offline, capsys, workflow=workflow) == (
-        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."])
+    assert failures_of_check(offline, capsys, workflow=on_pull_requests(workflow)) == NO_TEST_RUN
 
 
 @pytest.mark.parametrize(("check", "workflow"), [
     ("ci", "jobs:\n  ci:\n"), ("ci", "jobs:\r\n    'ci':  # the tests\r\n"), ("ci", 'jobs:\n  test:\n    name: "ci"\n'),
     ("ci", "jobs:\n  ci:\n    steps:\n      - name: Tests\n        with:\n          name: Tests\n"),
     ("ci", "jobs:\n  lint:\n    name: Lint\n\n  ci: &tests\n    # name: Tests\n    name:\n    steps: []\n"),
-    ("ci", "jobs:\n  lint:\n    steps: []\nname: Lint\njobs:\n    test:\n        name: ci # the tests\n"),
+    ("ci", {"a.yml": "jobs:\n  lint:\n    steps: []\n", "b.yml": "jobs:\n    test:\n        name: ci # the tests\n"}),
     ("Tests", "jobs:\n  ci:\n    name: Tests\n"), ("ci (3.11)", "jobs:\n  ci:\n" + MATRIX),
     ("ci (3.11)", "jobs:\n  test:\n    name: ci\n" + MATRIX),
     ("ci (3.11)", "jobs:\n  test:\n    name: ci (${{ matrix.python }})\n" + MATRIX),
     ("ci / test", "jobs:\n  ci:\n    uses: ./.github/workflows/test.yml\n"), ("a.b", "jobs:\n  x:\n    name: a.b\n")])
 def test_check_finds_the_job_of_the_required_check(offline, capsys, check, workflow):
     """The name of a job replaces its ID. A matrix and a called workflow add to the name."""
-    assert failures_of_check(offline, capsys, check, workflow=workflow) == ([], [])
+    assert failures_of_check(offline, capsys, check, workflow=on_pull_requests(workflow)) == ([], [])
 
 
 @pytest.mark.parametrize(("names", "found"), [
     (["ci.yml"], True), (["ci.yaml"], True), (["ci.yml.disabled", "ci.yml"], True), (["ci.yml.disabled"], False),
     (["ci.yaml.bak", "ci.yml~", "README.md", "ciyml", "yml"], False)])
 def test_only_a_file_that_github_runs_counts_as_a_test_run(offline, capsys, names, found):
-    failures, steps = failures_of_check(offline, capsys, workflow={
-        "lint.yml": "jobs:\n  lint:\n", **dict.fromkeys(names, "jobs:\n  ci:\n")})
-    assert (failures, steps) == (([], []) if found else (
-        ["FAIL team/product test run on main: no job in .github/workflows reports the check 'ci'"], ["2.", "3."]))
+    assert failures_of_check(offline, capsys, workflow=on_pull_requests({
+        "lint.yml": "jobs:\n  lint:\n", **dict.fromkeys(names, "jobs:\n  ci:\n")})) == (
+        ([], []) if found else NO_TEST_RUN)
+
+
+# Issue #232, item 1: a workflow that never runs for a pull request is no test run
+
+JOBS = "jobs:\n  ci:\n    steps: []\n"
+
+
+@pytest.mark.parametrize("trigger", [
+    pytest.param("on:\n  push:\n    branches: [main]\n", id="main"),
+    pytest.param("on:\n  push:\n    branches:\n    - main\n    - 'release/*'\n", id="list-of-branches"),
+    pytest.param("on:\n  push: {branches: [main]}\n", id="branches-in-flow-style"),
+    pytest.param("on: {push: {branches: [main]}, workflow_dispatch: {}}\n", id="flow-style"),
+    pytest.param("'on':\r\n  push:\r\n    branches: [main]\r\n", id="quoted-key-and-crlf"),
+    pytest.param("on:\n  push:  # not for a pull_request\n    # all\n    branches: [main]\n", id="comments"),
+    pytest.param("on: workflow_dispatch  # no push, no pull_request\n", id="comment-after-the-event"),
+    pytest.param("on:\n  push:\n    tags: ['*']\n", id="tags"),
+    pytest.param("on:\n  push:\n    branches: [main]\n    tags: ['*']\n", id="main-and-tags"),
+    pytest.param("on: [workflow_dispatch, workflow_call]\n", id="other-events"),
+    pytest.param("on:\n  - schedule\n  - pull_request_review\n", id="list-of-other-events"),
+    pytest.param("on:\n  workflow_dispatch:\n    inputs:\n      push:\n      pull_request:\n", id="names-of-inputs"),
+    pytest.param("", id="no-event")])
+def test_a_workflow_that_never_runs_for_a_pull_request_is_no_test_run(offline, capsys, trigger):
+    """GitHub reports no check for a pull request then, so autopilot would wait for it without an end."""
+    assert failures_of_check(offline, capsys, workflow={
+        "ci.yml": trigger + JOBS, "lint.yml": "jobs:\n  lint:\non: [push, pull_request]\n"}) == NO_TEST_RUN
+
+
+@pytest.mark.parametrize("trigger", [
+    pytest.param("on: pull_request\n", id="pull_request"), pytest.param("on: push\n", id="push"),
+    pytest.param("on: [workflow_dispatch, push]\n", id="events-in-flow-style"),
+    pytest.param("on: [\n  workflow_dispatch,\n  pull_request\n]\n", id="events-on-more-lines"),
+    pytest.param("on:\n  - push\n  - workflow_dispatch\n", id="list"),
+    pytest.param("on:\n- workflow_dispatch\n- pull_request\n", id="list-without-indent"),
+    pytest.param("on:\n  push:\n    branches: [main]\n  pull_request:\n", id="main-and-pull_request"),
+    pytest.param("on:\n  pull_request:\n    branches: [main]\n  push:\n    branches: [main]\n", id="base-branch"),
+    pytest.param("on: {push: {branches: [main]}, pull_request: {branches: [main]}}\n", id="flow-style"),
+    pytest.param("on:\n  pull_request_target:\n", id="pull_request_target"),
+    pytest.param('"on":\r\n  pull_request:\r\n', id="quoted-key-and-crlf"),
+    pytest.param("on:\n    push:  # branches: all\n    workflow_dispatch:\n", id="push-in-block-style"),
+    pytest.param("on:\n  push:\n    paths: ['src/**']\n", id="push-with-paths"),
+    pytest.param("on:\n  push:\n    branches: ['**']\n    tags: [v1]\n", id="every-branch"),
+    pytest.param("on:\n  push:\n    branches-ignore: [main]\n", id="every-branch-but-main")])
+@pytest.mark.parametrize("last", [False, True], ids=["before-the-jobs", "after-the-jobs"])
+def test_a_workflow_that_runs_for_a_pull_request_is_a_test_run(offline, capsys, trigger, last):
+    assert failures_of_check(offline, capsys, workflow={
+        "a.yml": "on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n",
+        "ci.yml": JOBS + trigger if last else trigger + JOBS}) == ([], [])
 
 
 def test_the_report_of_a_hub_check_keeps_the_reads_that_github_did_not_answer(offline, capsys):

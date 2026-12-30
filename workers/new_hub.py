@@ -688,9 +688,20 @@ def kit_label(hub, create):
     ensure_label(repo, f"from:{hub.name}", repo_labels(repo), create)
 
 
-def check_names(workflows):
-    """A pattern for each check that the jobs report. The hub commands have no YAML parser: this reads block style."""
-    lines = re.sub(r"(?m)^\s*(?:#.*)?\n", "", workflows + "\n")  # without comments and empty lines
+def check_names(workflow):
+    """A pattern for each check that the jobs report for a pull request. The hub commands have no YAML parser: this
+    reads block style, and the events in flow style too."""
+    lines = re.sub(r"(?m)^\s*(?:#.*)?\n", "", workflow.replace("\r", "") + "\n")  # without comments and empty lines
+    on = re.sub(" #.*", "", "".join(re.findall(r"""(?m)^["']?on["']?:(.*\n(?:[ -].*\n)*)""", lines)))
+    first, _, block = on.partition("\n")
+    indent = re.match(" *", block)[0]
+    events = dict(re.findall(r"""(\w+)["']?(?:: *(\{.*?\}))?""", first)  # each event with the text of its filters
+                  + re.findall(rf"""(?m)^{indent}[- "']*(\w+)(.*\n(?:{indent} .*\n)*)""", block))
+    push = events.get("push", "tags:")  # no push event is like a push of only tags: it runs for no branch
+    every_branch = r"""branches-ignore|branches["']?:[^:]*["']\*\*?["']"""
+    if not ({"pull_request", "pull_request_target"} & events.keys() or re.search(every_branch, push)
+            or not re.search(r"(branches|tags)\S*:", push)):
+        return  # GitHub reports none of its checks for a pull request
     for jobs in re.findall(r"(?m)^jobs:.*\n((?: .*\n)+)", lines):
         for _, job, body in re.findall(r"""(?m)^( +)["']?([\w-]+)["']?: *(?:[#&].*)?\n((?:\1 .*\n)*)""", jobs):
             indent = re.match(" *", body)[0]
@@ -726,10 +737,10 @@ def check_repo(report, hub, repo, check, create_labels):
     with report.item(f"{repo} test run on main", setup=(repo, "workflow")):
         query = ('query={ repository(owner: "%s", name: "%s") { object(expression: "refs/heads/main:.github/workflows"'
                  ") { ... on Tree { entries { name object { ... on Blob { text } } } } } } }") % tuple(repo.split("/"))
-        texts = command("gh", "api", "graphql", "-f", query, "--jq",  # GitHub runs no file with another ending
-                        '.data.repository.object.entries[]? | select(.name | test("[.]ya?ml$")) | .object.text // empty')
-        if not any(re.fullmatch(pattern, check) for pattern in check_names(texts)):
-            raise MissingRepoSetup(f"no job in .github/workflows reports the check {check!r}")
+        texts = command("gh", "api", "graphql", "-f", query, "--jq", "[.data.repository.object.entries[]? | "
+                        'select(.name | test("[.]ya?ml$")) | .object.text // empty]')  # GitHub runs no other ending
+        if not any(re.fullmatch(pattern, check) for text in json.loads(texts) for pattern in check_names(text)):
+            raise MissingRepoSetup(f"no job in .github/workflows reports the check {check!r} for a pull request")
     labels = None
     with report.item(f"{repo} autopilot label list", setup=(repo, "labels")):
         labels = repo_labels(repo)
