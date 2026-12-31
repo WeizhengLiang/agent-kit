@@ -776,20 +776,34 @@ def test_setup_asks_and_starts_nothing_when_github_does_not_answer_a_read_of_a_g
     assert again.returncode == 0 if parts else next_step(again).startswith("answer yes or no: ")
 
 
-@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "repo-without-parts"])
-def test_a_guide_that_is_missing_adds_no_step_and_no_question(tmp_path, parts):
+@pytest.mark.parametrize(("parts", "guides", "problems"), [
+    (DONE, {}, "AGENTS.md is missing, CLAUDE.md is missing"), ({}, {}, "AGENTS.md is missing, CLAUDE.md is missing"),
+    (DONE, {"CLAUDE.md": "@AGENTS.md\n"}, "AGENTS.md is missing"),
+    (DONE, {"AGENTS.md": "# Agent guide\n"}, "CLAUDE.md is missing")],
+    ids=["ready-repo", "repo-without-parts", "no-AGENTS.md", "no-CLAUDE.md"])
+def test_setup_warns_about_a_missing_guide_and_does_not_stop_for_it(tmp_path, parts, guides, problems):
+    """Issue #232, item 2. The warning is in setup's own output, above the line of the project. It adds no step."""
     home, setup = existing_repo(tmp_path, **parts)
+    hub = tmp_path / "dev/product"
     if not parts:
-        complete = next_step(setup())
-        gh_state(tmp_path, guides={})
-        assert next_step(setup()) == complete and complete.startswith("answer yes or no: ")
-        return
-    gh_state(tmp_path, guides={})
-    assert setup().returncode == 0
-    check = subprocess.run([sys.executable, str(home / ".agent-kit/agent-kit/workers/new_hub.py"), "--hub",
-                            str(tmp_path / "dev/product"), "--check"], env=setup.env, capture_output=True, text=True)
-    assert check.returncode == 0
-    assert "WARN team/product agent guide on main: AGENTS.md is missing, CLAUDE.md is missing\n" in check.stdout
+        complete = setup()
+        assert "warning" not in complete.stdout
+    gh_state(tmp_path, guides=guides)
+
+    def warns(done):
+        lines = done.stdout.splitlines()
+        warning, = [i for i, line in enumerate(lines) if line.startswith("  warning ")]
+        assert lines[warning].startswith(f"  warning  team/product agent guide on main: {problems}. ")
+        assert project_label(hub) in lines[warning + 1]
+        return done
+
+    first = warns(setup())
+    if parts:
+        assert first.returncode == 0 and set(panel(first).values()) == {"done"} and (hub / "hub.toml").is_file()
+    else:
+        assert next_step(first) == next_step(complete) and next_step(first).startswith("answer yes or no: ")
+        assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+        assert "First setup for team/product" in next_step(warns(say_yes(setup))) and (hub / "hub.toml").is_file()
 
 
 @pytest.mark.parametrize("registered", [True, False])

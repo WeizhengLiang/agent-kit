@@ -401,7 +401,9 @@ def hub_item(answers, agreed, new_hub):
         if exists:
             question = f"Shall setup start with your {want} repository {repo}, which is on GitHub already?"
             if not (hub / "hub.toml").is_file():  # each part that is not on GitHub is a step for the user
-                report, _ = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                report, out = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                for warning in re.findall(r"(?m)^WARN (.+)", out):  # a problem of a guide, which adds no step
+                    print(f"  warning  {warning}. Workers read this guide first. This warning does not stop setup")
                 steps = [step for part, step in GITHUB_STEPS.items() if part in report.needs_setup.get(repo, ())]
         else:
             question = f"Shall setup create the {want} repository {repo} on GitHub, which {READERS[want]} can read?"
