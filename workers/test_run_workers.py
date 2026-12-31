@@ -352,7 +352,8 @@ def test_only_codex_runs_without_github_login(tmp_path: Path, monkeypatch, ready
 
     monkeypatch.setattr(subprocess, "run", subprocess_run)
     for n in (1, 2):
-        run_workers.work(n, tmp_path / "repo", pstack=False, dry=False, start_point="a" * 40, engine="codex")
+        with run_workers.claim(n, tmp_path / "repo"):
+            run_workers.work(n, tmp_path / "repo", pstack=False, dry=False, start_point="a" * 40, engine="codex")
 
     assert [cmd[1] for cmd in calls if cmd[0] == "gh"] == ["issue", "issue", "pr"] * 2
     assert len(set(worker_dirs)) == 2
@@ -1013,7 +1014,7 @@ def test_lone_worker_rejects_real_staged_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     issue = {"state": "OPEN", "title": "Task", "body": "Allowed paths: src/ok.py"}
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError) as exc, run_workers.claim(1, tmp_path / "repo"):
         run_workers.work(1, tmp_path / "repo", False, False, local, start_point=SHA, engine="codex", issue=issue)
     assert repr(unexpected) in str(exc.value)
     assert not any(c[:2] in (["git", "commit"], ["git", "push"]) or c[:3] == ["gh", "pr", "create"]
@@ -1727,19 +1728,59 @@ def test_commit_of_a_stopped_launch_uses_the_open_pr_of_its_branch(github, tmp_p
         if cmd[:2] == ["git", "diff"]:
             checked.append(cmd[2:4])
         return github.run([*cmd, "--repo", "octo/repo"] if cmd[0] == "gh" else cmd, **kw)
-    line = run_workers.publish(1, issue, tmp_path / "repo-wt" / branch, branch, "codex exec", "Worker usage: 1.0 min.",
-                               run, 1e9)
+    line = run_workers.publish(1, issue, tmp_path / "repo-wt" / branch, branch, "codex exec", run, 1e9)
     assert line == f"#1: {PR_URL}" and checked == [[f"{branch}~", branch]]
     assert github.steps == ["git push", "gh pr list", *["gh pr create"] * (not found)]
 
 
-@pytest.mark.parametrize("engine", ["claude", "codex"])
-def test_commit_holds_the_text_that_a_stopped_launch_needs_for_its_pr(tmp_path, monkeypatch, ready_claude_home, engine):
-    """#235: the usage line of a run cannot be worked out again after the launch stops."""
+@pytest.mark.parametrize("pstack", [False, True], ids=["plain", "pstack"])
+@pytest.mark.parametrize(("engine", "label"), [("claude", "claude -p"), ("codex", "codex exec")])
+def test_standalone_launch_keeps_its_commit_message_and_saves_the_usage_beside_the_report(
+        tmp_path, monkeypatch, ready_claude_home, engine, label, pstack):
+    """Review of PR #237: the commit names no usage and cost, as before #235. Autopilot reads the usage line from its
+    file when the launch stops before its PR, because the line cannot be worked out again."""
     run, calls = fake()
     monkeypatch.setattr(subprocess, "run", claude_worker(run))
-    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", engine, "1"]) == 0
-    message = next(c[-1] for c in calls if c[:2] == ["git", "commit"])
-    subject, text = message.split("\n\n", 1)
-    assert subject == "Replay a hand: PokerKit! (#1)" and "\n\nWorker usage: " in text
-    assert body_of(run).startswith(f"Closes #1.\n\n{text}\n\n## Worker report\n\n")
+    options = ["--pstack", "1"] * pstack
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", engine, *options, "1"]) == 0
+    worker = f"Worker: {label}{', pstack poteto-mode' * pstack}."
+    [commit] = [c for c in calls if c[:2] == ["git", "commit"]]
+    assert commit == ["git", "commit", "-q", "-m", f"Replay a hand: PokerKit! (#1)\n\n{worker}"]
+    usage = (tmp_path / "repo-wt/logs/1.usage.txt").read_text()
+    assert usage.startswith("Worker usage: ") and len(usage.splitlines()) == 1
+    assert body_of(run).startswith(f"Closes #1.\n\n{worker}\n\n{usage}\n\n## Worker report\n\n")
+
+
+def claimed(repo):
+    try:
+        with run_workers.claim(1, repo):
+            return False
+    except run_workers.IssueChanged:
+        return True
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_launch_holds_its_claim_from_before_the_worktree_until_its_end(tmp_path, monkeypatch, fails):
+    """Autopilot takes over a folder only with this claim. The end of the launch frees it, also after a failure."""
+    base, _ = fake()
+    held = {}
+
+    def run(cmd, **kw):
+        held[" ".join(cmd[:2])] = claimed(tmp_path / "repo")
+        if fails and cmd[:2] == PUSH:
+            raise subprocess.CalledProcessError(1, cmd, stderr="denied")
+        return base(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == fails
+    steps = ["git worktree", "codex exec", "git add", "git commit", "git push", *["gh pr"] * (not fails)]
+    assert [held[step] for step in steps] == [True] * len(steps) and not claimed(tmp_path / "repo")
+
+
+def test_second_launch_of_an_issue_ends_while_the_first_one_goes_on(tmp_path, monkeypatch, capsys):
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", run)
+    with run_workers.claim(1, tmp_path / "repo"):
+        assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 1
+        assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]) == 0
+    assert capsys.readouterr().out.startswith("#1: failed: another launch of issue #1 has not ended\n#1: would run")
+    assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["codex", "exec"] for c in calls)

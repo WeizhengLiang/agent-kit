@@ -6,8 +6,10 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import nullcontext
 from contextvars import Context
 from dataclasses import asdict
+from itertools import product
 from pathlib import Path
 from time import monotonic
 
@@ -726,9 +728,10 @@ def files(folder):
 def left(claude_world, monkeypatch):
     """The Claude world with real Git, a local origin and an offline GitHub. Each worker does the next of the works in
     its worktree and then ends with exit. pushes and creates hold the errors of the next pushes and new PRs. The run
-    leaves a new PR alone, as it has needs-owner."""
+    leaves a new PR alone, as it has needs-owner. during holds, for a Git command, what happens elsewhere while it runs,
+    and after_poll does so between a poll and its item."""
     w, origin = claude_world, claude_world.repo.parent / "origin.git"
-    w.prs, w.works, w.pushes, w.creates, w.bodies, w.exit = [], [], [], [], [], 0
+    w.prs, w.works, w.pushes, w.creates, w.bodies, w.exit, w.during = [], [], [], [], [], 0, {}
     w.folder, w.logs = (w.repo.parent / "project-wt" / name for name in ("1-task-1", "logs"))
 
     def git(*args, cwd=w.repo):
@@ -764,7 +767,9 @@ def left(claude_world, monkeypatch):
             w.calls.append(cmd)
             if cmd[1] == "push" and w.pushes:
                 raise subprocess.CalledProcessError(128, cmd, stderr=w.pushes.pop(0))
-            return REAL_RUN(cmd, **kw)
+            done = REAL_RUN(cmd, **kw)
+            w.during.pop(" ".join(cmd[1:3]), lambda: None)()
+            return done
         if cmd[:3] != ["gh", "pr", "create"]:
             done = w.run(cmd, **kw)
             if cmd[:2] == ["claude", "-p"]:
@@ -779,12 +784,13 @@ def left(claude_world, monkeypatch):
 
     def start(job, scratch):  # the item's own process knows only what the job's JSON holds
         data = json.dumps(asdict(job))
+        w.after_poll()
         return Context().run(lambda: inline_job(ap.Job(**json.loads(data)), scratch))
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(run_workers, "monotonic", lambda: w.clock)
     monkeypatch.setattr(run_workers, "sleep", lambda seconds: (setattr(w, "clock", w.clock + seconds), w.during_wait()))
     w.execute = lambda *options: ap.main(["--repo", str(w.repo), "--interval", "1", *options], start_job=start)
-    w.during_wait = lambda: None
+    w.during_wait = w.after_poll = lambda: None
     w.after_fix = lambda: w.works.pop(0)()
     w.git, w.commit = git, commit
     w.patches = lambda: sorted(w.logs.glob("*.stopped-*"))
@@ -799,8 +805,13 @@ def write(left, name, text="done\n"):
     return work
 
 
+def staged(left):
+    return left.git("ls-files", "--stage", cwd=left.folder)
+
+
 def half_done(left, end=None):
-    """A worker that stops after each kind of change. files() of its worktree then goes to left.stopped."""
+    """A worker that stops after each kind of change. files() of its worktree then goes to left.stopped, and what it
+    staged goes to left.staged."""
     def work():
         wt = left.folder
         (wt / "src/old.txt").write_text("changed, and staged\n")
@@ -812,7 +823,11 @@ def half_done(left, end=None):
         (wt / "src/empty").touch()
         (wt / "src/tool.sh").write_text("#!/bin/sh\n")
         (wt / "src/tool.sh").chmod(0o755)
-        left.stopped = files(wt)
+        (wt / "src/result.cache").write_text("new, and .gitignore names it\n")
+        (wt / ".venv").mkdir()
+        (wt / ".venv/.gitignore").write_text("*\n")  # as uv makes it
+        (wt / ".venv/pyvenv.cfg").write_text("version = 3\n")
+        left.stopped, left.staged = files(wt), staged(left)
         if end:
             raise end
         left.exit = 1
@@ -917,6 +932,7 @@ def test_disk_that_is_full_removes_nothing_and_the_owner_can_start_it_again(left
     assert [r[0] for r in rows] == ["launch", "failure", "launch", "label", "failure", "skip", "skip"], rows
     assert "No space left on device" in rows[4][1] and str(left.folder) in rows[5][1]
     assert files(left.folder) == left.stopped and left.git("rev-parse", "1-task-1") == left.first
+    assert staged(left) == left.staged and left.git("show", ":src/old.txt", cwd=left.folder) == "changed, and staged"
     assert not left.has("git", "worktree", "remove") and not left.has("git", "branch", "-q", "-D")
     left.issues[0]["labels"] = labels("autopilot")
 
@@ -938,7 +954,9 @@ def test_repository_in_the_folder_which_no_patch_can_hold_stops_the_removal(left
         if commits:
             left.git("add", "-A", cwd=nested)
             left.git("-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "-m", "x", cwd=nested)
-        left.exit = 1
+        write(left, "src/old.txt", "staged\n")()
+        left.git("add", "src/old.txt", cwd=left.folder)
+        left.exit, left.staged = 1, staged(left)
     left.works = [work]
     assert left.execute() == 0
     rows = left.issue_rows()
@@ -946,6 +964,7 @@ def test_repository_in_the_folder_which_no_patch_can_hold_stops_the_removal(left
     assert ("submodules" if commits else "src/nested") in rows[4][1]
     assert (left.folder / "src/nested/kept.txt").read_text() == "kept\n" and len(left.prompts) == 1
     assert left.git("branch", "--list", "1-task-1")
+    assert commits or staged(left) == left.staged  # the save failed
 
 
 def test_commit_outside_the_allowed_paths_is_not_pushed(left):
@@ -988,7 +1007,8 @@ def leave(left, kind):
     write(left, "src/done.txt")()
     if kind == "commit":
         left.git("add", "-A", cwd=left.folder)
-        left.git("commit", "-q", "-m", "Task 1 (#1)\n\nWorker: codex exec.\n\nWorker usage: 7.0 min.", cwd=left.folder)
+        left.git("commit", "-q", "-m", "Task 1 (#1)\n\nWorker: codex exec.", cwd=left.folder)
+        (left.logs / "1.usage.txt").write_text("Worker usage: 7.0 min.")
     elif kind == "second stop":
         (left.logs / "1.stopped-20261230T101500Z.patch").touch()
 
@@ -1003,12 +1023,13 @@ def test_dry_run_shows_how_a_left_launch_goes_on_and_changes_nothing(left, capsy
     assert state(left) == before and not left.prompts
 
 
-@pytest.mark.parametrize("usage", ["Worker usage: 7.0 min.", ""], ids=["usage", "older-launcher"])
-def test_left_commit_of_another_engine_keeps_its_text_and_a_missing_report_says_so(left, usage):
-    """The commit names the engine and usage of the stopped launch, whatever engine this run builds with. A commit of
-    the launcher before #235 has no usage line."""
+@pytest.mark.parametrize("usage", ["Worker usage: 7.0 min.", "(no usage)"], ids=["usage", "older-launcher"])
+def test_left_commit_of_another_engine_keeps_its_text_and_a_missing_file_says_so(left, usage):
+    """The commit names the engine of the stopped launch, whatever engine this run builds with. The launcher before #235
+    saved no usage line."""
     leave(left, "commit")
-    left.git("commit", "-q", "--amend", "-m", f"Task 1 (#1)\n\nWorker: codex exec.\n\n{usage}", cwd=left.folder)
+    if usage == "(no usage)":
+        (left.logs / "1.usage.txt").unlink()
     assert left.execute() == 0
     assert left.bodies == [f"Closes #1.\n\nWorker: codex exec.\n\n{usage}\n\n## Worker report\n\n(no report)"]
     assert len(left.prs) == 1 and not left.prompts
@@ -1034,6 +1055,70 @@ def test_autopilot_leaves_the_folder_of_other_work_alone(left, kind, why):
     assert not left.prompts and left.patches() == patches and not left.bodies
     assert ("needs-owner" in ap.tags(left.issues[0])) == (why in ("paused issue", "unknown commit"))
     assert all(r[0] in ("skip", "wait", "needs-owner", "label") for r in left.issue_rows())
+
+
+def kept(left):
+    """What autopilot must leave as it is while a launch of issue #1 goes on."""
+    return files(left.folder), staged(left), left.git("for-each-ref"), left.git("ls-remote", "origin"), left.patches()
+
+
+@pytest.mark.parametrize(("kind", "meanwhile"), [
+    *product(["commit", "changes"], ["engine starts", "launcher works", "PR opens"]), ("second stop", "launcher works")])
+def test_launch_that_goes_on_after_the_poll_keeps_its_folder(left, kind, meanwhile):
+    """Review of PR #237: the poll finds the folder and no engine. Before its item starts, the engine of the launch
+    starts, or GitHub shows the launch's PR. The launch can also work without an engine all the time."""
+    leave(left, kind)
+    left.git("add", "-A", cwd=left.folder)
+    if meanwhile == "engine starts":
+        left.after_poll = lambda: setattr(left, "processes", f"claude -p --name {left.folder}\n")
+    elif meanwhile == "PR opens":  # GitHub does not link it to the issue yet
+        left.after_poll = lambda: left.prs or left.prs.append(
+            make_pr(headRefName="1-task-1", closingIssuesReferences=[]))
+    before = kept(left)
+    with run_workers.claim(1, left.repo) if meanwhile == "launcher works" else nullcontext():
+        assert left.execute("--hours", "0.001") == 0
+    assert kept(left) == before and not left.prompts and not left.bodies
+    rows = left.issue_rows()
+    if kind == "second stop":
+        assert set(map(tuple, rows)) == {tuple(stays(left.folder))}  # and no label
+    else:
+        why = {"engine starts": "worker already running", "launcher works": "another launch of issue #1 has not ended",
+               "PR opens": f"{left.folder} belongs to {URL}/pull/20, which is open"}[meanwhile]
+        assert rows[1] == ["skip", why] and {r[0] for r in rows} <= {"launch", "skip", "wait"}, rows
+
+
+def test_commit_that_a_launcher_makes_after_the_poll_is_not_saved_as_unfinished(left):
+    """The launcher then ends, for example because its push fails."""
+    leave(left, "changes")
+
+    def commit():
+        if not left.prs:
+            left.git("add", "-A", cwd=left.folder)
+            left.git("commit", "-q", "-m", "Task 1 (#1)\n\nWorker: codex exec.", cwd=left.folder)
+    left.after_poll = commit
+    assert left.execute() == 0
+    assert len(left.prs) == 1 and not left.patches() and not left.prompts and left.folder.is_dir()
+
+
+@pytest.mark.parametrize("command", ["worktree add", "add -A", "commit -q", "push -q"])
+@pytest.mark.parametrize("stopped_before", [False, True])
+def test_poll_during_a_standalone_launch_leaves_its_folder_alone(left, capsys, command, stopped_before):
+    """Review of PR #237: run_workers.py makes the folder before its engine starts, and works on after the engine ends.
+    Autopilot polls at each of these commands, when ps lists no engine."""
+    polls = []
+
+    def poll():
+        before = kept(left)
+        assert left.execute("--hours", "0.0005") == 0
+        polls.append(kept(left) == before)
+    left.logs.mkdir(parents=True)
+    if stopped_before:
+        (left.logs / "1.stopped-20261230T101500Z.patch").touch()
+    left.works, left.during = [write(left, "src/done.txt")], {command: poll}
+    assert run_workers.main(["--repo", str(left.repo), "1"]) == 0, capsys.readouterr().out
+    assert polls == [True] and len(left.prs) == len(left.prompts) == 1
+    assert not ap.tags(left.issues[0]) & {"needs-owner"}
+    assert left.git("ls-remote", "origin", "1-task-1").split()[0] == left.git("rev-parse", "1-task-1")
 
 
 def test_folder_outside_the_worktree_folder_stays_while_its_issue_starts(left):

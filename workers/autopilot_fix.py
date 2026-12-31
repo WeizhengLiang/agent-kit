@@ -1,11 +1,14 @@
 """Launch an issue worker, go on after one that stopped, and run fix rounds on its PR within the two-round budget."""
+import os
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
+from issue_check import running_issues
 from new_hub import FIX_LABELS, LIST_LIMIT
 import run_workers as launcher
 
@@ -46,17 +49,24 @@ class FixSteps:
     def resume(self, guarded):
         """Open the PR of the left commit and return the launcher's report, or save the left changes and remove them."""
         n, wt = self.issue["number"], Path(self.folder)
+        action, reason = self.left(self.folder, self.branch)  # again: until the claim, its launcher could go on
+        if action != "launch" or n in running_issues(self.remote):  # an engine can outlive its launcher
+            raise Stale("worker already running" if action == "launch" else reason)
         try:
             if self.finished:
                 text = run(["git", "rev-list", "-1", "--no-commit-header", "--format=%b", self.branch], cwd=wt).stdout
-                mode, _, usage = text.removeprefix("Worker: ").partition(".")  # as work() wrote them
-                return launcher.publish(n, self.issue, wt, self.branch, mode, usage.strip(), guarded, self.deadline)
-            run(["git", "add", "-A"], cwd=wt)
-            diff = run(["git", "diff-index", "--cached", "--binary", "--no-ext-diff", "HEAD"], cwd=wt, text=False)
+                mode = text.removeprefix("Worker: ").partition(".")[0]  # as work() wrote it
+                return launcher.publish(n, self.issue, wt, self.branch, mode, guarded, self.deadline)
             part = wt.parent / f"logs/{n}.stopped-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-            part.write_bytes(diff.stdout)
-            patch = part.rename(f"{part}.patch")  # only a whole patch gets this name
-            run(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "Changes of a stopped worker"], cwd=wt)
+            with TemporaryDirectory() as tmp:  # an index of its own, so a failed save leaves the worker's as it was
+                saving = {"cwd": wt, "env": os.environ | {"GIT_INDEX_FILE": f"{tmp}/index"}, "timeout": 600}
+                run(["git", "read-tree", "HEAD"], **saving)
+                run(["git", "add", "-A", "-f"], **saving)  # -f: also the new files that .gitignore names
+                diff = run(["git", "diff-index", "--cached", "--binary", "--no-ext-diff", "HEAD"], text=False, **saving)
+                part.write_bytes(diff.stdout)
+                patch = part.rename(f"{part}.patch")  # only a whole patch gets this name
+                run(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "Stopped worker's changes"], **saving)
+            run(["git", "read-tree", "HEAD"], cwd=wt)
             run(["git", "worktree", "remove", self.folder], cwd=self.repo, timeout=600)  # Git refuses if it holds more
             run(["git", "branch", "-q", "-D", self.branch], cwd=self.repo)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:  # the next poll goes on after a timeout
@@ -80,9 +90,10 @@ class FixSteps:
 
         DEADLINE.set(self.deadline)
         try:
-            report = self.folder and self.resume(guarded) or launcher.work(
-                self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
-                start_point=self.start, engine=self.engine, deadline=self.deadline)
+            with launcher.claim(self.issue["number"], Path(self.repo)):
+                report = self.folder and self.resume(guarded) or launcher.work(
+                    self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
+                    start_point=self.start, engine=self.engine, deadline=self.deadline)
         except launcher.IssueChanged as exc:
             raise Stale(str(exc)) from exc
         if f": {self.engine} " in report:  # the engine failed or made no changes

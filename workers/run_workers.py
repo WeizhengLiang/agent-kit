@@ -12,7 +12,7 @@ workers/issue_check.py finds them) or an open PR that closes them. It refuses th
 each refused issue: one whose Blocked by field names an issue that is still open, one that is active itself, and one
 whose Allowed paths overlap those of an active issue, open or closed, or of another issue in the launch. An active issue
 that cannot be read or names no readable Allowed paths reserves every path. --allow-overlap skips only the Allowed paths
-checks. Launches that start in the same moment do not see each other.
+checks. Launches that start in the same moment do not see each other, but only one of them can hold an issue.
 A blocker whose state cannot be read refuses its issue, and the launch still names every other refusal.
 The launcher also refuses an issue of the kit's own repo without a valid Used by section, as issue_check.py does.
 
@@ -33,6 +33,7 @@ that closes the issue. The owner merges.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -327,7 +328,20 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
 
 
 class IssueChanged(ValueError):
-    """The issue changed after its launch read it, before the launch created its worktree."""
+    """The issue changed after its launch read it, or another launch holds it, so this one creates no worktree."""
+
+
+@contextmanager
+def claim(n: int, repo: Path) -> Iterator[None]:
+    """Hold issue n's worktree until the launch, or its process, ends. Autopilot takes over only one that is free."""
+    log = worktree_root(repo) / f"logs/{n}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IssueChanged(f"another launch of issue #{n} has not ended") from exc
+        yield
 
 
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
@@ -518,7 +532,7 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main", *, start_point: str,
          engine: str, issue: dict[str, str] | None = None, fast: bool = False, deadline: float = math.inf) -> str:
-    """Run one worker from issue to PR. Returns one summary line."""
+    """Run one worker from issue to PR, while the caller holds its claim(). Returns one summary line."""
     spec = ENGINES[engine]
     if issue is None:
         issue = _read_issue(n, repo, run)
@@ -540,7 +554,6 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     # behind. Check the home and the issue again after the wait and the launch's fetch: they can change meanwhile.
     with TemporaryDirectory(prefix="worker-gh-") as gh_config, run_slot(gh_config, engine) as (fds, env):
         _check_unchanged(n, issue, repo, run)
-        logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
         try:
             # git reads the repository's settings and the conditional includes that match the worktree, where this
@@ -579,11 +592,12 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         _check_changed_paths(staged, allowed)
 
     mode = spec.label + (", pstack poteto-mode" if pstack else "")
-    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}.\n\n{usage}"], cwd=wt, check=True)
-    return publish(n, issue, wt, branch, mode, usage, run, deadline, base, initial)
+    (logs / f"{n}.usage.txt").write_text(usage, encoding="utf-8")  # for a PR that autopilot opens after a stop
+    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
+    return publish(n, issue, wt, branch, mode, run, deadline, base, initial)
 
 
-def publish(n: int, issue: dict[str, str], wt: Path, branch: str, mode: str, usage: str, run: Run, deadline: float,
+def publish(n: int, issue: dict[str, str], wt: Path, branch: str, mode: str, run: Run, deadline: float,
             base: str = "main", initial: str = "") -> str:
     """Push the launcher's commit and open its PR. Without initial, a stopped launch made it and maybe the PR too."""
     allowed, result = _allowed_paths(issue["body"]), wt.parent / f"logs/{n}.result.md"
@@ -591,6 +605,8 @@ def publish(n: int, issue: dict[str, str], wt: Path, branch: str, mode: str, usa
         _check_changed_paths(_changed_paths(wt, run, initial or f"{branch}~", branch), allowed)
     retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
+    used = result.with_name(f"{n}.usage.txt")
+    usage = used.read_text(encoding="utf-8") if used.exists() else "(no usage)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
     if len(body) > PR_BODY_MAX:
         note = (f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/{result.name} holds the whole "
@@ -693,8 +709,9 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
 
     def one(n: int) -> str:
         try:
-            return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
-                        engine=engine, issue=issues[n], fast=args.fast)
+            with nullcontext() if args.dry_run else claim(n, repo):
+                return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
+                            engine=engine, issue=issues[n], fast=args.fast)
         except FAILURES as exc:
             return _failure(n, exc)
 

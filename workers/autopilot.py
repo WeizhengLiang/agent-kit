@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -286,7 +286,8 @@ class Queue:
             if skips:
                 job.record("skip" if job.action == "launch" else job.action, "; ".join(skips))
                 if job.action == "needs-owner" and not self.args.dry_run:
-                    job.label("issue", "needs-owner", homes_ready=True)
+                    with suppress(launcher.IssueChanged), launcher.claim(n, Path(self.repo)):  # else its launch goes on
+                        job.label("issue", "needs-owner", homes_ready=True)
                 continue
             if n in busy:
                 active = True
