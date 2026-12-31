@@ -15,4 +15,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["checks", "hooks", "workers"]
-addopts = "-q -n 4"
+# Four processes, as -n 4. A free process takes tests from a busy one, because the slow tests stand together.
+# On GitHub's runner, GNU readline gives the programs that a test starts a width of 80, and cuts the kit map. It keeps a
+# width that is set. -n cannot set one, so --tx starts the processes.
+addopts = "-q --dist worksteal --tx 4*popen//env:COLUMNS=1000"
