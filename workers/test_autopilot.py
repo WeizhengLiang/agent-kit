@@ -1080,7 +1080,7 @@ def test_rows_of_a_left_launch_say_how_autopilot_goes_on(world, capsys, commits,
     world.prs = []
     world.issues = [issue(76, "workers/**")]
     folder = launch_worktree(world, 76)
-    world.left_commits = commits
+    world.left_commits, world.committed = commits, b"workers/file.py\0"
     for n in (7, 760, *[76] * stopped):
         (folder.parent / f"stopped/{n}-20261230T101500Z").mkdir(parents=True)
     before = sorted(folder.parent.rglob("*"))
@@ -1089,7 +1089,8 @@ def test_rows_of_a_left_launch_say_how_autopilot_goes_on(world, capsys, commits,
     assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [["issue#76", *r] for r in expected]
     assert {" ".join(c[:3]) for c in world.calls if c[0] == "gh"} == {
         "gh repo view", "gh label list", "gh issue list", "gh pr list"}
-    assert {" ".join(c[1:3]) for c in world.calls if c[0] == "git"} == {"worktree list", "remote get-url", "log -z"}
+    assert {" ".join(c[1:3]) for c in world.calls if c[0] == "git"} == {
+        "worktree list", "remote get-url", "log -z"} | ({"diff 76-task-76~"} if row is would_open else set())
     assert sorted(folder.parent.rglob("*")) == before and not ap.tags(world.issues[0]) - {"autopilot"}
 
 
@@ -1098,7 +1099,7 @@ def test_commit_of_a_stopped_launch_waits_for_no_overlapping_issue(world, capsys
     the steps of open PRs do not wait for each other. Without the commit, a new worker must wait."""
     overlapping_prs(world)
     folder = launch_worktree(world, 110)
-    world.left_commits = [message(110)]
+    world.left_commits, world.committed = [message(110)], b"workers/test_run_workers.py\0"
     rows = dry_rows(world, capsys)
     assert ["issue#110", *would_open(folder)] in rows and LAUNCH_OVERLAP not in rows
     world.left_commits = []

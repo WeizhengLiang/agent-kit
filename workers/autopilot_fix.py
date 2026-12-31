@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
+from issue_check import running_issues
 from new_hub import FIX_LABELS, LIST_LIMIT, detail
 import run_workers as launcher
 
@@ -38,6 +39,8 @@ class FixSteps:
         Return whether the issue can start again. Else its work goes on, or Stale says why not. A dry run has no log."""
         n, wt = self.issue["number"], Path(folder)
         with launcher.claim(n, Path(self.repo)) if self.log else nullcontext():
+            if n in running_issues(self.remote):  # a worker can outlive the launch that held the claim
+                return self.record("wait", "worker already running")
             for pr in gh(self.repo, "pr", "list", "--repo", self.remote, "--head", branch, "--state", "all",
                          "--limit", LIST_LIMIT, "--json", "state,url,isCrossRepository"):
                 if not pr["isCrossRepository"]:
@@ -46,8 +49,10 @@ class FixSteps:
             try:
                 commits = run(["git", "log", "-z", "--format=%B", f"origin/main..{branch}"], cwd=self.repo).stdout
                 if [f" (#{n})\n\nWorker: " in text for text in commits.split("\0") if text] == [True]:
-                    self.record("opened", launcher.publish(n, self.issue, wt, f"{branch}~", self.guarded, self.deadline)
-                                if self.log else f"would open the PR of the commit that a stopped launch left in {wt}")
+                    paths = launcher._changed_paths(wt, run, f"{branch}~", branch)
+                    launcher._check_changed_paths(paths, launcher._allowed_paths(self.issue["body"]))
+                    self.record("opened", launcher.publish(n, self.issue, wt, self.guarded, self.deadline) if self.log
+                                else f"would open the PR of the commit that a stopped launch left in {wt}")
                     return False
                 if (earlier := [*stopped.parent.glob(f"{n}-*")]) or commits:
                     raise ValueError(f"a worker stopped again, after {earlier[0]}" if earlier else "unknown commits")

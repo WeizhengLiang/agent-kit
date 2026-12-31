@@ -527,7 +527,7 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
     for path in paths:
         parts = path.split("/")
         if not any(_globs_intersect(parts, pattern, "**", fnmatchcase, literal_left=True) for pattern in patterns):
-            raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed)}")
+            raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed) or 'none'}")
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main", *, start_point: str,
@@ -538,13 +538,12 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         issue = _read_issue(n, repo, run)
     if issue["state"] != "OPEN":
         return f"#{n}: skipped, issue is {issue['state']}"
-    allowed = _allowed_paths(issue["body"])
+    allowed = _allowed_paths(issue["body"]) or ["**"]  # a launch outside autopilot does not need the field
     branch = f"{n}-{slug(issue['title'])}"
     root = worktree_root(repo)
     wt, logs = root / branch, root / "logs"
     result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.jsonl"
-    uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
-    cmd = spec.command(wt, result, uv_cache, fast=fast)
+    cmd = spec.command(wt, result, run(["uv", "cache", "dir"], check=True).stdout.strip(), fast=fast)
     model = passed_model(cmd) + ", fast mode" * fast  # the log and the usage line mark a fast run, to compare its usage
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
@@ -566,12 +565,10 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
-            out.write(f"Worker model: {model}\n")
-            out.flush()  # before the engine writes to the same file
+            print(f"Worker model: {model}", file=out, flush=True)  # before the engine writes to the same file
             started = monotonic()
-            done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
-                                  stderr=subprocess.STDOUT if stdout is out else out,
-                                  text=True, timeout=TIMEOUT_S, pass_fds=fds)
+            done = subprocess.run(cmd, cwd=wt, env=env, input=text, text=True, timeout=TIMEOUT_S, pass_fds=fds,
+                                  stdout=stdout, stderr=subprocess.STDOUT if stdout is out else out)
             seconds = monotonic() - started
     if done.returncode != 0:
         return f"#{n}: {engine} exited {done.returncode}, see {log}"
@@ -579,16 +576,14 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         f"Worker usage: {seconds / 60:.1f} min, model {model}.")
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
-    head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
-                        cwd=wt, check=True).stdout.splitlines()
+    head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"], cwd=wt, check=True).stdout.split()
     if current != branch or head != initial:
         raise ValueError(f"leave changes uncommitted on branch {branch} at {initial}")
     run(["git", "add", "-A"], cwd=wt, check=True)
     staged = _changed_paths(wt, run, "--cached")
     if not staged:
         return f"#{n}: {engine} made no changes, see {result}"
-    if allowed:
-        _check_changed_paths(staged, allowed)
+    _check_changed_paths(staged, allowed)
 
     mode = spec.label + (", pstack poteto-mode" if pstack else "")
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
@@ -599,13 +594,13 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         body = body[:PR_BODY_MAX - len(note)] + note
     (logs / f"{n}.pr.md").write_text(body, encoding="utf-8")  # before the commit, which autopilot can publish later
     run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
-    return publish(n, issue, wt, initial, run, deadline, base)
+    _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
+    return publish(n, issue, wt, run, deadline, base)
 
 
-def publish(n: int, issue: dict[str, str], wt: Path, since: str, run: Run, deadline: float, base: str = "main") -> str:
-    """Check the paths of the launcher's commit in wt, push it and open its PR. Returns one summary line."""
+def publish(n: int, issue: dict[str, str], wt: Path, run: Run, deadline: float, base: str = "main") -> str:
+    """Push the launcher's commit in wt, whose paths the caller checked, and open its PR. Returns one summary line."""
     branch, saved = wt.name, wt.parent / f"logs/{n}.pr.md"
-    _check_changed_paths(_changed_paths(wt, run, since, branch), _allowed_paths(issue["body"]) or ["**"])
     retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     body = saved.read_text(encoding="utf-8") if saved.exists() else f"Closes #{n}.\n\n(The launch saved no text.)"
 

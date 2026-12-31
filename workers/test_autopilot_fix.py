@@ -727,7 +727,7 @@ def files(folder):
 def left(claude_world, monkeypatch):
     """The Claude world with real Git, a local origin and an offline GitHub. Each worker does the next of the works in
     its worktree and then ends with exit. pushes and creates hold the errors of the next pushes and new PRs. The run
-    leaves a new PR alone, as it has needs-owner. after holds what happens right after a Git command, once."""
+    leaves a new PR alone, as it has needs-owner. after holds what happens right after a Git command or ps, once."""
     w, origin = claude_world, claude_world.repo.parent / "origin.git"
     w.prs, w.works, w.pushes, w.creates, w.bodies, w.exit, w.after = [], [], [], [], [], 0, {}
     w.root = w.repo.parent / "project-wt"
@@ -767,6 +767,7 @@ def left(claude_world, monkeypatch):
             done = w.run(cmd, **kw)
             if cmd[:2] == ["claude", "-p"]:
                 done.returncode = w.exit
+            w.after.pop(cmd[0], lambda: None)()
             return done
         w.calls.append(cmd)
         w.bodies.append(kw["input"])
@@ -827,6 +828,10 @@ def half_done(left, end=None):
         if end:
             raise end
     return work
+
+
+def without_paths(body):
+    return body.replace("### Allowed paths\nsrc/**\n", "")
 
 
 def leave(left, kind):
@@ -960,15 +965,19 @@ def test_stop_between_the_rename_and_the_move_loses_nothing(left):
     assert left.git("branch", "--list", "stopped/*", "--format=%(refname:short)") == f"stopped/{stopped.name}"
 
 
-@pytest.mark.parametrize("fault", ["Allowed paths", "refused push", "refused PR"])
+@pytest.mark.parametrize("fault", ["Allowed paths", "no Allowed paths", "empty Allowed paths", "refused push",
+                                   "refused PR"])
 def test_commit_that_cannot_get_a_pr_waits_for_the_owner_and_does_not_end_the_run(left, fault):
-    """Only the answer of Git or GitHub shows a network failure. gh gets the title, which its error can repeat."""
+    """Only the answer of Git or GitHub shows a network failure. gh gets the title, which its error can repeat.
+    Review of PR #242: an issue without Allowed paths let autopilot publish every file."""
     left.issues[0]["title"] = "Retry after a connection reset"
     left.folder = left.folder.with_name("1-retry-after-a-connection-reset")
     left.works, left.pushes = [write(left, "src/done.txt")], [NO_HOST] * 4
     body = left.issues[0]["body"]
-    if fault == "Allowed paths":  # the owner changes them after the launch's commit
-        left.during_wait = lambda: left.issues[0].update(body=make_issue(paths="docs/**")["body"])
+    if "Allowed paths" in fault:  # the owner changes them after the launch's commit
+        changed = {"Allowed paths": make_issue(paths="docs/**")["body"], "no Allowed paths": without_paths(body),
+                   "empty Allowed paths": make_issue(paths="_No response_")["body"]}[fault]
+        left.during_wait = lambda: left.issues[0].update(body=changed)
     elif fault == "refused push":
         left.pushes.append("remote: Permission to octo/project.git denied")
     else:
@@ -977,13 +986,15 @@ def test_commit_that_cannot_get_a_pr_waits_for_the_owner_and_does_not_end_the_ru
     left.works += [lambda: setattr(left, "exit", 1)] * 2  # the workers of #2
     left.execute("--hours", "0.02")
     rows = left.issue_rows()
-    why = {"Allowed paths": "'src/done.txt' is outside Allowed paths: docs/**", "refused push": "denied",
+    why = {"Allowed paths": "'src/done.txt' is outside Allowed paths: docs/**",
+           "no Allowed paths": "'src/done.txt' is outside Allowed paths: none",
+           "empty Allowed paths": "supply repo-relative globs in Allowed paths:", "refused push": "denied",
            "refused PR": "not accessible"}[fault]
     [stay] = [r for r in rows if r[1].startswith(f"{left.folder} stays and needs the owner: ")]
     assert why in stay[1] and rows.count(["label", "issue#1 needs-owner"]) == 1, rows
     assert left.folder.is_dir() and not left.prs
     assert any(r[1] == "issue#2" and r[2] == "launch" for r in left.rows())
-    if fault == "Allowed paths":
+    if "Allowed paths" in fault:
         assert not left.git("ls-remote", "origin", left.folder.name)
     left.issues[0].update(labels=labels("autopilot"), body=body)  # the owner repaired it
     left.issues.pop()
@@ -1024,12 +1035,27 @@ def test_dry_run_shows_how_autopilot_goes_on_and_changes_nothing(left, capsys, k
     assert state(left) == before and files(left.logs) == logs and not left.prompts
 
 
+@pytest.mark.parametrize(("paths", "allowed"), [("docs/**", "docs/**"), (None, "none")], ids=["other", "missing"])
+def test_dry_run_and_live_run_refuse_the_same_commit_outside_the_allowed_paths(left, capsys, paths, allowed):
+    """Review of PR #242: the dry run said that it would open the PR of a commit that the live run then refused."""
+    leave(left, "commit")
+    left.issues[0]["body"] = make_issue(paths=paths)["body"] if paths else without_paths(left.issues[0]["body"])
+    refusal = stays(left.folder, f"'src/done.txt' is outside Allowed paths: {allowed}")
+    before, logs = state(left), files(left.logs)
+    assert [r for r in dry_rows(left, capsys) if r[0] == "issue#1"] == [["issue#1", *refusal]]
+    assert state(left) == before and files(left.logs) == logs
+    assert left.execute() == 0
+    assert left.issue_rows()[:2] == [["label", "issue#1 needs-owner"], refusal]
+    assert state(left)[:-1] == before[:-1] and not left.bodies and not left.prompts
+
+
 @pytest.mark.parametrize("why", ["closed PR", "merged PR", "running worker", "launch that goes on", "paused issue",
-                                 "unknown commit", "PR opens after the poll began"])
+                                 "unknown commit", "PR opens after the poll began", "worker that outlives its launch"])
 @pytest.mark.parametrize("kind", ["commit", "changes", "second stop"])
 def test_autopilot_leaves_the_folder_of_other_work_alone(left, kind, why):
     """A second worker that still runs has not stopped again, so its issue gets no needs-owner. A launch holds its
-    issue also before its engine starts and after it ends, when ps lists no engine."""
+    issue also before its engine starts and after it ends, when ps lists no engine. Review of PR #242: the engine can
+    start after the queue read the processes, and go on when its launch ends and frees the issue."""
     leave(left, kind)
     if "merged" in why or "closed" in why:
         left.prs = [make_pr(headRefName="1-task-1", state=why.split()[0].upper())]
@@ -1038,6 +1064,8 @@ def test_autopilot_leaves_the_folder_of_other_work_alone(left, kind, why):
             make_pr(headRefName="1-task-1", labels=labels("needs-owner")))}
     elif why == "running worker":
         left.processes = f"claude -p --name {left.folder}\n"
+    elif why == "worker that outlives its launch":
+        left.after = {"ps": lambda: setattr(left, "processes", f"claude -p --name {left.folder}\n")}
     elif why == "paused issue":
         left.issues[0]["labels"] = labels("autopilot", "needs-owner")
     elif why == "unknown commit":
@@ -1051,6 +1079,8 @@ def test_autopilot_leaves_the_folder_of_other_work_alone(left, kind, why):
     assert {r[0] for r in rows} <= {"skip", "wait", "label"}, rows
     if why == "launch that goes on":
         assert rows[0] == ["skip", "another launch of issue #1 has not ended"]
+    elif "worker" in why:
+        assert len(rows) > 1 and all(row == ["wait", "worker already running"] for row in rows), rows
 
 
 @pytest.mark.parametrize("command", ["worktree add", "add -A", "commit -q", "push -q"])

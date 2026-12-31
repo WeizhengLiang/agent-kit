@@ -1717,25 +1717,18 @@ def test_other_error_ends_the_step_at_once(github, capsys, step, error):
 
 
 @pytest.mark.parametrize("saved", ["Closes #1.\n\nThe launch's own text.\n", None], ids=["saved", "older-launcher"])
-def test_publish_pushes_a_checked_commit_and_opens_its_pr_with_the_saved_text(github, tmp_path, saved):
+def test_publish_pushes_a_commit_and_opens_its_pr_with_the_saved_text(github, tmp_path, saved):
     """#235: autopilot publishes the commit of a launch that stopped. A launcher before #235 saved no text."""
-    wt, checked = tmp_path / "repo-wt/1-replay-a-hand-pokerkit", []
+    wt = tmp_path / "repo-wt/1-replay-a-hand-pokerkit"
     (wt.parent / "logs").mkdir(parents=True)
     if saved:
         (wt.parent / "logs/1.pr.md").write_text(saved)
-    issue = {"title": "Replay a hand: PokerKit!", "body": "Allowed paths: workers/**"}
 
     def run(cmd, **kw):
-        if cmd[:2] == ["git", "diff"]:
-            checked.append(cmd[2:4])
         return github.run([*cmd, "--repo", "octo/repo"] if cmd[0] == "gh" else cmd, **kw)
-    line = run_workers.publish(1, issue, wt, f"{wt.name}~", run, 1e9)
-    assert line == f"#1: {PR_URL}" and checked == [[f"{wt.name}~", wt.name]]
+    assert run_workers.publish(1, {"title": "Replay a hand: PokerKit!"}, wt, run, 1e9) == f"#1: {PR_URL}"
     assert github.steps == ["git push", "gh pr create"]
     assert github.bodies == [saved or "Closes #1.\n\n(The launch saved no text.)"]
-    with pytest.raises(ValueError, match="'workers/file.py' is outside Allowed paths: docs/"):
-        run_workers.publish(1, issue | {"body": "Allowed paths: docs/**"}, wt, f"{wt.name}~", run, 1e9)
-    assert github.steps == ["git push", "gh pr create"]  # and no push of a commit outside the Allowed paths
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex"])
