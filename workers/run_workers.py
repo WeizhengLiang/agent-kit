@@ -12,7 +12,7 @@ workers/issue_check.py finds them) or an open PR that closes them. It refuses th
 each refused issue: one whose Blocked by field names an issue that is still open, one that is active itself, and one
 whose Allowed paths overlap those of an active issue, open or closed, or of another issue in the launch. An active issue
 that cannot be read or names no readable Allowed paths reserves every path. --allow-overlap skips only the Allowed paths
-checks. Launches that start in the same moment do not see each other.
+checks. Launches that start in the same moment do not see each other, but only one of them can hold an issue.
 A blocker whose state cannot be read refuses its issue, and the launch still names every other refusal.
 The launcher also refuses an issue of the kit's own repo without a valid Used by section, as issue_check.py does.
 
@@ -33,6 +33,7 @@ that closes the issue. The owner merges.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -319,15 +320,32 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
     before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
     """
     spec = ENGINES[engine]
-    with ExitStack() as tmp:
-        with spec.slot() as fds:
-            env = worker_env(gh_config, engine)
-            variables = tmp.enter_context(spec.scratch())
-            yield fds, env | variables
+    with ExitStack() as tmp, spec.slot() as fds:
+        env = worker_env(gh_config, engine)
+        variables = tmp.enter_context(spec.scratch())
+        yield fds, env | variables
 
 
 class IssueChanged(ValueError):
-    """The issue changed after its launch read it, before the launch created its worktree."""
+    """The issue changed after its launch read it, or another launch holds it. This launch created no worktree."""
+
+
+@contextmanager
+def claim(n: int, repo: Path, dry: bool = False) -> Iterator[None]:
+    """Hold issue n until its launch, or the launch's process, ends. Autopilot touches only a folder that is free.
+    A dry run only looks whether another launch holds the issue: it makes no file and holds nothing."""
+    log = worktree_root(repo) / f"logs/{n}.log"
+    if dry and not log.exists():
+        return (yield)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("r" if dry else "a") as lock:
+        try:
+            fcntl.flock(lock, (fcntl.LOCK_SH if dry else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IssueChanged(f"another launch of issue #{n} has not ended") from exc
+        if dry:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield
 
 
 def _read_issue(n: int, repo: Path, run: Run) -> dict[str, str]:
@@ -513,26 +531,24 @@ def _check_changed_paths(paths: list[str], allowed: list[str]) -> None:
     for path in paths:
         parts = path.split("/")
         if not any(_globs_intersect(parts, pattern, "**", fnmatchcase, literal_left=True) for pattern in patterns):
-            raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed)}")
+            raise ValueError(f"{path!r} is outside Allowed paths: {', '.join(allowed) or 'none'}")
 
 
 def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str = "main", *, start_point: str,
          engine: str, issue: dict[str, str] | None = None, fast: bool = False, deadline: float = math.inf) -> str:
-    """Run one worker from issue to PR. Returns one summary line."""
+    """Run one worker from issue to PR, while the caller holds its claim(). Returns one summary line."""
     spec = ENGINES[engine]
     if issue is None:
         issue = _read_issue(n, repo, run)
     if issue["state"] != "OPEN":
         return f"#{n}: skipped, issue is {issue['state']}"
-    allowed = _allowed_paths(issue["body"])
+    allowed = _allowed_paths(issue["body"]) or ["**"]  # a launch outside autopilot does not need the field
     branch = f"{n}-{slug(issue['title'])}"
     root = worktree_root(repo)
     wt, logs = root / branch, root / "logs"
     result, log, raw = logs / f"{n}.result.md", logs / f"{n}.log", logs / f"{n}.jsonl"
-    uv_cache = run(["uv", "cache", "dir"], check=True).stdout.strip()
-    cmd = spec.command(wt, result, uv_cache, fast=fast)
-    model = passed_model(cmd)
-    tier = ", fast mode" if fast else ""  # the log and the usage line mark a fast run, to compare its usage
+    cmd = spec.command(wt, result, run(["uv", "cache", "dir"], check=True).stdout.strip(), fast=fast)
+    model = passed_model(cmd) + ", fast mode" * fast  # the log and the usage line mark a fast run, to compare its usage
     if dry:
         return f"#{n}: would run in {wt} on {branch} from {start_point}: {shlex.join(cmd)}"
 
@@ -540,7 +556,6 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     # behind. Check the home and the issue again after the wait and the launch's fetch: they can change meanwhile.
     with TemporaryDirectory(prefix="worker-gh-") as gh_config, run_slot(gh_config, engine) as (fds, env):
         _check_unchanged(n, issue, repo, run)
-        logs.mkdir(parents=True, exist_ok=True)
         run(["git", "worktree", "add", "-q", "-b", branch, str(wt), start_point], cwd=repo, check=True)
         try:
             # git reads the repository's settings and the conditional includes that match the worktree, where this
@@ -554,43 +569,44 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         (logs / f"{n}.brief.md").write_text(text, encoding="utf-8")
         with (log.open("w", encoding="utf-8") as out,
               raw.open("w", encoding="utf-8") if spec.json else nullcontext(out) as stdout):
-            out.write(f"Worker model: {model}{tier}\n")
-            out.flush()  # before the engine writes to the same file
+            print(f"Worker model: {model}", file=out, flush=True)  # before the engine writes to the same file
             started = monotonic()
-            done = subprocess.run(cmd, cwd=wt, env=env, input=text, stdout=stdout,
-                                  stderr=subprocess.STDOUT if stdout is out else out,
-                                  text=True, timeout=TIMEOUT_S, pass_fds=fds)
+            done = subprocess.run(cmd, cwd=wt, env=env, input=text, text=True, timeout=TIMEOUT_S, pass_fds=fds,
+                                  stdout=stdout, stderr=subprocess.STDOUT if stdout is out else out)
             seconds = monotonic() - started
     if done.returncode != 0:
         return f"#{n}: {engine} exited {done.returncode}, see {log}"
-    if spec.json:
-        usage = claude_result(raw, result, seconds)
-    else:
-        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}."
+    usage = claude_result(raw, result, seconds) if spec.json else (
+        f"Worker usage: {seconds / 60:.1f} min, model {model}.")
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
-    head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
-                        cwd=wt, check=True).stdout.splitlines()
+    head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"], cwd=wt, check=True).stdout.split()
     if current != branch or head != initial:
         raise ValueError(f"leave changes uncommitted on branch {branch} at {initial}")
     run(["git", "add", "-A"], cwd=wt, check=True)
     staged = _changed_paths(wt, run, "--cached")
     if not staged:
         return f"#{n}: {engine} made no changes, see {result}"
-    if allowed:
-        _check_changed_paths(staged, allowed)
+    _check_changed_paths(staged, allowed)
 
     mode = spec.label + (", pstack poteto-mode" if pstack else "")
-    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
-    if allowed:
-        _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
-    retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
     if len(body) > PR_BODY_MAX:
         note = (f"\n\n(Shortened to fit GitHub's PR body limit. The launcher's logs/{result.name} holds the whole "
                 "report.)")
         body = body[:PR_BODY_MAX - len(note)] + note
+    (logs / f"{n}.pr.md").write_text(body, encoding="utf-8")  # before the commit, which autopilot can publish later
+    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
+    _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
+    return publish(n, issue, wt, branch, run, deadline, base)
+
+
+def publish(n: int, issue: dict[str, str], wt: Path, branch: str, run: Run, deadline: float, base="main") -> str:
+    """Push branch of wt, whose paths the caller checked, and open the PR of its commit. Returns one summary line."""
+    saved = wt.parent / f"logs/{n}.pr.md"
+    retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
+    body = saved.read_text(encoding="utf-8") if saved.exists() else f"Closes #{n}.\n\n(The launch saved no text.)"
 
     def create():
         # A body at GitHub's character limit can pass the size limit of one command-line argument.
@@ -629,9 +645,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     run_command = run
 
     def run(cmd, **kw):
-        if cmd[0] == "gh":
-            cmd = [*cmd, "--repo", remote]
-        return run_command(cmd, **kw)
+        return run_command([*cmd, "--repo", remote] if cmd[0] == "gh" else cmd, **kw)
 
     for n, count in Counter(args.issues).items():
         if count > 1:
@@ -688,15 +702,15 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
 
     def one(n: int) -> str:
         try:
-            return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
-                        engine=engine, issue=issues[n], fast=args.fast)
+            with claim(n, repo, args.dry_run):
+                return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
+                            engine=engine, issue=issues[n], fast=args.fast)
         except FAILURES as exc:
             return _failure(n, exc)
 
     with ThreadPoolExecutor(max_workers=len(args.issues)) as pool:
         lines = list(pool.map(one, args.issues))
-    for line in lines:
-        print(line)
+    print("\n".join(lines))
     return 1 if any(": failed" in line or "exited" in line for line in lines) else 0
 
 
