@@ -16,11 +16,12 @@ from time import monotonic
 import pytest
 
 import autopilot as ap
+import review_eval
 import run_workers
 import setup_claude_home
 from test_autopilot import (COMMIT, HEAD, MAIN, REPO, SECOND_COMMIT, UPDATED_AGAIN, URL, World, check, claude_world,
-                            inline_job, labels, publish, ready_claude_home, ready_worker_home, relaunch, runner_hubs,
-                            stays, world)
+                            inline_job, labels, of_pr, publish, ready_claude_home, ready_worker_home, relaunch,
+                            runner_hubs, stays, world)
 from test_autopilot import issue as make_issue
 from test_autopilot import pr as make_pr
 from test_new_hub import write_inventory
@@ -815,8 +816,12 @@ def half_done(left, end=None):
     def work():
         wt = left.folder
         (wt / "src/old.txt").write_text("changed, and staged\n")
-        left.git("add", "src/old.txt", cwd=wt)
+        (wt / "src/only staged.txt").write_bytes(b"new and staged,\r\nthen removed\rwithout a last newline")
+        (wt / "src/only-staged.bin").write_bytes(bytes(range(256)) * 9)
+        left.git("add", "src", cwd=wt)
         (wt / "src/old.txt").write_text("changed again")
+        (wt / "src/only staged.txt").unlink()
+        (wt / "src/only-staged.bin").unlink()
         (wt / "src/gone.txt").unlink()
         (wt / "outside é.txt").write_text("new, outside Allowed paths\r\n")
         (wt / "src/data.bin").write_bytes(bytes(range(256)))
@@ -835,13 +840,21 @@ def half_done(left, end=None):
 
 
 def patched(left, tmp_path):
-    """The files of the one saved patch, applied to the commit that the stopped worker started from."""
+    """The files of the one saved patch, applied to the commit that the stopped worker started from. The patch also
+    gives back what the worker staged, once the comment marks before those changes are gone."""
     [patch] = left.patches()
-    copy = tmp_path / "copy"
-    left.git("clone", "-q", str(left.repo), str(copy))
-    left.git("checkout", "-q", left.first, cwd=copy)
-    left.git("apply", str(patch), cwd=copy)
-    return files(copy)
+    lines = [line[2:] for line in patch.read_bytes().split(b"\n") if line.startswith(b"# ")]
+    index = tmp_path / "index.patch"
+    index.write_bytes(b"\n".join([*lines, b""]))
+
+    def applied(name, saved, *options):
+        copy = tmp_path / name
+        left.git("clone", "-q", str(left.repo), str(copy))
+        left.git("checkout", "-q", left.first, cwd=copy)
+        left.git("apply", "--allow-empty", *options, str(saved), cwd=copy)
+        return copy
+    assert not lines or left.git("ls-files", "--stage", cwd=applied("index", index, "--index")) == left.staged
+    return files(applied("folder", patch))
 
 
 @pytest.mark.parametrize("step", ["push", "create"])
@@ -888,8 +901,95 @@ def test_unfinished_changes_are_saved_and_the_issue_starts_again_from_the_curren
         ["saved", f"the changes in {left.folder}, which is removed with its branch"],
         ["opened", f"#1: {URL}/pull/20"], *[["skip", "open closing PR"]] * 2]
     assert [r[4] for r in left.rows() if r[2] == "saved"] == [str(patch)]
+    assert b"\n# +changed, and staged\n" in patch.read_bytes()
     assert patched(left, tmp_path) == left.stopped
     assert len(left.prompts) == 2 and left.git("diff", "--name-only", "main", "1-task-1") == "src/done.txt"
+
+
+@pytest.mark.parametrize("change", ["staged-then-removed", "staged-then-undone", "unstaged-file", "staged-and-kept"])
+def test_patch_holds_what_only_the_index_has(left, tmp_path, change):
+    """Review of PR #237: Git's index can hold a change that the folder lacks. A patch without one has no comment."""
+    def work():
+        wt, name = left.folder, "src/new.txt" if change == "staged-then-removed" else "src/old.txt"
+        (wt / name).write_text("staged\n")
+        left.git(*(["rm", "-q", "-f", "--cached"] if change == "unstaged-file" else ["add"]), name, cwd=wt)
+        if change == "staged-then-removed":
+            (wt / name).unlink()
+        elif change in ("staged-then-undone", "unstaged-file"):
+            (wt / name).write_text("old\n")
+        left.stopped, left.staged, left.exit = files(wt), staged(left), 1
+    left.works = [work, lambda: None]
+    assert left.execute() == 0
+    assert patched(left, tmp_path) == left.stopped
+    assert (b"# diff --git" in left.patches()[0].read_bytes()) == (change != "staged-and-kept")
+    assert len(left.prompts) == 2
+
+
+def test_unresolved_merge_which_no_patch_can_hold_stops_the_removal(left):
+    """Git's index holds three versions of a file in a conflict, and the folder only one."""
+    def work():
+        blob = left.git("rev-parse", "HEAD:src/old.txt", cwd=left.folder)
+        left.git("rm", "-q", "--cached", "src/old.txt", cwd=left.folder)
+        REAL_RUN(["git", "update-index", "--index-info"], cwd=left.folder, check=True, text=True,
+                 input="".join(f"100644 {blob} {stage}\tsrc/old.txt\n" for stage in (1, 2, 3)))
+        left.staged, left.exit = staged(left), 1
+    left.works = [work]
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "label", "failure", "skip", "skip"], rows
+    assert "unmerged" in rows[4][1] and staged(left) == left.staged and not left.patches()
+    assert left.git("rev-parse", "1-task-1") == left.first and len(left.prompts) == 1
+
+
+@pytest.mark.parametrize("kind", ["commit", "changes"])
+def test_recovery_runs_no_hook_that_the_stopped_worker_wrote(left, monkeypatch, tmp_path, kind):
+    """Review of PR #237: a repository's settings can name hooks by a path in the worktree, where a worker writes. The
+    settings that the owner's environment gives Git stay on."""
+    leave(left, kind)
+    ran, hooks = tmp_path / "ran", left.folder / ".githooks"
+    hooks.mkdir()
+    for event in (*review_eval.HOOK_EVENTS, "named"):
+        (hooks / event).write_text(f'#!/bin/sh\necho "$0" >> "{ran}"\n')
+        (hooks / event).chmod(0o755)
+    origin = f"url.{left.repo.parent / 'origin.git'}.insteadOf"
+    left.git("config", "--unset", origin)
+    for name, value in {"COUNT": "1", "KEY_0": origin, "VALUE_0": f"{URL}.git"}.items():
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", value)
+    left.git("config", "core.hooksPath", ".githooks")
+    left.git("config", "core.fsmonitor", ".githooks/fsmonitor-watchman")
+    left.git("config", "hook.spy.command", "test ! -e .githooks/named || .githooks/named")
+    for event in ("post-commit", "pre-push", "reference-transaction", "post-index-change"):
+        left.git("config", "--add", "hook.spy.event", event)
+    left.git("status", cwd=left.folder)
+    assert ran.read_text()  # the hooks work
+    ran.unlink()
+    left.works = [write(left, "src/done.txt")]
+    assert left.execute() == 0
+    assert not ran.exists(), ran.read_text()
+    assert len(left.prs) == 1 and len(left.patches()) == len(left.prompts) == (kind == "changes")
+    assert left.git("ls-remote", "origin", "1-task-1").split()[0] == left.git("rev-parse", "1-task-1")
+
+
+@pytest.mark.parametrize("kind", ["commit", "changes"])
+def test_open_pr_of_the_branch_is_used_once_github_links_it_to_the_issue(left, monkeypatch, kind):
+    """Review of PR #237: GitHub can list a PR before it shows which issue the PR closes. Two such polls ended the run.
+    An older PR of the branch, which is closed, changes nothing."""
+    leave(left, kind)
+    link = make_pr()["closingIssuesReferences"]
+    left.prs = [make_pr(19, headRefName="1-task-1", state="CLOSED"),
+                make_pr(headRefName="1-task-1", closingIssuesReferences=[], labels=labels("needs-owner"))]
+    before, polls = kept(left), []
+
+    def sleep(seconds):
+        polls.append(seconds)
+        left.clock += seconds
+        if len(polls) == 4:
+            left.prs[1]["closingIssuesReferences"] = link
+    monkeypatch.setattr(ap, "sleep", sleep)
+    assert left.execute() == 0
+    assert left.issue_rows() == [of_pr("open", 20, left.folder)] * 4 + [["skip", "open closing PR"]] * 2
+    assert ["skip", "issue or PR has needs-owner"] in [r[2:4] for r in left.rows() if r[1] == "pr#20"]
+    assert kept(left) == before and not left.prompts and not left.bodies
 
 
 def test_worker_that_stopped_without_a_change_starts_again_once(left):
@@ -1083,7 +1183,7 @@ def test_launch_that_goes_on_after_the_poll_keeps_its_folder(left, kind, meanwhi
         assert set(map(tuple, rows)) == {tuple(stays(left.folder))}  # and no label
     else:
         why = {"engine starts": "worker already running", "launcher works": "another launch of issue #1 has not ended",
-               "PR opens": f"{left.folder} belongs to {URL}/pull/20, which is open"}[meanwhile]
+               "PR opens": of_pr("open", 20, left.folder)[1]}[meanwhile]
         assert rows[1] == ["skip", why] and {r[0] for r in rows} <= {"launch", "skip", "wait"}, rows
 
 

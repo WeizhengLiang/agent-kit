@@ -854,7 +854,9 @@ def publish(folder):
 
 
 def of_pr(state, n, folder):
-    return ["skip", f"{folder} belongs to {URL}/pull/{n}, which is {state}"]
+    row = f"{folder} belongs to {URL}/pull/{n}, which is {state}"
+    return ["skip", row] if state != "open" else ["wait", f"{row}. GitHub must link it to the issue first, by 'Closes "
+                                                          f"#{Path(folder).name.partition('-')[0]}' in its text"]
 
 
 def stays(folder, why="a worker stopped again"):
@@ -1028,7 +1030,7 @@ def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_goes_on_unless_i
                                                                                                    first):
     """#235: GitHub shows no PR from the branch of #76's launch, or only a stranger's PR from a branch with the same
     name, so autopilot goes on with the launch. It leaves the worktree alone when GitHub does not link PR #107 to #76
-    yet, or shows PR #107 closed or merged. A launch outside autopilot leaves the same worktree, also for an issue
+    yet, which it waits for, or shows PR #107 closed or merged. A launch outside autopilot leaves the same worktree, also for an issue
     without the autopilot label."""
     overlapping_prs(world)
     world.issues[0] = issue(76, "workers/test_run_workers.py")  # apart from the paths of PR #108

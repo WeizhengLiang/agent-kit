@@ -282,7 +282,7 @@ class Queue:
                 skips.append(f"a launch worktree is left in {folders[n][0]}" + ": worker already running" * (n in busy))
             elif n in folders and n not in busy:
                 job.action, reason = job.left(*folders[n])
-                skips = [reason] * (job.action != "launch")
+                skips, active = [reason] * (job.action != "launch"), active or job.action == "wait"
             if skips:
                 job.record("skip" if job.action == "launch" else job.action, "; ".join(skips))
                 if job.action == "needs-owner" and not self.args.dry_run:

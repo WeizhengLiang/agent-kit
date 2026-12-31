@@ -4,6 +4,7 @@ import subprocess
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -35,8 +36,10 @@ class FixSteps:
         self.folder, self.branch, n = folder, branch, self.issue["number"]
         prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--head", branch, "--state", "all", "--limit",
                  LIST_LIMIT, "--json", "state,url,isCrossRepository")
-        if own := [pr for pr in prs if not pr["isCrossRepository"]]:
-            return "skip", f"{folder} belongs to {own[0]['url']}, which is {own[0]['state'].lower()}"
+        if own := sorted((pr for pr in prs if not pr["isCrossRepository"]), key=lambda pr: pr["state"] != "OPEN"):
+            reason = f"{folder} belongs to {own[0]['url']}, which is {own[0]['state'].lower()}"
+            return ("skip", reason) if own[0]["state"] != "OPEN" else (  # GitHub can list a PR before its link
+                "wait", f"{reason}. GitHub must link it to the issue first, by 'Closes #{n}' in its text")
         commits = run(["git", "rev-list", "--no-commit-header", "--format=%s",
                        f"refs/remotes/origin/main..refs/heads/{branch}"], cwd=self.repo).stdout.splitlines()
         self.finished = len(commits) == 1 and commits[0].endswith(f" (#{n})")
@@ -47,28 +50,40 @@ class FixSteps:
         return "launch", f"save the changes that a stopped worker left in {folder}, remove it and launch again"
 
     def resume(self, guarded):
-        """Open the PR of the left commit and return the launcher's report, or save the left changes and remove them."""
+        """Open the PR of the left commit and return the launcher's report, or save the left changes and remove them.
+        Git runs no hook meanwhile: its settings can name one in the worktree, where the stopped worker wrote."""
+        from review_eval import hook_names, hooks_off  # which imports this module
         n, wt = self.issue["number"], Path(self.folder)
         action, reason = self.left(self.folder, self.branch)  # again: until the claim, its launcher could go on
         if action != "launch" or n in running_issues(self.remote):  # an engine can outlive its launcher
             raise Stale("worker already running" if action == "launch" else reason)
         try:
+            off = hooks_off(hook_names(wt) | hook_names(self.repo))[2::2]  # the settings of its -c options
+            first = int(os.getenv("GIT_CONFIG_COUNT") or 0)  # after the owner's own
+            env = os.environ | {"GIT_CONFIG_COUNT": str(first + len(off))}  # run() knows a push only without git -c
+            for i, setting in enumerate(off, first):
+                env[f"GIT_CONFIG_KEY_{i}"], _, env[f"GIT_CONFIG_VALUE_{i}"] = setting.partition("=")
             if self.finished:
                 text = run(["git", "rev-list", "-1", "--no-commit-header", "--format=%b", self.branch], cwd=wt).stdout
                 mode = text.removeprefix("Worker: ").partition(".")[0]  # as work() wrote it
-                return launcher.publish(n, self.issue, wt, self.branch, mode, guarded, self.deadline)
+                return launcher.publish(n, self.issue, wt, self.branch, mode, partial(guarded, env=env), self.deadline)
             part = wt.parent / f"logs/{n}.stopped-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
             with TemporaryDirectory() as tmp:  # an index of its own, so a failed save leaves the worker's as it was
-                saving = {"cwd": wt, "env": os.environ | {"GIT_INDEX_FILE": f"{tmp}/index"}, "timeout": 600}
+                saving = {"cwd": wt, "env": env | {"GIT_INDEX_FILE": f"{tmp}/index"}, "timeout": 600}
+                staged = run(["git", "write-tree"], cwd=wt, env=env).stdout.strip()  # fails for an unresolved merge
                 run(["git", "read-tree", "HEAD"], **saving)
                 run(["git", "add", "-A", "-f"], **saving)  # -f: also the new files that .gitignore names
-                diff = run(["git", "diff-index", "--cached", "--binary", "--no-ext-diff", "HEAD"], text=False, **saving)
-                part.write_bytes(diff.stdout)
+                tree = run(["git", "write-tree"], **saving).stdout.strip()
+                diff = ["git", "diff-tree", "--binary", "--no-ext-diff", "HEAD"]
+                # The index can hold what the folder lacks. git apply reads those lines as a comment.
+                only = run([*diff, "--line-prefix=# ", staged], text=False, **saving).stdout * (staged != tree)
+                part.write_bytes(only + run([*diff, tree], text=False, **saving).stdout)
                 patch = part.rename(f"{part}.patch")  # only a whole patch gets this name
                 run(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "Stopped worker's changes"], **saving)
-            run(["git", "read-tree", "HEAD"], cwd=wt)
-            run(["git", "worktree", "remove", self.folder], cwd=self.repo, timeout=600)  # Git refuses if it holds more
-            run(["git", "branch", "-q", "-D", self.branch], cwd=self.repo)
+            run(["git", "read-tree", "HEAD"], cwd=wt, env=env)
+            # Git refuses if the folder holds more than the commit.
+            run(["git", "worktree", "remove", self.folder], cwd=self.repo, env=env, timeout=600)
+            run(["git", "branch", "-q", "-D", self.branch], cwd=self.repo, env=env)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:  # the next poll goes on after a timeout
             if not launcher.NETWORK_ERROR.search(str(getattr(exc, "stderr", ""))):  # and after a network failure
                 self.label("issue", "needs-owner", homes_ready=True)
