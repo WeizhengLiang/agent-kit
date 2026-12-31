@@ -95,7 +95,7 @@ The live probe runs one real worker with the launcher's command and environment.
 that the run's commands get, and the length of the path of the run's `claude-<uid>` folder.
 It tries to change synthetic files in another run's temp folder, writes in its own and runs pytest there.
 It passes only when the commands' `TMPDIR` is inside the run's own folder. It spends the worker Claude login's limit:
-`AGENT_KIT_CLAUDE_TMP_PROBE=1 uv run pytest workers/test_setup_claude_home.py -k live_claude_run -s`.
+`AGENT_KIT_CLAUDE_TMP_PROBE=1 uv run pytest workers/test_setup_claude_home.py -k live_claude_run -n 0 -s`.
 The run adds the worktree with `--add-dir` and grants the uv cache as a sandbox write path.
 The cache is not an added directory, so a `CLAUDE.md` that one build leaves there never reaches the next build.
 The home settings grant no other directory.
@@ -153,6 +153,6 @@ The worker run must also write the worktree and the uv cache and reach `pypi.org
 A read counts when the synthetic secret reaches stdout. A denial counts only with `Operation not permitted` on stderr. Any other result is inconclusive and fails the probe.
 The keychain lookup and the read of the keychain file are separate items, so a lookup counts as denied only on its own denial.
 It spends the worker Codex login's limit:
-`AGENT_KIT_CODEX_READ_PROBE=1 uv run pytest workers/test_setup_codex_home.py -k live -s`.
+`AGENT_KIT_CODEX_READ_PROBE=1 uv run pytest workers/test_setup_codex_home.py -k live -n 0 -s`.
 `stack_check.py` requires `worker_claude_home` and `claude_max_workers` when a build row uses Claude Code.
 It also requires the `build` and `build-option` rows to name different engines.
