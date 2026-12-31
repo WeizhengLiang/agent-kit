@@ -1565,3 +1565,12 @@ def test_adopt_removes_each_link_to_a_kit_skill_that_no_longer_exists(offline):
     assert not any(link.is_symlink() for link in retired) and all(link.is_symlink() for link in own)
     assert renamed.samefile(KIT / "skills/kit-map")
     assert run(offline, "--check") == 0
+
+
+@pytest.mark.parametrize(("stderr", "shown"), [
+    ("error: one\nfatal: é\n", "error: one fatal: é"), ("error: one\nfatal: é\n".encode(), "error: one fatal: é"),
+    (b"fatal: \xff\n", "fatal: \N{REPLACEMENT CHARACTER}")], ids=["text", "bytes", "not-utf-8"])
+def test_detail_shows_the_error_of_a_command_that_ran_for_text_or_for_bytes(stderr, shown):
+    """#243: a Git command that runs for bytes gives its error as bytes, and a path in it need not be UTF-8."""
+    from new_hub import detail
+    assert detail(subprocess.CalledProcessError(128, ["git", "diff"], stderr=stderr)) == shown

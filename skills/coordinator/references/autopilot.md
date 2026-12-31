@@ -19,8 +19,18 @@
    A PR from a fork reserves no paths. The issue that it closes still gets no worker, and the issue's `skip` row names the PR.
    A closed issue counts too, until its step ends, its PR closes and its worktree is gone. A running step keeps the paths it started with until it ends, also if its issue is edited. The open PR counts also while it waits or is paused.
    An issue that cannot be read or has no readable Allowed paths reserves every path. The `skip` row names the other issue, also when no worker slot is free.
-   An issue with a launch worktree and no open PR is not launched again. Its `skip` row names the folder, also when the issue has `needs-owner`. `workers/cleanup_worktrees.py` removes the worktree if its PR closed. Otherwise, remove the worktree and its branch by hand.
+   A stopped worker leaves its launch worktree and its branch. When the issue has no open PR, autopilot goes on with that work by itself:
+
+   - **The worker had finished:** autopilot opens the PR of the commit that the launch made, with an `opened` row. It starts no new worker.
+   - **The worker had not finished:** autopilot moves the worktree to `<repo>-wt/stopped/`, with a `move` row, and gives the branch the same new name. Every change stays there. Then autopilot launches the issue again from the beginning. It does this once for each issue.
+   - **The worker stopped a second time, or autopilot cannot go on:** autopilot moves nothing more and gives the issue the label `needs-owner`. The `skip` row names the folder and the reason. Check that folder, and one of the issue in `stopped/`, for unfinished changes. Ask the owner which ones to keep. Then remove the worktree outside `stopped/`, its branch and the label. The issue can then start again.
+
+   Autopilot never deletes a worktree in `stopped/`. When the owner no longer needs one, remove it and its branch.
+   After a network failure, a `failure` row says that the folder stays for now. The next poll tries again.
+   If GitHub has an open PR of the branch but does not link it to the issue, the `wait` row names that PR. Add the line `Closes #<issue>` to the PR's text if it is missing.
+   If the PR of the branch is closed or merged, the worktree stays, and the `skip` row names the PR. `workers/cleanup_worktrees.py` removes that worktree when it holds no other changes.
    While its worker still runs, the issue gets a `wait` row. With `needs-owner` it gets a `skip` row that says so. Keep that worktree until the worker ends.
+   With `needs-owner` and no running worker, the `skip` row names the worktree's folder. Autopilot goes on with it only after the label is gone.
    Autopilot's own running jobs and the workers that `workers/issue_check.py` finds count against `--max-workers`. A worktree without a running worker does not.
    Autopilot skips a PR from a fork and starts no step for it. The owner reviews and merges that PR by hand.
    The steps of open PRs do not wait for each other's Allowed paths. Two overlapping PRs can cost one more branch update or conflict fix.

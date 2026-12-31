@@ -18,8 +18,8 @@ import review_eval
 import run_workers
 import setup_claude_home
 from test_autopilot import (COMMIT, HEAD, LAUNCH, MAIN, REPO, SECOND_COMMIT, UPDATED_AGAIN, URL, World, check,
-                            claude_world, dry_rows, inline_job, labels, move, ready_claude_home, ready_worker_home,
-                            runner_hubs, same_time, stays, world, would_open)
+                            claude_world, dry_rows, inline_job, labels, move, must_link, ready_claude_home,
+                            ready_worker_home, runner_hubs, same_time, stays, world, would_open)
 from test_autopilot import issue as make_issue
 from test_autopilot import pr as make_pr
 from test_new_hub import write_inventory
@@ -952,6 +952,53 @@ def test_move_that_fails_starts_no_worker_and_reports_the_error(left, fault):
     assert content(left, stopped) == left.kept and len(left.prs) == 1 and len(left.prompts) == 2
 
 
+def test_label_that_github_refuses_after_a_failed_move_hides_neither_error(left, monkeypatch):
+    """#243: only GitHub's error reached the log, so no row said why the folder stays. The refusal still ends each poll,
+    and the third one ends the run."""
+    leave(left, "changes")
+    left.git("branch", "stopped")
+    before, command = content(left, left.folder), subprocess.run
+    refusal = "GraphQL: Resource not accessible by personal access token (addLabelsToLabelable)"
+
+    def refuse(cmd, **kw):
+        if cmd[:3] == ["gh", "issue", "edit"]:
+            raise subprocess.CalledProcessError(1, cmd, stderr=refusal)
+        return command(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", refuse)
+    assert left.execute() == 1
+    rows = [r[1:4] for r in left.rows() if r[2] != "create-label"]
+    assert [r[:2] for r in rows] == [["issue#1", "move"], ["issue#1", "failure"], ["queue", "failure"]] * 3 + [
+        ["queue", "stop"]], rows
+    for _, why, refused in zip(*[iter(rows)] * 3):
+        assert why[2].startswith(f"{left.folder} stays and needs the owner: ")
+        assert "'refs/heads/stopped' exists" in why[2] and refusal in refused[2]
+    assert content(left, left.folder) == before and not left.prompts and ap.tags(left.issues[0]) == {"autopilot"}
+
+
+def test_git_diff_that_fails_shows_its_reason_and_the_other_issues_go_on(left):
+    """#243: git diff runs for bytes, also in its error. Autopilot joined them as text, and a TypeError ended the run."""
+    leave(left, "commit")
+    tree = left.git("rev-parse", "1-task-1^{tree}")
+    (left.repo / f".git/objects/{tree[:2]}/{tree[2:]}").unlink()  # git log does not read it, and git diff does
+    left.issues.append(make_issue(2, "docs/**"))
+    left.works = [lambda: setattr(left, "exit", 1)] * 2  # the workers of #2
+    assert left.execute() == 0
+    assert left.issue_rows()[:2] == [["label", "issue#1 needs-owner"],
+                                     stays(left.folder, f"fatal: unable to read tree ({tree})")]
+    assert ["issue#2", *LAUNCH] in [r[1:4] for r in left.rows()]
+    assert left.folder.is_dir() and not left.prs
+
+
+@pytest.mark.parametrize("kind", ["branch", "tag"])
+def test_local_branch_or_tag_named_origin_main_hides_no_commit_of_a_stopped_launch(left, kind):
+    """#243: Git reads the short name origin/main as such a tag or branch before it reads origin's main."""
+    leave(left, "commit")
+    left.git(kind, "origin/main", "1-task-1")
+    assert left.execute() == 0
+    assert left.issue_rows()[0] == ["opened", f"#1: {URL}/pull/20"]
+    assert not left.prompts and not left.stopped.exists()
+
+
 def test_stop_between_the_rename_and_the_move_loses_nothing(left):
     """The next run finds the folder by its place, though its branch has the new name already."""
     left.works, left.after = [half_done(left)], {"branch -m": lambda: (_ for _ in ()).throw(Killed())}
@@ -1020,7 +1067,7 @@ def test_open_pr_of_the_branch_is_used_once_github_links_it_to_the_issue(left, m
             left.prs[0]["closingIssuesReferences"] = link
     monkeypatch.setattr(ap, "sleep", sleep)
     assert left.execute() == 0
-    assert left.issue_rows() == [["wait", "GitHub must link its open PR first"]] * 4 + [["skip", "open closing PR"]] * 2
+    assert left.issue_rows() == [must_link(20, 1)] * 4 + [["skip", "open closing PR"]] * 2
     assert ["skip", "issue or PR has needs-owner"] in [r[2:4] for r in left.rows() if r[1] == "pr#20"]
     assert state(left)[:-1] == before and not left.prompts and not left.bodies
 

@@ -135,7 +135,7 @@ class Queue:
         issues = {i["number"]: i for i in listed("issue", ISSUE_FIELDS)}
         prs = listed("pr", PR_FIELDS)
         linked = {n for p in prs if not p["isCrossRepository"] for n in refs(p, url)}
-        heads = {p["headRefName"] for p in prs if not p["isCrossRepository"]}
+        heads = {p["headRefName"]: p["number"] for p in prs if not p["isCrossRepository"]}
         forks = {n: p["number"] for p in prs if p["isCrossRepository"] for n in refs(p, url)}  # they reserve no paths
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
         folders = {int(n): (path, branch) for path, branch, n in  # git lists a worktree's HEAD, then its branch
@@ -284,7 +284,9 @@ class Queue:
                 continue
             if n in busy or n in folders and folders[n][1] in heads:
                 active = True
-                job.record("wait", "worker already running" if n in busy else "GitHub must link its open PR first")
+                job.record("wait", "worker already running" if n in busy else
+                           f"GitHub must link its open PR #{heads[folders[n][1]]} first: "
+                           f"the PR's text needs the line Closes #{n}")
                 continue
             try:
                 if n in folders and not job.go_on(*folders[n]):

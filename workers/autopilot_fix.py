@@ -58,7 +58,8 @@ class FixSteps:
                     env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = setting.split("=", 1)
                     env["GIT_CONFIG_COUNT"] = str(i + 1)
                 git, ref = partial(self.guarded, env=env), f"refs/heads/{branch}"
-                commits = git(["git", "log", "-z", "--format=%B", f"origin/main..{ref}"], cwd=self.repo).stdout
+                commits = git(["git", "log", "-z", "--format=%B", f"refs/remotes/origin/main..{ref}"],
+                              cwd=self.repo).stdout
                 if [f" (#{n})\n\nWorker: " in text for text in commits.split("\0") if text] == [True]:
                     paths = launcher._changed_paths(wt, git, f"{ref}~", ref)
                     launcher._check_changed_paths(paths, launcher._allowed_paths(self.issue["body"]))
@@ -74,9 +75,14 @@ class FixSteps:
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 if launcher.NETWORK_ERROR.search(str(getattr(exc, "stderr", ""))):  # the next poll tries again
                     return self.record("failure", f"{folder} stays for now: {detail(exc)}")
+                why = f"{folder} stays and needs the owner: {detail(exc)}"
                 if self.log:
-                    self.label("issue", "needs-owner", homes_ready=True)
-                raise Stale(f"{folder} stays and needs the owner: {detail(exc)}") from exc
+                    try:
+                        self.label("issue", "needs-owner", homes_ready=True)
+                    except Exception:  # the queue records only this error, so exc needs a row of its own
+                        self.record("failure", why)
+                        raise
+                raise Stale(why) from exc
         return True
 
     def launch(self):
