@@ -130,6 +130,17 @@ def test_setup_command_handles_every_next_step():
     assert "Next: answer yes or no:" in script and "`Next: answer yes or no: ...`" in text
 
 
+@pytest.fixture
+def tmp_path(tmp_path_factory):
+    """The same empty folder for each test here. The files of a setup hold absolute paths, so once() can copy them only
+    to the path where setup made them."""
+    path = tmp_path_factory.getbasetemp() / "scratch"
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir()
+    return path
+
+
 def make_scratch(tmp_path, missing=(), **overrides):
     """A scratch home, offline gh, claude and codex, and a kit remote built from this checkout.
 
@@ -309,19 +320,35 @@ def test_fresh_setup_then_a_second_run_changes_nothing(tmp_path, engines):
     assert changes(calls(tmp_path)[count:]) == []
 
 
+def once(tmp_path, name, steps):
+    """A scratch home after the steps. Only the first test that needs them runs them, and the others get a copy of the
+    result: each run of setup takes about a second, and CI has 10 minutes for all tests."""
+    home, setup = make_scratch(tmp_path)
+    saved = tmp_path.with_name(name)
+    if saved.exists():
+        shutil.rmtree(tmp_path)
+        shutil.copytree(saved, tmp_path, symlinks=True)
+    else:
+        steps(home, setup)
+        shutil.copytree(tmp_path, saved, symlinks=True)
+    return home, setup
+
+
 def finished(tmp_path, engines="claude", visibility="private"):
     """A finished setup for team/product, with each login done as the person would."""
-    home, setup = make_scratch(tmp_path)
-    gh_login(tmp_path)
-    setup("--hubs", str(tmp_path / "dev"), "--engines", engines, "--repo", "team/product", "--visibility", visibility)
-    (home / ".claude-workers/fake-login").touch()
-    if "codex" in engines:
-        setup()
-        (home / ".codex-workers/auth.json").touch()
-    assert next_step(setup()).startswith("answer yes or no: ")
-    done = say_yes(setup, visibility)
-    assert done.returncode == 0, done.stdout + done.stderr
-    return home, setup
+    def steps(home, setup):
+        gh_login(tmp_path)
+        setup("--hubs", str(tmp_path / "dev"), "--engines", engines, "--repo", "team/product",
+              "--visibility", visibility)
+        (home / ".claude-workers/fake-login").touch()
+        if "codex" in engines:
+            setup()
+            (home / ".codex-workers/auth.json").touch()
+        assert next_step(setup()).startswith("answer yes or no: ")
+        done = say_yes(setup, visibility)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    return once(tmp_path, f"finished {engines} {visibility}", steps)
 
 
 def test_rerun_repairs_a_worker_home_that_is_no_longer_ready(tmp_path):
@@ -549,11 +576,13 @@ def test_steps_for_an_existing_public_repo_keep_its_ci_on_github_hosted_runners(
 
 def ready_for_the_project(tmp_path, visibility="private", repo="team/product", **github):
     """A setup with every login done and every question answered, so the next run comes to the first project."""
-    home, setup = make_scratch(tmp_path)
-    gh_login(tmp_path)
+    def steps(home, setup):
+        gh_login(tmp_path)
+        setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", repo, "--visibility", visibility)
+        (home / ".claude-workers/fake-login").touch()
+
+    home, setup = once(tmp_path, f"ready {repo.replace('/', ' ')} {visibility}", steps)
     gh_state(tmp_path, visibility=visibility, **github)
-    setup("--hubs", str(tmp_path / "dev"), "--engines", "claude", "--repo", repo, "--visibility", visibility)
-    (home / ".claude-workers/fake-login").touch()
     return home, setup
 
 
@@ -611,7 +640,7 @@ STEPS = {"merge": "Allow only squash merges", "form": "Merge one pull request wi
          "workflow": "Merge the test run, the workflow that tests each change.",
          "protection": "Protect the main branch", "labels": "Create the kit's labels"}
 DONE = {"merge": {"allow_squash_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False}, "form": True,
-        "workflow": "jobs:\n  ci:\n", "protection": {"strict": True, "contexts": ["ci"]},
+        "workflow": "on: pull_request\njobs:\n  ci:\n", "protection": {"strict": True, "contexts": ["ci"]},
         "labels": ["autopilot", "needs-owner", "autopilot-fix-1", "autopilot-fix-2", "autopilot-invalid-review-1",
                    "autopilot-invalid-review-2"]}
 
@@ -638,7 +667,7 @@ def test_setup_names_the_steps_on_github_before_it_starts_with_an_existing_repo(
     assert "First setup for team/product" in next_step(started)
 
 
-@pytest.mark.parametrize("workflow", ["jobs:\n  ci:\n    name: Tests\n", {"ci.yml.disabled": DONE["workflow"]}],
+@pytest.mark.parametrize("workflow", [DONE["workflow"] + "    name: Tests\n", {"ci.yml.disabled": DONE["workflow"]}],
                          ids=["another-check", "no-workflow-file"])
 def test_setup_lists_the_test_run_when_no_workflow_reports_its_check(tmp_path, workflow):
     """A job with the ID `ci` and the name `Tests` reports the check `Tests`, so autopilot would wait for `ci`. GitHub
@@ -648,6 +677,22 @@ def test_setup_lists_the_test_run_when_no_workflow_reports_its_check(tmp_path, w
     assert asked.startswith("answer yes or no: ") and [
         part for part, text in STEPS.items() if text in asked] == ["workflow"]
     assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
+PUSH_TO_MAIN = "name: Tests\n\non:\n  push:\n    branches: [main]\n\njobs:\n  ci:\n    runs-on: ubuntu-latest\n"
+
+
+def test_setup_lists_the_test_run_when_its_workflow_runs_only_on_pushes_to_main(tmp_path):
+    """Issue #232, item 1. GitHub reports no check for a pull request then. A push without a filter runs for each."""
+    home, setup = existing_repo(tmp_path, **DONE | {"workflow": PUSH_TO_MAIN})
+    asked = next_step(setup())
+    assert asked.startswith("answer yes or no: ") and [
+        part for part, text in STEPS.items() if text in asked] == ["workflow"]
+    assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+    started = next_step(say_yes(setup))
+    assert "no job in .github/workflows reports the check 'ci' for a pull request\n" in started
+    gh_state(tmp_path, workflow=PUSH_TO_MAIN.replace("    branches: [main]\n", ""))
+    assert setup().returncode == 0
 
 
 def changes_nothing_on_github(tmp_path):
@@ -712,6 +757,53 @@ def test_a_yes_starts_nothing_when_github_does_not_answer_a_read(tmp_path):
     failed = say_yes(setup)
     assert "test run on main: gh: Bad Gateway (HTTP 502)" in next_step(failed) and "yes or no" not in failed.stdout
     assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+
+
+@pytest.mark.parametrize("parts", [DONE, {}], ids=["ready-repo", "repo-without-parts"])
+@pytest.mark.parametrize("guide", ["AGENTS.md", "CLAUDE.md"])
+def test_setup_asks_and_starts_nothing_when_github_does_not_answer_a_read_of_a_guide(tmp_path, parts, guide):
+    """Issue #232, item 2. The hub check reads the guides too, but only after the installation."""
+    error = "gh: Service Unavailable (HTTP 503)"
+    home, setup = existing_repo(tmp_path, **parts | {"errors": {f"contents/{guide}": error}})
+    for run in (setup, partial(say_yes, setup)):
+        failed = run()
+        assert failed.returncode == 1 and "yes or no" not in failed.stdout
+        assert next_step(failed) == (f"fix {project_label(tmp_path / 'dev/product')}:\n  could not check team/product "
+                                     f"agent guide on main, {guide}: {error}")
+        assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+    gh_state(tmp_path, errors={})
+    again = setup()
+    assert again.returncode == 0 if parts else next_step(again).startswith("answer yes or no: ")
+
+
+@pytest.mark.parametrize(("parts", "guides", "problems"), [
+    (DONE, {}, "AGENTS.md is missing, CLAUDE.md is missing"), ({}, {}, "AGENTS.md is missing, CLAUDE.md is missing"),
+    (DONE, {"CLAUDE.md": "@AGENTS.md\n"}, "AGENTS.md is missing"),
+    (DONE, {"AGENTS.md": "# Agent guide\n"}, "CLAUDE.md is missing")],
+    ids=["ready-repo", "repo-without-parts", "no-AGENTS.md", "no-CLAUDE.md"])
+def test_setup_warns_about_a_missing_guide_and_does_not_stop_for_it(tmp_path, parts, guides, problems):
+    """Issue #232, item 2. The warning is in setup's own output, above the line of the project. It adds no step."""
+    home, setup = existing_repo(tmp_path, **parts)
+    hub = tmp_path / "dev/product"
+    if not parts:
+        complete = setup()
+        assert "warning" not in complete.stdout
+    gh_state(tmp_path, guides=guides)
+
+    def warns(done):
+        lines = done.stdout.splitlines()
+        warning, = [i for i, line in enumerate(lines) if line.startswith("  warning ")]
+        assert lines[warning].startswith(f"  warning  team/product agent guide on main: {problems}. ")
+        assert project_label(hub) in lines[warning + 1]
+        return done
+
+    first = warns(setup())
+    if parts:
+        assert first.returncode == 0 and set(panel(first).values()) == {"done"} and (hub / "hub.toml").is_file()
+    else:
+        assert next_step(first) == next_step(complete) and next_step(first).startswith("answer yes or no: ")
+        assert not (tmp_path / "dev").exists() and changes_nothing_on_github(tmp_path)
+        assert "First setup for team/product" in next_step(warns(say_yes(setup))) and (hub / "hub.toml").is_file()
 
 
 @pytest.mark.parametrize("registered", [True, False])
@@ -1095,6 +1187,26 @@ def test_setup_says_why_the_update_after_a_repaired_worker_home_cannot_run(tmp_p
         f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in {hub}. "
         "Try again later, when it has ended")
     assert (hub / ".claude/settings.json").read_bytes() == before
+
+
+def test_setup_clones_no_checkout_when_its_second_update_waits_for_kit_work(tmp_path):
+    """Issue #232, item 3. The first update stopped at a worker home, which setup repaired. The checkout is gone, and
+    only the update could have changed the project."""
+    home, setup = finished(tmp_path, engines="claude,codex")
+    hub = tmp_path / "dev/product"
+    drop_hook(hub)
+    shutil.rmtree(hub / "product")
+    offline_once(tmp_path, home)
+    (tmp_path / "bin/ps").write_text(  # the work begins when the first update has ended
+        f"#!/bin/sh\n[ ! -e {tmp_path}/failed-once ] || echo '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
+    before, count = snapshot(hub), len(calls(tmp_path))
+    waiting = setup()
+    assert waiting.returncode == 1 and state_of(waiting, "Codex worker home") == "done"
+    assert next_step(waiting) == (f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in "
+                                  f"{hub}. Try again later, when it has ended")
+    assert snapshot(hub) == before and not any(cmd[:2] == ["repo", "clone"] for cmd in calls(tmp_path)[count:])
+    (tmp_path / "bin/ps").write_text("#!/bin/sh\n")
+    assert setup().returncode == 0 and (hub / "product/.git").is_dir()
 
 
 def test_setup_does_not_update_again_while_an_earlier_step_waits_for_the_user(tmp_path):
