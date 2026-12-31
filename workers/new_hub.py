@@ -41,6 +41,8 @@ def command(*args, cwd=None):
 
 def detail(exc):
     message = exc.stderr if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+    if isinstance(message, bytes):  # the command ran for bytes, such as a git diff that lists paths
+        message = message.decode(errors="replace")
     return " ".join(message.splitlines())
 
 

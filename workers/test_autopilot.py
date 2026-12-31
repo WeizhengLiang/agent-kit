@@ -869,6 +869,10 @@ def stays(folder, why):
     return ["skip", f"{folder} stays and needs the owner: {why}"]
 
 
+def must_link(pr, issue):
+    return ["wait", f"GitHub must link its open PR #{pr} first: the PR's text needs the line Closes #{issue}"]
+
+
 def overlapping_prs(world, **state):
     """PR #107 and PR #108 of 2026-12-17 close #76 and #89, which both name workers/run_workers.py.
     GitHub lists the newer PR first. Issue #110 asks for a launch on a file that only #76 also names."""
@@ -1059,7 +1063,7 @@ def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_goes_on_unless_i
     world.issues.append(issue(111, "docs/**"))
     rows = [r for r in dry_rows(world, capsys, "--max-workers", "2") if r[0].startswith("issue#") or r == REVIEW]
     goes_on = first in ("not-opened", "from-a-fork")
-    expected = {"issue-not-approved": [], "unlinked": [["wait", "GitHub must link its open PR first"]]}.get(
+    expected = {"issue-not-approved": [], "unlinked": [must_link(107, 76)]}.get(
         first, [move(folder), LAUNCH] if goes_on else [
             ["skip", f"{folder} belongs to {URL}/pull/107, which is {first}"]])
     assert rows == [REVIEW, *(["issue#76", *row] for row in expected), ["issue#89", "skip", "open closing PR"],
