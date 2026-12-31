@@ -222,6 +222,12 @@ def next_step(done):
     return done.stdout.split("Next: ", 1)[1].strip() if "Next: " in done.stdout else None
 
 
+def waits(label, hub):
+    """The next step while the update waits for a worker of this hub."""
+    return (f"fix {label}:\n  The update changed nothing: kit work runs now.\n  {hub.name}: 1 worker\n"
+            "  Nothing is broken. Type /kit-update again when this work has ended.")
+
+
 def gh_state(tmp_path, **updates):
     state = tmp_path / "state"
     state.write_text(json.dumps(json.loads(state.read_text()) | updates))
@@ -1183,9 +1189,7 @@ def test_setup_says_why_the_update_after_a_repaired_worker_home_cannot_run(tmp_p
     (tmp_path / "bin/ps").write_text(  # the work begins when the first update has ended
         f"#!/bin/sh\n[ ! -e {tmp_path}/failed-once ] || echo '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
     done = setup()
-    assert done.returncode == 1 and next_step(done) == (
-        f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in {hub}. "
-        "Try again later, when it has ended")
+    assert done.returncode == 1 and next_step(done) == waits(project_label(hub), hub)
     assert (hub / ".claude/settings.json").read_bytes() == before
 
 
@@ -1202,8 +1206,7 @@ def test_setup_clones_no_checkout_when_its_second_update_waits_for_kit_work(tmp_
     before, count = snapshot(hub), len(calls(tmp_path))
     waiting = setup()
     assert waiting.returncode == 1 and state_of(waiting, "Codex worker home") == "done"
-    assert next_step(waiting) == (f"fix {project_label(hub)}:\n  The update changed nothing: kit work runs now in "
-                                  f"{hub}. Try again later, when it has ended")
+    assert next_step(waiting) == waits(project_label(hub), hub)
     assert snapshot(hub) == before and not any(cmd[:2] == ["repo", "clone"] for cmd in calls(tmp_path)[count:])
     (tmp_path / "bin/ps").write_text("#!/bin/sh\n")
     assert setup().returncode == 0 and (hub / "product/.git").is_dir()
@@ -1229,8 +1232,7 @@ def test_setup_is_not_complete_when_its_second_update_cannot_run(tmp_path):
         f"#!/bin/sh\n[ ! -d {hub}/product ] || echo '7 1 claude -p --name {hub}/product-wt/12-add-users'\n")
     done = setup()
     assert done.returncode == 1 and "Setup is complete" not in done.stdout and (hub / "product/.git").is_dir()
-    assert next_step(done) == ("fix update of every project:\n  The update changed nothing: kit work runs now in "
-                               f"{hub}. Try again later, when it has ended")
+    assert next_step(done) == waits("update of every project", hub)
 
 
 def test_setup_clones_no_checkout_of_a_project_of_another_kit(tmp_path):
@@ -1326,8 +1328,7 @@ def test_setup_changes_nothing_while_kit_work_runs(tmp_path):
     head = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"])
     waiting, label = setup(), f"kit checkout {kit}, the one copy of the kit on this Mac"
     assert waiting.returncode == 1 and panel(waiting) == {label: "missing"}
-    assert next_step(waiting) == (f"fix {label}:\n  The update changed nothing: kit work runs now in {hub}. "
-                                  "Try again later, when it has ended")
+    assert next_step(waiting) == waits(label, hub)
     assert snapshot(home, hub) == before and calls(tmp_path)[count:] == []
     assert subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"]) == head
 
@@ -1351,7 +1352,7 @@ def test_a_kit_from_before_the_update_script_gets_it_and_runs_it(tmp_path):
     (tmp_path / "bin/ps").write_text(f"#!/bin/sh\necho '7 1 python3 autopilot.py --repo {hub}/product'\n")
     before, old = snapshot(home, hub), subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True)
     waiting = setup()
-    assert waiting.returncode == 1 and f"The update changed nothing: kit work runs now in {hub}. " in next_step(waiting)
+    assert waiting.returncode == 1 and f": kit work runs now.\n  {hub.name}: autopilot\n" in next_step(waiting)
     assert snapshot(home, hub) == before
     assert subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True) == old
 

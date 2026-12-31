@@ -489,8 +489,9 @@ def test_now_names_the_issues_of_workers_started_by_hand(kit, tools, product):
               python(launcher, "--repo", "api", "4"),
               f"claude -p --verbose --add-dir {product}/api-wt/4-add-users --name {product}/api-wt/4-add-users",
               f"codex exec -C {site}-wt/12-new-menu -o {site}-wt/logs/12.result.md -",
-              # A fix round's worker, in the step's own folder
-              f"claude -p --name {site}-wt/logs/item-ab12/worktree")
+              # The workers of fix rounds, in the step's own folder
+              f"claude -p --name {site}-wt/logs/item-ab12/worktree",
+              f"codex exec -C {site}-wt/logs/item-cd34/worktree -o {site}-wt/logs/item-cd34/fix.md -")
     assert now(kit, cwd=product) == {"Build": "octo/site issue #12, octo/site issue #15, octo/api issue #4"}
     assert now(kit) == {}
 
@@ -511,8 +512,20 @@ def test_other_kit_work_is_no_step_of_the_loop(kit, tools, product, script, opti
     before = run_map(kit, cwd=product).stdout
     tools.run(python(kit / f"workers/{script}.py", *options(product)))
     scripts, worktrees = kit_map.kit_processes()
-    assert [found for _, _, found, _ in scripts] == [script] and worktrees == []
+    assert [(folder, found) for _, _, folder, found, _ in scripts] == [(f"{kit}/workers/", script)] and worktrees == []
     assert run_map(kit, cwd=product).stdout == before
+
+
+@pytest.mark.parametrize("quoted", ["workers/merge_pr.py", "python3 workers/merge_pr.py"])
+def test_a_script_that_a_text_mentions_is_not_running(kit, tools, product, quoted):
+    script, logs = kit / "workers/review_grade.py", product / "site-wt/logs"
+    tools.run(python(script, "--logs", logs, "escape", "--pr", 7, "--text", quoted, "--repo octo/site --pr 31"),
+              python("review_grade.py", "--logs", logs, "grade", "a#f1", "wrong",
+                     f"--why={quoted} --repo octo/site --pr 32"))
+    scripts, worktrees = kit_map.kit_processes()
+    assert [row[2:] for row in scripts] == [(f"{kit}/workers/", "review_grade", f"--logs {logs} escape --pr 7"),
+                                            ("", "review_grade", f"--logs {logs} grade a#f1 wrong")]
+    assert worktrees == [] and now(kit, cwd=product) == {}
 
 
 @pytest.mark.parametrize("target", ["path", "relative"])
