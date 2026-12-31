@@ -87,12 +87,12 @@ HOMES = {
     "claude-code": ("worker_claude_home", "settings.json", json.loads, ("model",)),
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
-# The words of update_kit.py for each kit script that it waits for. SCRIPT finds one, without a text that a user wrote.
+# The words of update_kit.py for each kit script that it waits for. SCRIPT finds the first: a later one is in a text.
 WORK = {"autopilot": "autopilot", "run_workers": "the worker launcher", "merge_pr": "a merge", "daily": "the daily job",
         "new_hub": "the project setup", "cleanup_worktrees": "the worktree cleanup", "update_kit": "another update",
         "review_eval": "a test of the reviewer", "review_grade": "the review grades",
         **dict.fromkeys(("setup_claude_home", "setup_codex_home"), "the setup of a worker home")}
-SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* ((?:.*/)?)(?!daily\.py(?! --hub))"
+SCRIPT = re.compile(r"(?:.*?[/ ])??[Pp]ython[\d.]*(?: -\S+)* ((?:.*?/)??)(?!daily\.py(?! --hub))"
                     rf"({'|'.join(WORK)})\.py(?: |$)(.*?)(?: --(?:text|why)[ =].*|$)")
 FIX_WORKER = re.compile(r"(?:^|[/ ])(?:codex exec .*?-C|claude -p .*?--name) (/.+?/logs/item-\w+/worktree)(?:\s|$)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run

@@ -559,12 +559,15 @@ def test_a_process_that_is_no_kit_work_does_not_stop_the_update(machine, command
 
 @pytest.mark.parametrize("options", [("--repo", "team/new", "--create-repo"), ()])
 def test_the_installation_of_a_new_project_stops_the_update_and_is_named(machine, options):
-    """The project is not registered yet, so only the command names it."""
+    """The project is not registered yet, so only the command names it. ps does not show where a path with a space ends,
+    so such a path names the project once the folder exists."""
     hub, new = machine.project("site"), machine.folder / "new project"
     change(hub, hooks=None)
     machine.merge("Newer kit (#2)")
     machine.processes(python(machine.kit / "workers/new_hub.py", "--hub", new, *options))
     before = files(hub, machine.kit), machine.head()
+    assert machine.update() == waits(f"{UNNAMED}: the project setup")
+    new.mkdir()
     assert machine.update() == waits(f"{new.name}: the project setup")
     assert (files(hub, machine.kit), machine.head()) == before
 
@@ -650,9 +653,42 @@ def test_the_text_of_an_option_names_no_project(machine, script, options, line):
     assert machine.update() == waits(line)
 
 
+@pytest.mark.parametrize("quoted", ["workers/new_hub.py", "python3 workers/new_hub.py",
+                                    "/usr/bin/python3 /kit/workers/new_hub.py"])
+@pytest.mark.parametrize(("script", "options", "line"), [
+    ("review_grade", "--logs {hub}/site-wt/logs escape --pr 7 --text {text}", "site project: the review grades"),
+    ("review_grade", "--logs {hub}/site-wt/logs escape --pr 7 --text={text}", "site project: the review grades"),
+    ("review_grade", "--logs {hub}/site-wt/logs escape --pr 7 --tex {text}", "site project: the review grades"),
+    ("review_grade", "--logs {hub}/site-wt/logs grade a#f1 wrong --why {text}", "site project: the review grades"),
+    ("merge_pr", "--repo team/site --pr 7 --check {text}", "site project: a merge"),
+    ("new_hub", "--hub /synthetic/new --repo team/new --required-check {text}", "new: the project setup")])
+def test_a_script_that_a_text_mentions_does_not_run(machine, script, options, line, quoted):
+    """Issue #238, item 4. The script that runs comes first in a command line, and a text comes after it."""
+    options = options.format(hub=machine.project("site"), text=f"{quoted} --hub /demo printed token=synthetic")
+    for path in (machine.kit / f"workers/{script}.py", f"{script}.py"):
+        machine.processes(python(path, options))
+        status, lines = machine.update()
+        print(*lines, sep="\n")
+        assert (status, lines) == waits(line)
+
+
+@pytest.mark.parametrize("program", ["/usr/bin/python3 /srv/notes.py --message workers/new_hub.py",
+                                     "/usr/bin/python3 /srv/notes.py --text /kit/workers/cleanup_worktrees.py",
+                                     "claude -p Run python3 workers/new_hub.py"])
+@pytest.mark.parametrize("end", ["", " --repo team/new", pytest.param(" long" * 300, id="long")])
+def test_the_text_of_another_program_stays_out_of_the_line(machine, program, end):
+    """Issue #238, item 4. The update cannot tell that no kit script runs, so it waits and names no project."""
+    machine.project("site")
+    what = "the project setup" if "new_hub" in program else "the worktree cleanup"
+    for space in " \t":
+        machine.processes(f"{program} --hub /demo{space}token=synthetic{end}")
+        assert machine.update() == waits(f"{UNNAMED}: {what}")
+
+
 def test_two_projects_with_one_folder_name_show_their_paths(machine):
     (machine.folder / "more").mkdir()
     hub, twin = machine.project("site"), machine.folder / "more/site project"
+    twin.mkdir()
     machine.processes(python("cleanup_worktrees.py", "--hub", hub), python("daily.py", "--hub", twin))
     assert machine.update() == waits(f"{hub}: the worktree cleanup", f"{twin}: the daily job")
 

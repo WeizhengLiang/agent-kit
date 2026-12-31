@@ -516,6 +516,18 @@ def test_other_kit_work_is_no_step_of_the_loop(kit, tools, product, script, opti
     assert run_map(kit, cwd=product).stdout == before
 
 
+@pytest.mark.parametrize("quoted", ["workers/merge_pr.py", "python3 workers/merge_pr.py"])
+def test_a_script_that_a_text_mentions_is_not_running(kit, tools, product, quoted):
+    script, logs = kit / "workers/review_grade.py", product / "site-wt/logs"
+    tools.run(python(script, "--logs", logs, "escape", "--pr", 7, "--text", quoted, "--repo octo/site --pr 31"),
+              python("review_grade.py", "--logs", logs, "grade", "a#f1", "wrong",
+                     f"--why={quoted} --repo octo/site --pr 32"))
+    scripts, worktrees = kit_map.kit_processes()
+    assert [row[2:] for row in scripts] == [(f"{kit}/workers/", "review_grade", f"--logs {logs} escape --pr 7"),
+                                            ("", "review_grade", f"--logs {logs} grade a#f1 wrong")]
+    assert worktrees == [] and now(kit, cwd=product) == {}
+
+
 @pytest.mark.parametrize("target", ["path", "relative"])
 def test_a_running_autopilot_replaces_the_engine_and_the_reviewer(kit, tools, product, target):
     """A relative --repo does not name its checkout, but the autopilot's running steps do."""
