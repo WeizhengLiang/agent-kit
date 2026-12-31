@@ -87,10 +87,13 @@ HOMES = {
     "claude-code": ("worker_claude_home", "settings.json", json.loads, ("model",)),
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
-# A kit script in a Python process, and its arguments.
-SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* (?:.*/)?(autopilot|run_workers|merge_pr|new_hub|"
-                    r"review_(?:eval|grade)|cleanup_worktrees|update_kit|setup_(?:claude|codex)_home|"
-                    r"daily(?=\.py --hub))\.py(?: |$)(.*)")
+# The words of update_kit.py for each kit script that it waits for. SCRIPT finds one: its folder, name and arguments.
+WORK = {"autopilot": "autopilot", "run_workers": "the worker launcher", "merge_pr": "a merge", "daily": "the daily job",
+        "new_hub": "the project setup", "cleanup_worktrees": "the worktree cleanup", "update_kit": "another update",
+        "review_eval": "a test of the reviewer", "review_grade": "the review grades",
+        **dict.fromkeys(("setup_claude_home", "setup_codex_home"), "the setup of a worker home")}
+SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* ((?:.*/)?)(?!daily\.py(?! --hub))"
+                    rf"({'|'.join(WORK)})\.py(?: |$)(.*)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
 # The loop's step of a PR's running autopilot item, by the last of these actions in the audit log. A merge waits for the
 # PR's checks under "wait". The items that hand a PR to its owner come after its fix rounds.
@@ -189,7 +192,7 @@ def steps(stack, autopilots):
 
 
 def kit_processes():
-    """The running kit scripts as (pid, parent's pid, script, arguments), and the worktrees that workers run in."""
+    """The running kit scripts as (pid, parent's pid, folder, script, arguments), and the worktrees that workers run in."""
     scripts, worktrees = [], []
     for line in run(["ps", "-axww", "-o", "pid=,ppid=,command="], errors="replace").stdout.splitlines():
         fields = line.split(None, 2)
@@ -238,7 +241,7 @@ def running(repos, launches=True):
         root = hub / f"{checkout.name}-wt"
         target = re.compile(rf"(?<!\S)--repo[ =]{re.escape(str(checkout))}/?(?!\S)")
         coordinators = set()
-        for _, parent, script, args in scripts:
+        for _, parent, _, script, args in scripts:
             preview = re.search(r"(?<!\S)--dry-run(?!\S)", args)
             if script == "autopilot" and args.startswith("--work-item "):
                 folder = Path(args.removeprefix("--work-item "))
@@ -258,7 +261,7 @@ def running(repos, launches=True):
             if worktree.parent == root and (number := re.match(r"(\d+)-", worktree.name)):
                 add("Build", repo, f"issue #{number[1]}")
         # In the same way, the steps of an autopilot show its repo.
-        for pid, _, script, args in scripts:
+        for pid, _, _, script, args in scripts:
             if script == "autopilot" and (target.search(args) or pid in coordinators) and not re.search(
                     r"(?<!\S)--(?:dry-run|work-item)(?!\S)", args):
                 autopilots[repo] = {"engine": option(args, "engine"),

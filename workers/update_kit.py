@@ -12,32 +12,47 @@ from contextlib import redirect_stdout, suppress
 from functools import partial
 from pathlib import Path
 
-from kit_map import kit_processes
+from kit_map import WORK, kit_processes
 from new_hub import (ERRORS, KIT, Report, check_hub, command, detail, link_skills, needs_codex_home, open_items_hook,
                      permission_rules, read_hub, registered_hubs, registry_lock, status_line, uses_codex)
 import setup_claude_home
 import setup_codex_home
 
 git = partial(command, "git", cwd=KIT)
+SHARED = "update_kit", "setup_claude_home", "setup_codex_home"  # they work on what every project uses
 
 
-def working(hubs):
-    """The projects in which other kit work runs. A command line can hold a credential, so only its --hub is shown."""
+def other_copy(kit, folder, script, args):
+    """Whether an update or the setup of a worker home works on another copy of the kit. False when that is unclear."""
+    named = script == "update_kit" and re.search(r"(?<!\S)--k(?:it?)?[ =](.+?)(?= --|$)", args)
+    path = Path(f"{named[1]}/workers" if named else folder, f"{script}.py")
+    with suppress(OSError):  # the folder of a test that ended is gone
+        return script in SHARED and path.is_absolute() and not path.resolve().parent.samefile(kit / "workers")
+    return " " not in str(path)  # ps does not show where an argument ends, so such a path can be two arguments
+
+
+def working(kit):
+    """A line for each project with other kit work. A command line can hold a credential, so only its --hub is shown."""
     scripts, worktrees, pid = *kit_processes(), str(os.getpid())
-    while own := next((row for row in scripts if row[0] == pid and row[2] in ("update_kit", "daily")), None):
+    while own := next((row for row in scripts if row[0] == pid and row[3] in ("update_kit", "daily")), None):
         pid = scripts.pop(scripts.index(own))[1]  # this update waits neither for itself nor for the job that started it
-    work = "\n".join([*(args for *_, args in scripts), *map(str, worktrees)])
-    found = [f"every project ({shared})" for name, shared in (("update_kit", "another update"), (
-        "_home", "the setup of a worker home")) if any(script.endswith(name) for _, _, script, _ in scripts)]
+    work = sorted({row[3:] for row in scripts if not other_copy(kit, *row[2:])} | {("worker", str(w)) for w in worktrees})
+    named = re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", "\n".join(args for _, args in work))
+    hubs = dict.fromkeys([*registered_hubs(kit), *map(Path, named)])
     # Only the hub that owns the kit runs the daily job, so a relative --hub of that job names it too.
-    daily = [args for _, _, script, args in scripts if script == "daily" and not re.match("--hub[ =]/", args)]
-    for hub in dict.fromkeys([*hubs, *map(Path, re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", work))]):
+    daily = [args for script, args in work if script == "daily" and not re.match("--hub[ =]/", args)]
+    found = {"every project": [row for row in work if row[0] in SHARED]}
+    for hub in hubs:
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
             config = read_hub(hub / "hub.toml")
             names += [*config["repos"], *daily * config["kit_owner"]]
-        found += [str(hub)] * bool(re.search(rf"(?i)(?<![\w./-])({'|'.join(map(re.escape, names))})(?![\w.-])", work))
-    return found or ["a project that its command does not name"] * bool(scripts or worktrees)
+        names = re.compile(rf"(?i)(?<![\w./-])({'|'.join(map(re.escape, names))})(?![\w.-])")
+        label = hub if [other.name for other in hubs].count(hub.name) > 1 else hub.name
+        found[label] = [row for row in work if row[0] not in SHARED and names.search(row[1])]
+    found["a project that its command does not name"] = [row for row in work if row not in sum(found.values(), [])]
+    return [f"{place}: " + ", ".join(dict.fromkeys(WORK.get(script) or f"{n} worker{'s' * (n > 1)}" for script, _ in rows))
+            for place, rows in found.items() if rows for n in [sum(script == "worker" for script, _ in rows)]]
 
 
 def prepare_homes():
@@ -120,8 +135,10 @@ def main(argv=None):
         return finish(args.pulled_from)
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        if projects := working(registered_hubs(args.kit)):
-            raise ValueError(f"kit work runs now in {', '.join(projects)}. Try again later, when it has ended")
+        if work := working(args.kit):
+            print("The update changed nothing: kit work runs now.", *work,
+                  "Nothing is broken. Type /kit-update again when this work has ended.", sep="\n")
+            return 1
         if (branch := git("branch", "--show-current", cwd=args.kit).strip()) != "main":
             raise ValueError(f"{args.kit} is on {branch or 'a detached HEAD'}, expected main")
         old = git("rev-parse", "HEAD", cwd=args.kit).strip()

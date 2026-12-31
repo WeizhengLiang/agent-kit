@@ -25,7 +25,16 @@ Reply with the command's output, unchanged and complete. It has these parts:
 - `Only you can decide` names each part that the update leaves to the user, with the exact command. Run such a command only when the user asks for it. A command with `mv` moves the user's own item to a new folder in the project, `replaced-...`, and deletes nothing.
 - The last line names the projects whose Claude sessions need a restart, or says `Nothing to do`. `Nothing to do` means only that no session needs a restart: a project that `needs you` still waits for the user.
 
-When the update changed nothing because kit work runs, tell the user to try again later. Do not stop the work. Another update, the daily job and the setup of a worker home are kit work too.
+When kit work runs, the update changes nothing and shows this message instead:
+
+- The first line says `The update changed nothing: kit work runs now.`
+- Then each project with work has one line with its folder name and what runs there, for example `production: autopilot, 1 worker`. Two projects with the same folder name show their full paths.
+- The work is `autopilot`, a number of workers, `the worker launcher`, `a merge`, `the daily job`, `the project setup`, `the worktree cleanup`, `a test of the reviewer` or `the review grades`.
+- The line of `every project` shows work on what all projects share: `another update` or `the setup of a worker home`.
+- The line of `a project that its command does not name` shows work whose project the update cannot tell.
+- The last line says `Nothing is broken. Type /kit-update again when this work has ended.`
+
+Do not stop the work. The update ignores another update or the setup of a worker home when it works on another copy of the kit, such as a test's copy. When the update cannot tell which copy it is, it waits.
 The update stops at the first step that fails, and then no later project changes. The other lines name what to fix first. A project folder that is gone does not stop it.
 When a project `needs you`, help the user with that one thing, then run the update again. This command shows every step for one project:
 

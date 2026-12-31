@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import kit_map
 import new_hub
 import setup_claude_home
 import setup_codex_home
@@ -444,48 +445,58 @@ def test_no_link_is_written_outside_the_project(machine, tmp_path):
 
 # Items 1.1 and 1.2: what stops the update
 
+UNNAMED = "a project that its command does not name"
+
 
 def python(script, *args):
     return " ".join(["/opt/Python.app/Contents/MacOS/Python", str(script), *map(str, args)])
 
 
-@pytest.mark.parametrize(("work", "named"), [
-    (lambda kit, hub: f"claude -p --verbose --name {hub}/site-wt/12-add-users", True),
-    (lambda kit, hub: f"codex exec --json -C {hub}/site-wt/12-add-users -o {hub}/site-wt/logs/12.result.md -", True),
-    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", hub / "site", "--hours", 3), True),
-    (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True),
-    (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True),
-    (lambda kit, hub: python(kit / "workers/review_eval.py", "--repo", hub / "site", "--reviewer", "claude"), True),
-    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", hub / "site-wt/logs", "list"), True),
-    (lambda kit, hub: python(kit / "workers/new_hub.py", "--hub", hub, "--repo", "team/site", "--adopt"), True),
-    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py", "--hub", hub), True),
-    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False),
-    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", "site-wt/logs", "list"), False),
-    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py"), False),
+def waits(*work):
+    """What an update prints, with its exit status, while this work runs."""
+    return 1, ["The update changed nothing: kit work runs now.", *work,
+               "Nothing is broken. Type /kit-update again when this work has ended."]
+
+
+@pytest.mark.parametrize(("work", "named", "what"), [
+    (lambda kit, hub: f"claude -p --verbose --name {hub}/site-wt/12-add-users", True, "1 worker"),
+    (lambda kit, hub: f"codex exec --json -C {hub}/site-wt/12-add-users -o {hub}/site-wt/logs/12.result.md -",
+     True, "1 worker"),
+    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", hub / "site", "--hours", 3), True, "autopilot"),
+    (lambda kit, hub: python(kit / "workers/run_workers.py", "--repo", hub / "site", 12), True, "the worker launcher"),
+    (lambda kit, hub: python(kit / "workers/merge_pr.py", "--repo", "Team/Site", "--pr", 7), True, "a merge"),
+    (lambda kit, hub: python(kit / "workers/review_eval.py", "--repo", hub / "site", "--reviewer", "claude"),
+     True, "a test of the reviewer"),
+    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", hub / "site-wt/logs", "list"),
+     True, "the review grades"),
+    (lambda kit, hub: python(kit / "workers/new_hub.py", "--hub", hub, "--repo", "team/site", "--adopt"),
+     True, "the project setup"),
+    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py", "--hub", hub), True, "the worktree cleanup"),
+    (lambda kit, hub: python(kit / "workers/autopilot.py", "--repo", "site"), False, "autopilot"),
+    (lambda kit, hub: python(kit / "workers/review_grade.py", "--logs", "site-wt/logs", "list"),
+     False, "the review grades"),
+    (lambda kit, hub: python(kit / "workers/cleanup_worktrees.py"), False, "the worktree cleanup"),
 ])
-def test_running_work_of_any_project_changes_nothing(machine, work, named):
+def test_running_work_of_any_project_changes_nothing(machine, work, named, what):
     other, hub = machine.project("other"), machine.project("site")
     change(other, hooks=None)
     shutil.rmtree(machine.project("gone"))
     machine.merge("Newer kit (#2)")
     machine.processes("/sbin/launchd", work(machine.kit, hub))
     before = files(other, hub, machine.kit), machine.head()
-    project = hub if named else "a project that its command does not name"
-    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {project}. Try again later, when it "
-                                    "has ended"])
+    assert machine.update() == waits(f"{hub.name if named else UNNAMED}: {what}")
     assert (files(other, hub, machine.kit), machine.head()) == before
     machine.processes("/sbin/launchd")
     assert machine.update()[0] == 3 and machine.head() != before[1]
 
 
 @pytest.mark.parametrize(("script", "options", "named"), [
-    ("update_kit", (), "every project (another update)"),
-    ("update_kit", ("--kit", "/synthetic/agent-kit"), "every project (another update)"),
-    ("update_kit", ("--pulled-from", "3dc89ac"), "every project (another update)"),
-    ("setup_claude_home", (), "every project (the setup of a worker home)"),
-    ("setup_codex_home", (), "every project (the setup of a worker home)"),
-    ("setup_codex_home", ("--stack", "/synthetic/stack.toml"), "every project (the setup of a worker home)"),
-    ("daily", ("--hub", "/synthetic/production"), "/synthetic/production")])
+    ("update_kit", (), "every project: another update"),
+    ("update_kit", ("--pulled-from", "3dc89ac"), "every project: another update"),
+    ("setup_claude_home", (), "every project: the setup of a worker home"),
+    ("setup_codex_home", (), "every project: the setup of a worker home"),
+    ("setup_codex_home", ("--stack", "/synthetic/stack.toml"), "every project: the setup of a worker home"),
+    ("daily", ("--hub", "/synthetic/production"), "production: the daily job")])
 def test_work_on_what_the_projects_share_changes_nothing(machine, script, options, named):
     """An update prepares the homes before it takes the registry's lock, and a daily job works between its scripts. The
     setup of a worker home has no lock, and its command needs no option."""
@@ -494,8 +505,7 @@ def test_work_on_what_the_projects_share_changes_nothing(machine, script, option
     machine.merge("Newer kit (#2)")
     machine.processes(python(machine.kit / f"workers/{script}.py", *options))
     before = files(hub, machine.kit), machine.head()
-    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {named}. Try again later, when it "
-                                    "has ended"])
+    assert machine.update() == waits(named)
     assert (files(hub, machine.kit), machine.head()) == before
 
 
@@ -505,8 +515,7 @@ def test_a_daily_job_with_a_relative_hub_is_named(machine, folder):
     hub, owner = machine.project("site"), machine.kit.parent
     job = python(machine.kit / "workers/daily.py", "--hub" + folder if folder[0] == "=" else f"--hub {folder}")
     machine.processes(job)
-    waiting = "The update changed nothing: kit work runs now in {}. Try again later, when it has ended"
-    assert machine.update() == (1, [waiting.format("a project that its command does not name")])  # there is no owner hub
+    assert machine.update() == waits(f"{UNNAMED}: the daily job")  # there is no owner hub
 
     git(machine.kit, "remote", "set-url", "origin", "https://github.com/team/agent-kit")
     assert run(owner, "--kit-owner", "--adopt", "--repo", "team/agent-kit") == 0
@@ -514,11 +523,11 @@ def test_a_daily_job_with_a_relative_hub_is_named(machine, folder):
     change(hub, hooks=None)
     machine.merge("Newer kit (#2)")
     before = files(hub, owner), machine.head()
-    assert machine.update() == (1, [waiting.format(owner)])
+    assert machine.update() == waits(f"{owner.name}: the daily job")
     machine.processes(job, python("cleanup_worktrees.py", "--hub", hub))
-    assert machine.update() == (1, [waiting.format(f"{owner}, {hub}")])
+    assert machine.update() == waits(f"{owner.name}: the daily job", f"{hub.name}: the worktree cleanup")
     machine.processes(python("daily.py", "--hub", "/another/production"))  # the job of another kit
-    assert machine.update() == (1, [waiting.format("/another/production")])
+    assert machine.update() == waits("/another/production: the daily job")  # this machine has a production too
     assert (files(hub, owner), machine.head()) == before
 
 
@@ -533,11 +542,10 @@ def test_an_update_does_not_wait_for_itself_or_for_what_started_it(machine):
         (machine.folder / "ps").write_text("#!/bin/sh\ncat <<END\n" + "\n".join([*own, *rows, "END", ""]))
         return machine.update()
     assert update_beside("50 1 /sbin/launchd")[0] == 0
-    for row, named in ((f"60 1 {python(update)}", "every project (another update)"),
-                       (f"60 1 {python(*job)}", "/production"),
-                       (f"50 1 {python('autopilot.py', '--repo', hub / 'site')}", hub)):
-        status, (line,) = update_beside(row)
-        assert status == 1 and f"kit work runs now in {named}. " in line
+    for row, line in ((f"60 1 {python(update)}", "every project: another update"),
+                      (f"60 1 {python(*job)}", "production: the daily job"),
+                      (f"50 1 {python('autopilot.py', '--repo', hub / 'site')}", f"{hub.name}: autopilot")):
+        assert update_beside(row) == waits(line)
 
 
 @pytest.mark.parametrize("command", ["/usr/bin/python3 /srv/reports/daily.py", "vim workers/update_kit.py",
@@ -556,8 +564,7 @@ def test_the_installation_of_a_new_project_stops_the_update_and_is_named(machine
     machine.merge("Newer kit (#2)")
     machine.processes(python(machine.kit / "workers/new_hub.py", "--hub", new, *options))
     before = files(hub, machine.kit), machine.head()
-    assert machine.update() == (1, [f"The update changed nothing: kit work runs now in {new}. Try again later, when it "
-                                    "has ended"])
+    assert machine.update() == waits(f"{new.name}: the project setup")
     assert (files(hub, machine.kit), machine.head()) == before
 
 
@@ -577,12 +584,114 @@ def test_a_project_that_is_installed_during_the_update_counts_too(machine):
 
 
 def test_similar_names_and_a_credential_stay_out_of_the_line(machine):
+    """Issue #238, item 4: the message shows a project's name and what runs, and no other part of a command line."""
     machine.project("site")
-    hub = machine.project("site-2")
-    machine.processes(python("autopilot.py", "--repo", hub / "site-2", "--token", "synthetic-token"),
-                      python("merge_pr.py", "--repo", "team/site-2", "--pr", 7))
-    status, (line,) = machine.update()
-    assert status == 1 and f"runs now in {hub}. " in line and "synthetic-token" not in line
+    hub, secret = machine.project("site-2"), ("--token", "synthetic-token")
+    machine.processes(python("autopilot.py", "--repo", hub / "site-2", *secret),
+                      python("merge_pr.py", "--repo", "team/site-2", "--pr", 7),
+                      python(machine.kit / "workers/new_hub.py", "--hub", "/synthetic/new", *secret),
+                      python(machine.kit / "workers/update_kit.py", *secret), python("review_grade.py", *secret),
+                      f"claude -p {' '.join(secret)} --name {hub}/site-2-wt/12-add-users {' '.join(secret)}")
+    assert machine.update() == waits("every project: another update", f"{hub.name}: autopilot, a merge, 1 worker",
+                                     "new: the project setup", f"{UNNAMED}: the review grades")
+
+
+def test_each_project_with_work_has_one_line(machine):
+    """Issue #238, item 3. The autopilot, its item and a Codex worker's two processes are one autopilot and one worker."""
+    busy, other = machine.project("busy"), machine.project("other")
+    machine.project("quiet")
+    autopilot = machine.kit / "workers/autopilot.py"
+    codex = "codex exec --json -C {0}/busy-wt/12-add-users -o {0}/busy-wt/logs/12.result.md -".format(busy)
+    machine.processes(python(autopilot, "--repo", busy / "busy"),
+                      python(autopilot, "--work-item", busy / "busy-wt/logs/item-ab12"),
+                      f"node /opt/bin/{codex}", f"/opt/vendor/{codex}")
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert (status, lines) == waits("busy project: autopilot, 1 worker")
+
+    machine.processes(python(autopilot, "--repo", busy / "busy"), f"/opt/vendor/{codex}",
+                      *(f"claude -p --name {other}/other-wt/{n}-menu" for n in (3, 4)),
+                      f"claude -p --name {busy}/busy-wt/13-menu")
+    assert machine.update() == waits("busy project: autopilot, 2 workers", "other project: 2 workers")
+
+
+def test_two_projects_with_one_folder_name_show_their_paths(machine):
+    (machine.folder / "more").mkdir()
+    hub, twin = machine.project("site"), machine.folder / "more/site project"
+    machine.processes(python("cleanup_worktrees.py", "--hub", hub), python("daily.py", "--hub", twin))
+    assert machine.update() == waits(f"{hub}: the worktree cleanup", f"{twin}: the daily job")
+
+
+def test_work_that_names_no_project_has_its_own_line_beside_the_others(machine):
+    """A launch from the project's folder does not name it, but its worker does."""
+    hub = machine.project("site")
+    machine.processes(python(machine.kit / "workers/run_workers.py", "--repo", "site", 12),
+                      f"claude -p --name {hub}/site-wt/12-add-users")
+    assert machine.update() == waits(f"{hub.name}: 1 worker", f"{UNNAMED}: the worker launcher")
+
+
+@pytest.fixture
+def copy(machine):
+    """Another copy of the kit in a temporary folder, as the kit's own tests make it."""
+    folder = machine.folder / "pytest-7/agent kit"
+    (folder / "workers").mkdir(parents=True)
+    for name in ("update_kit", "setup_claude_home", "setup_codex_home"):
+        (folder / f"workers/{name}.py").touch()
+    return folder
+
+
+@pytest.mark.parametrize("script", ["update_kit", "setup_claude_home", "setup_codex_home"])
+def test_work_on_another_copy_of_the_kit_does_not_stop_the_update(machine, copy, script):
+    """Issue #238, item 1. The copy of a test that ended can be gone."""
+    hub, name = machine.project("site"), f"workers/{script}.py"
+    change(hub, hooks=None)
+    machine.processes(python(copy / name), python(f"/private/tmp/pytest-8/kit/{name}"), f"uv run {python(copy / name)}")
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert status == 0 and lines[2] == f"  {hub}: updated"
+
+    machine.processes(python(copy / name), python(machine.kit / name))  # the copy does not hide the real work
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    what = "another update" if script == "update_kit" else "the setup of a worker home"
+    assert (status, lines) == waits(f"every project: {what}")
+
+
+def test_the_kit_option_names_the_kit_of_an_update(machine, copy):
+    """Issue #238, item 2: setup starts the newest update from a temporary copy, for the kit that --kit names."""
+    machine.project("site")
+    update, own = copy / "workers/update_kit.py", machine.kit / "workers/update_kit.py"
+    for command in (python(update, "--kit", machine.kit), python(update, f"--kit={machine.kit}"),
+                    python("/gone/workers/update_kit.py", "--kit", machine.kit)):
+        machine.processes(command)
+        assert machine.update() == waits("every project: another update"), command
+    machine.processes(python(own, "--kit", copy), python(update, f"--kit={copy}"))
+    assert machine.update()[0] == 0
+
+
+def test_an_update_waits_when_it_cannot_tell_the_kit_of_a_script(machine, copy):
+    """ps shows neither the folder that a script started in nor where an argument with a space ends."""
+    machine.project("site")
+    link = machine.folder / "link"
+    link.symlink_to(machine.kit)
+    update = "workers/update_kit.py"
+    for command in (python(update), python("update_kit.py"), python(f"../kit/{update}"), python(link / update),
+                    python(copy / update, "--kit", "../agent-kit"), python(copy / update, "--kit", link),
+                    python("-m", "coverage", "run", machine.kit / update),
+                    python("/opt/bin/coverage", "run", machine.kit / update), python("/opt/bin/coverage", "run", update),
+                    python("workers/setup_codex_home.py")):
+        machine.processes(command)
+        what = "another update" if "update_kit" in command else "the setup of a worker home"
+        assert machine.update() == waits(f"every project: {what}"), command
+
+
+@pytest.mark.parametrize("script", ["autopilot", "daily"])
+def test_other_work_from_another_copy_still_stops_the_update(machine, copy, script):
+    """Its command names the project that it works on, and that project can be a real one."""
+    hub = machine.project("site")
+    options = ("--repo", hub / "site") if script == "autopilot" else ("--hub", hub)
+    machine.processes(python(copy / f"workers/{script}.py", *options))
+    assert machine.update() == waits(f"{hub.name}: {'autopilot' if script == 'autopilot' else 'the daily job'}")
 
 
 @pytest.mark.parametrize("fault", ["ps", "branch", "detached", "diverged", "offline", "registry"])
@@ -820,6 +929,13 @@ def test_the_skill_runs_no_code_of_a_checkout_that_is_not_on_main(machine, head)
     git(machine.kit, "switch", "-q", "main")
     status, lines = start()
     assert status == 0 and lines[2] == f"  {hub}: updated" and not ran.exists()
+
+
+def test_the_skill_describes_the_message_in_the_same_words():
+    """Issue #238, item 5. The guide names each kind of work as the message does."""
+    text = (SOURCE / "skills/kit-update/SKILL.md").read_text(encoding="utf-8")
+    for words in (*waits("production: autopilot, 1 worker")[1], "every project", UNNAMED, *kit_map.WORK.values()):
+        assert f"`{words}`" in text, words
 
 
 def test_each_guide_gives_the_one_way_to_update():

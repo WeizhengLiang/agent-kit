@@ -511,7 +511,7 @@ def test_other_kit_work_is_no_step_of_the_loop(kit, tools, product, script, opti
     before = run_map(kit, cwd=product).stdout
     tools.run(python(kit / f"workers/{script}.py", *options(product)))
     scripts, worktrees = kit_map.kit_processes()
-    assert [found for _, _, found, _ in scripts] == [script] and worktrees == []
+    assert [(folder, found) for _, _, folder, found, _ in scripts] == [(f"{kit}/workers/", script)] and worktrees == []
     assert run_map(kit, cwd=product).stdout == before
 
 
