@@ -372,6 +372,8 @@ def hub_item(answers, agreed, new_hub):
         """A check's report and output. A read that GitHub does not answer shows no missing part, so it stops setup."""
         with redirect_stdout(io.StringIO()) as out:
             check(report := new_hub.Report(), hub.resolve(), *args, create_labels=False)
+            if check is new_hub.check_repo:  # check_hub() reads the guides itself
+                new_hub.check_agent_guide(report, repo)
         if report.unanswered:
             raise ValueError("\n".join(f"could not check {read}" for read in report.unanswered))
         return report, out.getvalue()
@@ -399,7 +401,9 @@ def hub_item(answers, agreed, new_hub):
         if exists:
             question = f"Shall setup start with your {want} repository {repo}, which is on GitHub already?"
             if not (hub / "hub.toml").is_file():  # each part that is not on GitHub is a step for the user
-                report, _ = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                report, out = checked(new_hub.check_repo, repo, new_hub.default_check(repo))
+                for warning in re.findall(r"(?m)^WARN (.+)", out):  # a problem of a guide, which adds no step
+                    print(f"  warning  {warning}. Workers read this guide first. This warning does not stop setup")
                 steps = [step for part, step in GITHUB_STEPS.items() if part in report.needs_setup.get(repo, ())]
         else:
             question = f"Shall setup create the {want} repository {repo} on GitHub, which {READERS[want]} can read?"
@@ -470,7 +474,7 @@ def main(argv=None):
     for item in items:
         # A worker home that setup repaired can have stopped the update, which adds what the first project misses.
         again = item is project and update in items and blocker is None and UPDATED not in os.environ
-        problem = again and attempt(update.fix) or attempt(item.check)
+        problem = again and Failed(attempt(update.fix) or "") or attempt(item.check)  # a refusal stops the project too
         if problem and item.fix and blocker is None and not (item is project and isinstance(problem, Failed)):
             problem = attempt(item.fix) or attempt(item.check)
             os.environ.pop(UPDATED, None)  # a repair can complete a project, so the last item's fix updates again
