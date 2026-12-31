@@ -230,6 +230,8 @@ class World:
                 cmd = [cmd[0], *cmd[2:]]
             if cmd[1:3] == ["worktree", "list"]:
                 out = self.worktrees
+            elif "config" in cmd:
+                rc = 1  # Git's settings name no hook
             elif cmd[1] == "log":
                 out = "".join(f"{message}\n\0" for message in self.left_commits)
             elif cmd[1:3] == ["worktree", "add"]:
@@ -432,7 +434,8 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
     reads = {("repo", "view"), ("issue", "list"), ("pr", "list"), ("issue", "view"),
              ("pr", "view"), ("label", "list")}
     assert all((c[0] == "gh" and tuple(c[1:3]) in reads) or
-               (c[0] == "git" and (c[1:3] in (["worktree", "list"], ["remote", "get-url"]) or c[1] == "log"))
+               (c[0] == "git" and (c[1:3] in (["worktree", "list"], ["remote", "get-url"]) or c[1] == "log"
+                                     or "--get-regexp" in c))
                or c[0] == "ps"
                for c in world.calls)
     assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
@@ -1089,8 +1092,8 @@ def test_rows_of_a_left_launch_say_how_autopilot_goes_on(world, capsys, commits,
     assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [["issue#76", *r] for r in expected]
     assert {" ".join(c[:3]) for c in world.calls if c[0] == "gh"} == {
         "gh repo view", "gh label list", "gh issue list", "gh pr list"}
-    assert {" ".join(c[1:3]) for c in world.calls if c[0] == "git"} == {
-        "worktree list", "remote get-url", "log -z"} | ({"diff 76-task-76~"} if row is would_open else set())
+    assert {" ".join(c[1:3]) for c in world.calls if c[0] == "git" and "--get-regexp" not in c} == {
+        "worktree list", "remote get-url", "log -z"} | ({"diff refs/heads/76-task-76~"} if row is would_open else set())
     assert sorted(folder.parent.rglob("*")) == before and not ap.tags(world.issues[0]) - {"autopilot"}
 
 

@@ -1726,7 +1726,7 @@ def test_publish_pushes_a_commit_and_opens_its_pr_with_the_saved_text(github, tm
 
     def run(cmd, **kw):
         return github.run([*cmd, "--repo", "octo/repo"] if cmd[0] == "gh" else cmd, **kw)
-    assert run_workers.publish(1, {"title": "Replay a hand: PokerKit!"}, wt, run, 1e9) == f"#1: {PR_URL}"
+    assert run_workers.publish(1, {"title": "Replay a hand: PokerKit!"}, wt, wt.name, run, 1e9) == f"#1: {PR_URL}"
     assert github.steps == ["git push", "gh pr create"]
     assert github.bodies == [saved or "Closes #1.\n\n(The launch saved no text.)"]
 
@@ -1773,10 +1773,24 @@ def test_launch_holds_its_issue_from_before_the_worktree_until_its_end(tmp_path,
 
 
 def test_second_launch_of_an_issue_ends_while_the_first_one_goes_on(tmp_path, monkeypatch, capsys):
+    """A dry run says the same as the launch."""
     run, calls = fake()
     monkeypatch.setattr(subprocess, "run", run)
     with run_workers.claim(1, tmp_path / "repo"):
         assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"]) == 1
-        assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]) == 0
-    assert capsys.readouterr().out.startswith("#1: failed: another launch of issue #1 has not ended\n#1: would run")
+        assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "--dry-run", "1"]) == 1
+    assert capsys.readouterr().out == "#1: failed: another launch of issue #1 has not ended\n" * 2
     assert not any(c[:3] == ["git", "worktree", "add"] or c[:2] == ["codex", "exec"] for c in calls)
+
+
+def test_dry_run_sees_who_holds_an_issue_but_makes_no_file_and_holds_nothing(tmp_path):
+    """Review of PR #242: a launch can start while a dry run goes on."""
+    repo = tmp_path / "repo"
+    with run_workers.claim(1, repo, dry=True):
+        assert not (tmp_path / "repo-wt").exists()
+    with run_workers.claim(1, repo):
+        with pytest.raises(run_workers.IssueChanged, match="another launch of issue #1 has not ended"):
+            with run_workers.claim(1, repo, dry=True):
+                pass
+    with run_workers.claim(1, repo, dry=True):
+        assert not claimed(repo)

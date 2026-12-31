@@ -11,15 +11,15 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, approved, audit, blockers, gh,
-                              refs, remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, approved, audit, gh, refs,
+                              remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
 from autopilot_merge import MERGE_WAIT_S
 from autopilot_review import sort_comments
@@ -68,10 +68,8 @@ def start_job(job, scratch):
 
 def stop_job(proc):
     if proc.poll() is None:
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         proc.wait()
 
 
@@ -293,16 +291,9 @@ class Queue:
                     active = True
                     continue
                 issue_check.check_used_by(remote, issue["body"])
-                dependencies = blockers(issue["body"])
+                job.require_unblocked(states)
             except (ValueError, Stale) as exc:
                 job.record("skip", str(exc))
-                continue
-            for dep in dependencies:
-                if dep not in states:
-                    states[dep] = gh(self.repo, "issue", "view", dep, "--repo", remote, "--json", "state")["state"]
-                if states[dep] != "CLOSED":
-                    job.record("skip", f"blocked by {dep}")
-                    break
             else:
                 schedule(job, "open, approved and unblocked")
         return active
@@ -312,11 +303,9 @@ def log_for_run(directory):
     day = datetime.now(timezone.utc).date()
     for i in range(sys.maxsize):
         path = directory / f"autopilot-{day}{'-' + str(i) if i else ''}.tsv"
-        try:
+        with suppress(FileExistsError):
             path.touch(exist_ok=False)
-        except FileExistsError:
-            continue
-        return str(path)
+            return str(path)
 
 
 def main(argv=None, *, start_job=start_job):

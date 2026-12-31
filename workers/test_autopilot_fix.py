@@ -14,6 +14,7 @@ from time import monotonic
 import pytest
 
 import autopilot as ap
+import review_eval
 import run_workers
 import setup_claude_home
 from test_autopilot import (COMMIT, HEAD, LAUNCH, MAIN, REPO, SECOND_COMMIT, UPDATED_AGAIN, URL, World, check,
@@ -1024,10 +1025,14 @@ def test_open_pr_of_the_branch_is_used_once_github_links_it_to_the_issue(left, m
     assert state(left)[:-1] == before and not left.prompts and not left.bodies
 
 
-@pytest.mark.parametrize(("kind", "rows"), [
+# What a dry run shows for each kind of folder that a stopped launch left.
+GOES_ON = pytest.mark.parametrize(("kind", "rows"), [
     ("commit", lambda left: [would_open(left.folder)]), ("changes", lambda left: [move(left.folder), LAUNCH]),
     ("second stop", lambda left: [stays(left.folder, f"a worker stopped again, after {left.stopped}/1-TIME")])],
     ids=["commit", "changes", "second-stop"])
+
+
+@GOES_ON
 def test_dry_run_shows_how_autopilot_goes_on_and_changes_nothing(left, capsys, kind, rows):
     leave(left, kind)
     before, logs = state(left), files(left.logs)
@@ -1047,6 +1052,66 @@ def test_dry_run_and_live_run_refuse_the_same_commit_outside_the_allowed_paths(l
     assert left.execute() == 0
     assert left.issue_rows()[:2] == [["label", "issue#1 needs-owner"], refusal]
     assert state(left)[:-1] == before[:-1] and not left.bodies and not left.prompts
+
+
+@GOES_ON
+def test_dry_run_and_live_run_leave_the_folder_of_a_launch_that_goes_on(left, capsys, kind, rows):
+    """Review of PR #242: the dry run said that it would move or publish the folder of a launch that had not ended. Such
+    a launch holds its issue also when ps lists no engine. The dry run makes no log, also where a launch left none."""
+    leave(left, kind)
+    shown = [["issue#1", *row] for row in rows(left)]
+    before, logs, held = state(left), files(left.logs), ["skip", "another launch of issue #1 has not ended"]
+    assert [r for r in dry_rows(left, capsys) if r[0] == "issue#1"] == shown and files(left.logs) == logs
+    with run_workers.claim(1, left.repo):
+        logs = files(left.logs)
+        assert [r for r in dry_rows(left, capsys) if r[0] == "issue#1"] == [["issue#1", *held]]
+        assert state(left) == before and files(left.logs) == logs
+        assert left.execute() == 0
+        assert left.issue_rows() == [held] * 2 and state(left) == before
+    assert [r for r in dry_rows(left, capsys) if r[0] == "issue#1"] == shown
+    assert not left.prompts and not left.bodies
+
+
+@pytest.mark.parametrize("kind", ["commit", "changes"])
+def test_recovery_runs_no_hook_that_the_stopped_worker_wrote(left, monkeypatch, tmp_path, kind):
+    """Reviews of PR #237 and PR #242: a repository's settings can name hooks by a path in the worktree, where a
+    worker writes. The settings that the owner's environment gives Git stay on."""
+    leave(left, kind)
+    ran, hooks = tmp_path / "ran", left.folder / ".githooks"
+    hooks.mkdir()
+    for event in (*review_eval.HOOK_EVENTS, "named"):
+        (hooks / event).write_text(f'#!/bin/sh\necho "$0" >> "{ran}"\n')
+        (hooks / event).chmod(0o755)
+    origin = f"url.{left.repo.parent / 'origin.git'}.insteadOf"
+    left.git("config", "--unset", origin)
+    for name, value in {"COUNT": "1", "KEY_0": origin, "VALUE_0": f"{URL}.git"}.items():
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", value)
+    path = ".githooks" if kind == "commit" else hooks  # Git pushes in the worktree and moves it from the checkout
+    left.git("config", "core.hooksPath", str(path))
+    left.git("config", "core.fsmonitor", f"{path}/fsmonitor-watchman")
+    left.git("config", "hook.spy.command", f'test ! -e "{path}/named" || "{path}/named"')
+    for event in ("post-commit", "pre-push", "reference-transaction", "post-index-change"):
+        left.git("config", "--add", "hook.spy.event", event)
+    left.git("status", cwd=left.folder)
+    assert ran.read_text()  # the hooks work
+    ran.unlink()
+    left.works = [write(left, "src/done.txt")]
+    assert left.execute() == 0
+    assert not ran.exists(), ran.read_text()
+    assert len(left.prs) == 1 and len(left.prompts) == left.stopped.exists() == (kind == "changes")
+    assert left.git("ls-remote", "origin", "1-task-1").split()[0] == left.git("rev-parse", "1-task-1")
+
+
+def test_pr_opens_for_the_branch_that_was_checked_and_not_for_the_name_of_its_folder(left):
+    """Review of PR #242: autopilot checked the worktree's branch, and pushed the one that has the folder's name."""
+    leave(left, "commit")
+    left.git("branch", "-m", "1-task-1", "1-renamed")
+    left.git("branch", "1-task-1", left.git("commit-tree", "-m", "Not checked", "-p", "main", "main^{tree}"))
+    assert left.execute() == 0
+    assert left.issue_rows()[0] == ["opened", f"#1: {URL}/pull/20"]
+    assert [pull["headRefName"] for pull in left.prs] == ["1-renamed"] and not left.prompts
+    assert left.git("ls-remote", "origin", "1-*").split() == [
+        left.git("rev-parse", "1-renamed"), "refs/heads/1-renamed"]
 
 
 @pytest.mark.parametrize("why", ["closed PR", "merged PR", "running worker", "launch that goes on", "paused issue",

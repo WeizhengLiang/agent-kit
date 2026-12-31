@@ -1,8 +1,10 @@
 """Launch an issue worker, go on after one that stopped, and run fix rounds on its PR within the two-round budget."""
+import os
 import subprocess
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
@@ -20,9 +22,11 @@ class FixSteps:
         """Whether the owner chose pstack for the issue. Its worker and fix rounds then start in poteto-mode."""
         return "pstack" in tags(self.issue)
 
-    def require_unblocked(self):
+    def require_unblocked(self, states):  # the known states of blockers, which gets each new one
         for dep in blockers(self.issue["body"]):
-            if gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"] != "CLOSED":
+            if dep not in states:
+                states[dep] = gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"]
+            if states[dep] != "CLOSED":
                 raise Stale(f"blocked by {dep}")
 
     def guarded(self, cmd, **kw):
@@ -31,14 +35,15 @@ class FixSteps:
                 ["gh", "pr", "create"], ["git", "worktree", "add"]):
             self.live()
         if cmd[:3] == ["git", "worktree", "add"]:
-            self.require_unblocked()
+            self.require_unblocked({})
         return run([*cmd, "--repo", self.remote] if cmd[0] == "gh" else cmd, **kw)
 
     def go_on(self, folder, branch):
         """Go on after a launch that stopped and left folder: open the PR of its commit, or move folder and branch away.
         Return whether the issue can start again. Else its work goes on, or Stale says why not. A dry run has no log."""
+        from review_eval import hook_names, hooks_off  # which imports this module
         n, wt = self.issue["number"], Path(folder)
-        with launcher.claim(n, Path(self.repo)) if self.log else nullcontext():
+        with launcher.claim(n, Path(self.repo), dry=not self.log):
             if n in running_issues(self.remote):  # a worker can outlive the launch that held the claim
                 return self.record("wait", "worker already running")
             for pr in gh(self.repo, "pr", "list", "--repo", self.remote, "--head", branch, "--state", "all",
@@ -47,20 +52,25 @@ class FixSteps:
                     raise Stale(f"{folder} belongs to {pr['url']}, which is {pr['state'].lower()}")
             stopped = wt.parent / f"stopped/{n}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
             try:
-                commits = run(["git", "log", "-z", "--format=%B", f"origin/main..{branch}"], cwd=self.repo).stdout
+                # Git's settings can name a hook in folder, where the worker wrote. run() knows no push with git -c.
+                env, off = dict(os.environ), hooks_off(hook_names(folder) | hook_names(self.repo))[2::2]
+                for i, setting in enumerate(off, int(env.get("GIT_CONFIG_COUNT") or 0)):
+                    env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = setting.split("=", 1)
+                    env["GIT_CONFIG_COUNT"] = str(i + 1)
+                git, ref = partial(self.guarded, env=env), f"refs/heads/{branch}"
+                commits = git(["git", "log", "-z", "--format=%B", f"origin/main..{ref}"], cwd=self.repo).stdout
                 if [f" (#{n})\n\nWorker: " in text for text in commits.split("\0") if text] == [True]:
-                    paths = launcher._changed_paths(wt, run, f"{branch}~", branch)
+                    paths = launcher._changed_paths(wt, git, f"{ref}~", ref)
                     launcher._check_changed_paths(paths, launcher._allowed_paths(self.issue["body"]))
-                    self.record("opened", launcher.publish(n, self.issue, wt, self.guarded, self.deadline) if self.log
-                                else f"would open the PR of the commit that a stopped launch left in {wt}")
-                    return False
+                    return self.record("opened", launcher.publish(n, self.issue, wt, branch, git, self.deadline) if
+                        self.log else f"would open the PR of the commit that a stopped launch left in {wt}")
                 if (earlier := [*stopped.parent.glob(f"{n}-*")]) or commits:
                     raise ValueError(f"a worker stopped again, after {earlier[0]}" if earlier else "unknown commits")
                 self.record("move", f"{folder}, where a worker stopped, to {stopped}")
                 if self.log:  # the branch first, so that the next poll finds the folder after a stop between the two
                     stopped.parent.mkdir(exist_ok=True)
-                    run(["git", "branch", "-m", branch, f"stopped/{stopped.name}"], cwd=self.repo)
-                    run(["git", "worktree", "move", folder, str(stopped)], cwd=self.repo)
+                    git(["git", "branch", "-m", branch, f"stopped/{stopped.name}"], cwd=self.repo)
+                    git(["git", "worktree", "move", folder, str(stopped)], cwd=self.repo)
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 if launcher.NETWORK_ERROR.search(str(getattr(exc, "stderr", ""))):  # the next poll tries again
                     return self.record("failure", f"{folder} stays for now: {detail(exc)}")

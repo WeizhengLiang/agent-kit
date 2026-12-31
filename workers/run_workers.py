@@ -320,11 +320,10 @@ def run_slot(gh_config: str | Path, engine: str) -> Iterator[tuple[tuple[int, ..
     before the temp folder goes: other hubs share the slots, and a large folder takes a while to remove.
     """
     spec = ENGINES[engine]
-    with ExitStack() as tmp:
-        with spec.slot() as fds:
-            env = worker_env(gh_config, engine)
-            variables = tmp.enter_context(spec.scratch())
-            yield fds, env | variables
+    with ExitStack() as tmp, spec.slot() as fds:
+        env = worker_env(gh_config, engine)
+        variables = tmp.enter_context(spec.scratch())
+        yield fds, env | variables
 
 
 class IssueChanged(ValueError):
@@ -332,15 +331,20 @@ class IssueChanged(ValueError):
 
 
 @contextmanager
-def claim(n: int, repo: Path) -> Iterator[None]:
-    """Hold issue n until its launch, or the launch's process, ends. Autopilot touches only a folder that is free."""
+def claim(n: int, repo: Path, dry: bool = False) -> Iterator[None]:
+    """Hold issue n until its launch, or the launch's process, ends. Autopilot touches only a folder that is free.
+    A dry run only looks whether another launch holds the issue: it makes no file and holds nothing."""
     log = worktree_root(repo) / f"logs/{n}.log"
+    if dry and not log.exists():
+        return (yield)
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a") as lock:
+    with log.open("r" if dry else "a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, (fcntl.LOCK_SH if dry else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise IssueChanged(f"another launch of issue #{n} has not ended") from exc
+        if dry:
+            fcntl.flock(lock, fcntl.LOCK_UN)
         yield
 
 
@@ -595,12 +599,12 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
     (logs / f"{n}.pr.md").write_text(body, encoding="utf-8")  # before the commit, which autopilot can publish later
     run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
     _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
-    return publish(n, issue, wt, run, deadline, base)
+    return publish(n, issue, wt, branch, run, deadline, base)
 
 
-def publish(n: int, issue: dict[str, str], wt: Path, run: Run, deadline: float, base: str = "main") -> str:
-    """Push the launcher's commit in wt, whose paths the caller checked, and open its PR. Returns one summary line."""
-    branch, saved = wt.name, wt.parent / f"logs/{n}.pr.md"
+def publish(n: int, issue: dict[str, str], wt: Path, branch: str, run: Run, deadline: float, base="main") -> str:
+    """Push branch of wt, whose paths the caller checked, and open the PR of its commit. Returns one summary line."""
+    saved = wt.parent / f"logs/{n}.pr.md"
     retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     body = saved.read_text(encoding="utf-8") if saved.exists() else f"Closes #{n}.\n\n(The launch saved no text.)"
 
@@ -641,9 +645,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
     run_command = run
 
     def run(cmd, **kw):
-        if cmd[0] == "gh":
-            cmd = [*cmd, "--repo", remote]
-        return run_command(cmd, **kw)
+        return run_command([*cmd, "--repo", remote] if cmd[0] == "gh" else cmd, **kw)
 
     for n, count in Counter(args.issues).items():
         if count > 1:
@@ -700,7 +702,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
 
     def one(n: int) -> str:
         try:
-            with nullcontext() if args.dry_run else claim(n, repo):
+            with claim(n, repo, args.dry_run):
                 return work(n, repo, n in args.pstack, args.dry_run, run, args.base, start_point=start_point,
                             engine=engine, issue=issues[n], fast=args.fast)
         except FAILURES as exc:
@@ -708,8 +710,7 @@ def main(argv: list[str] | None = None, run: Run = _run) -> int:
 
     with ThreadPoolExecutor(max_workers=len(args.issues)) as pool:
         lines = list(pool.map(one, args.issues))
-    for line in lines:
-        print(line)
+    print("\n".join(lines))
     return 1 if any(": failed" in line or "exited" in line for line in lines) else 0
 
 
