@@ -84,7 +84,11 @@ At the end, you see `Setup is complete`, the folder of your project and the firs
    - **After the hours:** autopilot stops unfinished work, and a new start goes on from the last state on GitHub.
    - **A newly approved issue:** start autopilot again only if it has ended, for example because it ran out of work.
 
-   A stopped worker can leave its folder and its Git branch on your Mac. Its issue cannot start again until both are gone. When the coordinator names such a folder, ask it to check for unfinished changes there. Removal deletes those changes, so say which ones to keep. Then tell the coordinator to remove both the folder and its branch.
+   A stopped worker leaves its folder and its Git branch on your Mac. While autopilot runs, it goes on with that work by itself:
+
+   - **The worker had finished:** autopilot opens the pull request, the proposed change on GitHub. It starts no new worker.
+   - **The worker had not finished:** autopilot saves the changes in the file `logs/<issue>.stopped-<time>.patch`, in the folder `<project>-wt` beside your project. Then it removes the worker's folder and branch, and starts the issue again from the beginning. It does this once for each issue.
+   - **The worker stopped again, or autopilot cannot go on:** autopilot removes nothing and gives the issue the label `needs-owner`. The coordinator names the folder and the reason. Ask it to check for unfinished changes there, and say which ones to keep. Then tell it to remove the folder, its branch and the label.
 
 5. **Look at the result.** The status line is the area at the bottom of the session. The small map there shows which step runs now. The finished work appears on GitHub, in your repository under **Pull requests**, then **Closed**. A pull request (PR) is one proposed change with its tests and its review. To get the new files on your Mac, type:
 

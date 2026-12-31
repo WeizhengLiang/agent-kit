@@ -139,8 +139,8 @@ class Queue:
         linked = {n for p in prs if not p["isCrossRepository"] for n in refs(p, url)}
         forks = {n: p["number"] for p in prs if p["isCrossRepository"] for n in refs(p, url)}  # they reserve no paths
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
-        folders = {int(n): path for path, n in  # git lists a worktree's HEAD, then its branch
-                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)
+        folders = {int(n): (path, branch) for path, branch, n in  # git lists a worktree's HEAD, then its branch
+                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/((\d+)-.*)", worktrees)
                    if Path(path).parent == worktree_root(Path(self.repo))}  # any other worktree is not a launch's
         busy = self.running.keys() | issue_check.running_issues(remote)  # the issues that take a worker slot
         # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree, also
@@ -161,9 +161,9 @@ class Queue:
             active = active or full  # the run goes on until a slot is free
             try:
                 if job.action != "needs-owner":  # a handoff to the owner changes no paths
-                    # Each step needs usable Allowed paths. Only a launch checks for overlaps, also when no slot is
-                    # free, so its row names the other issue.
-                    launcher._check_paths(n, body, list(taken) if launch else [])
+                    # Each step needs usable Allowed paths. Only a launch of a worker checks for overlaps with other
+                    # issues, also when no slot is free, so its row names the other issue.
+                    launcher._check_paths(n, body, [t for t in taken if launch and not job.finished and t[0] != n])
             except ValueError as exc:
                 job.record("skip", str(exc))
                 return
@@ -273,17 +273,20 @@ class Queue:
                 continue
             job = Job(self.repo, remote, url, self.args.reviewer, self.log, issue, "launch",
                       engine=self.args.engine)
-            skips = [] if approved(issue) else ["issue has needs-owner"]
+            skips, reason = [] if approved(issue) else ["issue has needs-owner"], "open, approved and unblocked"
             if n in forks:
                 skips.append(f"open closing PR #{forks[n]} from a fork")
             elif n in linked:
                 skips = skips or ["open closing PR"]
-            elif n in folders and (skips or n not in busy):
-                skips.append(f"no open PR, but a launch worktree is left in {folders[n]}: " + (
-                    "worker already running" if n in busy else "workers/cleanup_worktrees.py removes it if its PR "
-                    "closed, else remove it and its branch by hand"))
+            elif n in folders and skips:
+                skips.append(f"a launch worktree is left in {folders[n][0]}" + ": worker already running" * (n in busy))
+            elif n in folders and n not in busy:
+                job.action, reason = job.left(*folders[n])
+                skips = [reason] * (job.action != "launch")
             if skips:
-                job.record("skip", "; ".join(skips))
+                job.record("skip" if job.action == "launch" else job.action, "; ".join(skips))
+                if job.action == "needs-owner" and not self.args.dry_run:
+                    job.label("issue", "needs-owner", homes_ready=True)
                 continue
             if n in busy:
                 active = True
@@ -302,7 +305,7 @@ class Queue:
                     job.record("skip", f"blocked by {dep}")
                     break
             else:
-                schedule(job, "open, approved and unblocked")
+                schedule(job, reason)
         return active
 
 

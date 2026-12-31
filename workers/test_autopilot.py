@@ -104,6 +104,7 @@ class World:
         self.prs = [pr()]
         self.checks = [check(name=REQUIRED)]
         self.worktrees = ""
+        self.left_commits = []  # the subjects of the commits on a launch worktree's branch that main lacks
         self.processes = ""  # what ps lists
         self.rules_revisions = set()
         self.calls = []
@@ -170,7 +171,9 @@ class World:
             elif cmd[1:3] == ["issue", "list"]:
                 out = [i for i in self.issues if i["state"] == "OPEN"]
             elif cmd[1:3] == ["pr", "list"]:
-                out = [self.shown(p) for p in self.prs if p["state"] == "OPEN"]
+                head = cmd[cmd.index("--head") + 1] if "--head" in cmd else None
+                out = [self.shown(p) for p in self.prs if (p["state"] == "OPEN" or "all" in cmd)
+                       and head in (None, p["headRefName"])]
             elif cmd[1:3] == ["issue", "view"]:
                 out = next((i for i in self.issues if str(i["number"]) == cmd[3]), None)
                 rc = int(out is None)
@@ -226,6 +229,8 @@ class World:
                 cmd = [cmd[0], *cmd[2:]]
             if cmd[1:3] == ["worktree", "list"]:
                 out = self.worktrees
+            elif cmd[1] == "rev-list":
+                out = "".join(f"{subject}\n" for subject in self.left_commits)
             elif cmd[1:3] == ["worktree", "add"]:
                 Path(cmd[-2]).mkdir(parents=True)
             elif "get-url" in cmd:
@@ -420,11 +425,12 @@ def test_dry_tick_selects_only_ready_disjoint_issues(world, capsys, ready_worker
     assert world.dry() == 0
     rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
     launched = [r[1] for r in rows if len(r) == 5 and r[2] == "launch"]
-    assert launched == ["issue#1", "issue#4", "issue#9"]  # #8's launch worktree takes no worker slot
+    assert launched == ["issue#1", "issue#4", "issue#8"]  # #8's stopped worker left its launch worktree
     reads = {("repo", "view"), ("issue", "list"), ("pr", "list"), ("issue", "view"),
              ("pr", "view"), ("label", "list")}
     assert all((c[0] == "gh" and tuple(c[1:3]) in reads) or
-               (c[0] == "git" and c[1:3] in (["worktree", "list"], ["remote", "get-url"])) or c[0] == "ps"
+               (c[0] == "git" and (c[1:3] in (["worktree", "list"], ["remote", "get-url"]) or c[1] == "rev-list"))
+               or c[0] == "ps"
                for c in world.calls)
     assert {p.name for p in world.repo.parent.iterdir()} == {"project", "hub.toml", "notes"}
 
@@ -811,7 +817,9 @@ def test_busy_paths_and_configured_capacity_span_ticks(world, capsys):
         ["issue#1", "skip", "allowed path src/changed.py overlaps #9's src/**"], ["issue#2", *LAUNCH],
         ["issue#3", *AT_CAPACITY], ["issue#4", *AT_CAPACITY],
         ["issue#5", "skip", "allowed path docs/file.md overlaps #2's docs/**"],
-        ["issue#9", "skip", left_in(folder)]]
+        ["issue#9", *AT_CAPACITY]]
+    rows = dry_rows(world, capsys)
+    assert ["issue#9", *relaunch(folder)] in rows  # its own launch worktree does not keep its paths from it
 
 
 @pytest.mark.parametrize("state", ["waiting", "paused", "issue-not-approved"])
@@ -837,9 +845,20 @@ LAUNCH_OVERLAP = ["issue#110", "skip",
                   "allowed path workers/test_run_workers.py overlaps #76's workers/test_run_workers.py"]
 
 
-def left_in(folder):
-    return (f"no open PR, but a launch worktree is left in {folder}: workers/cleanup_worktrees.py removes it if its PR "
-            "closed, else remove it and its branch by hand")
+def relaunch(folder):
+    return ["launch", f"save the changes that a stopped worker left in {folder}, remove it and launch again"]
+
+
+def publish(folder):
+    return ["launch", f"open the PR of the commit that a stopped launch left in {folder}, without a worker"]
+
+
+def of_pr(state, n, folder):
+    return ["skip", f"{folder} belongs to {URL}/pull/{n}, which is {state}"]
+
+
+def stays(folder, why="a worker stopped again"):
+    return ["needs-owner", f"{folder} stays: {why}"]
 
 
 def overlapping_prs(world, **state):
@@ -1004,27 +1023,68 @@ def test_running_launch_keeps_the_paths_it_started_with_until_it_ends(world, cha
     assert rows.count(["issue#3", "skip", "allowed path docs/file.md overlaps #1's docs/**"]) == 2 * ("body" in change)
 
 
-@pytest.mark.parametrize("first", ["not-opened", "unlinked", "closed", "issue-not-approved"])
-def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_stops_a_second_launch(world, capsys, first):
-    """After #76's launch, GitHub shows no PR from its branch yet, or does not link PR #107 to #76 yet, or shows PR #107
-    closed. A launch outside autopilot leaves the same worktree, also for an issue without the autopilot label. The
-    worktree takes no worker slot."""
+@pytest.mark.parametrize("first", ["not-opened", "from-a-fork", "unlinked", "closed", "merged", "issue-not-approved"])
+def test_launch_worktree_without_an_open_pr_keeps_its_paths_and_goes_on_unless_its_branch_had_a_pr(world, capsys,
+                                                                                                   first):
+    """#235: GitHub shows no PR from the branch of #76's launch, or only a stranger's PR from a branch with the same
+    name, so autopilot goes on with the launch. It leaves the worktree alone when GitHub does not link PR #107 to #76
+    yet, or shows PR #107 closed or merged. A launch outside autopilot leaves the same worktree, also for an issue
+    without the autopilot label."""
     overlapping_prs(world)
+    world.issues[0] = issue(76, "workers/test_run_workers.py")  # apart from the paths of PR #108
     folder = world.repo.parent / "project-wt/76-task-76"
     world.worktrees = f"worktree {folder}\nHEAD {HEAD}\nbranch refs/heads/76-task-76\n\n"
-    if first == "unlinked":
-        world.prs[1]["closingIssuesReferences"] = []
-    elif first == "closed":
-        world.prs[1]["state"] = "CLOSED"
+    if first in ("unlinked", "from-a-fork"):
+        world.prs[1].update(closingIssuesReferences=[], isCrossRepository=first == "from-a-fork")
+    elif first in ("closed", "merged"):
+        world.prs[1]["state"] = first.upper()
     else:
         del world.prs[1]
     if first == "issue-not-approved":
         world.issues[0]["labels"] = []
     world.issues.append(issue(111, "docs/**"))
     rows = dry_rows(world, capsys, "--max-workers", "2")
-    assert [r for r in rows if r[0] != "queue"] == [
-        REVIEW, *([["issue#76", "skip", left_in(folder)]] if first != "issue-not-approved" else []),
-        ["issue#89", "skip", "open closing PR"], LAUNCH_OVERLAP, ["issue#111", *LAUNCH]]
+    goes_on = first in ("not-opened", "from-a-fork")
+    row = relaunch(folder) if goes_on else of_pr("open" if first == "unlinked" else first, 107, folder)
+    assert [r for r in rows if r[0].startswith("issue#") or r == REVIEW] == [
+        REVIEW, *([["issue#76", *row]] if first != "issue-not-approved" else []),
+        ["issue#89", "skip", "open closing PR"], LAUNCH_OVERLAP, ["issue#111", *(AT_CAPACITY if goes_on else LAUNCH)]]
+
+
+@pytest.mark.parametrize(("commits", "saved", "row"), [
+    ([], False, relaunch), (["Task 76 (#76)"], False, publish), (["Older title (#76)"], True, publish),
+    ([], True, stays), *((commits, False, lambda folder: stays(folder, "it has unknown commits"))
+                         for commits in (["Half of the work"], ["Task 75 (#75)"], ["Task 76 (#76)", "More work"]))],
+    ids=["changes", "commit", "commit-after-a-save", "second-stop", "workers-commit", "other-issue", "two-commits"])
+def test_row_of_a_left_launch_says_how_autopilot_goes_on(world, capsys, commits, saved, row):
+    """#235: a commit of the launcher shows that the worker finished. Other work is saved and launched again only once.
+    A patch of issue #7 or #760 is no patch of #76. A dry run changes nothing."""
+    world.prs = []
+    world.issues = [issue(76, "workers/**")]
+    folder = world.repo.parent / "project-wt/76-task-76"
+    world.worktrees = f"worktree {folder}\nHEAD {HEAD}\nbranch refs/heads/76-task-76\n\n"
+    world.left_commits = commits
+    logs = folder.parent / "logs"
+    logs.mkdir(parents=True)
+    for n in (7, 760, *[76] * saved):
+        (logs / f"{n}.stopped-20261230T101500Z.patch").touch()
+    assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [["issue#76", *row(folder)]]
+    assert {" ".join(c[:3]) for c in world.calls if c[0] == "gh"} == {
+        "gh repo view", "gh label list", "gh issue list", "gh pr list"}
+    assert {c[1] for c in world.calls if c[0] == "git"} == {"worktree", "remote", "rev-list"}
+    assert not world.has("git", "worktree", "remove")
+
+
+def test_commit_of_a_stopped_launch_waits_for_no_overlapping_issue(world, capsys):
+    """#235: PR #107 also changes the file that #110's stopped launch committed. The work is done, so its PR opens, as
+    the steps of open PRs do not wait for each other. Without the commit, a new worker must wait."""
+    overlapping_prs(world)
+    folder = world.repo.parent / "project-wt/110-task-110"
+    world.worktrees = f"worktree {folder}\nHEAD {HEAD}\nbranch refs/heads/110-task-110\n\n"
+    world.left_commits = ["Task 110 (#110)"]
+    assert ["issue#110", *publish(folder)] in dry_rows(world, capsys)
+    world.left_commits = []
+    assert LAUNCH_OVERLAP in dry_rows(world, capsys)
 
 
 @pytest.mark.parametrize("folder", ["project", "other-wt/76-task-76", "project-wt/old/76-task-76", "76-task-76"])
@@ -1041,13 +1101,13 @@ def test_worktree_outside_the_worktree_folder_reserves_no_paths(world, capsys, f
     assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [["issue#76", *LAUNCH], ["issue#110", *LAUNCH]]
     world.worktrees = listed(kept, "76-task-76") + outside  # the row names the launch worktree, not a later one
     assert [r for r in dry_rows(world, capsys) if r[0] != "queue"] == [
-        ["issue#76", "skip", left_in(kept)], ["issue#110", *LAUNCH]]
+        ["issue#76", *relaunch(kept)], ["issue#110", *LAUNCH]]
 
 
 @pytest.mark.parametrize("state", ["left", "running", "open-pr", "no-worktree"])
 def test_paused_issue_with_a_launch_worktree_names_its_folder(world, capsys, state):
     """#188: the row said only that the issue has needs-owner, while its worktree kept its paths from other launches.
-    The row never asks the owner to remove the worktree of a worker that still runs."""
+    Autopilot goes on with the worktree only after the owner takes the label off."""
     world.issues = [issue(76, "workers/**", tags=("autopilot", "needs-owner"))]
     world.prs = [pr(107, 76)] if state == "open-pr" else []
     if state != "no-worktree":
@@ -1055,8 +1115,8 @@ def test_paused_issue_with_a_launch_worktree_names_its_folder(world, capsys, sta
     if state != "running":
         world.processes = ""
     folder = world.repo.parent / "project-wt/76-task-76"
-    left = {"left": f"; {left_in(folder)}",
-            "running": f"; no open PR, but a launch worktree is left in {folder}: worker already running"}
+    left = {"left": f"; a launch worktree is left in {folder}",
+            "running": f"; a launch worktree is left in {folder}: worker already running"}
     assert [r for r in dry_rows(world, capsys) if r[0] == "issue#76"] == [
         ["issue#76", "skip", "issue has needs-owner" + left.get(state, "")]]
 

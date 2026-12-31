@@ -1,17 +1,21 @@
-"""Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
+"""Launch an issue worker, go on after one that stopped, and run fix rounds on its PR within the two-round budget."""
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
-from new_hub import FIX_LABELS
+from new_hub import FIX_LABELS, LIST_LIMIT
 import run_workers as launcher
 
 
 @dataclass
 class FixSteps:
     deadline: float = field(default_factory=DEADLINE.get, kw_only=True)  # an item's process gets it with its job
+    folder: str = field(default="", kw_only=True)  # the launch worktree that a stopped worker left
+    branch: str = field(default="", kw_only=True)
+    finished: bool = field(default=False, kw_only=True)  # the launcher committed the worker's changes there
 
     @property
     def pstack(self):
@@ -22,6 +26,44 @@ class FixSteps:
         for dep in blockers(self.issue["body"]):
             if gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"] != "CLOSED":
                 raise Stale(f"blocked by {dep}")
+
+    def left(self, folder, branch):
+        """What to do with the launch worktree that a stopped worker left on branch, and why. This only reads."""
+        self.folder, self.branch, n = folder, branch, self.issue["number"]
+        prs = gh(self.repo, "pr", "list", "--repo", self.remote, "--head", branch, "--state", "all", "--limit",
+                 LIST_LIMIT, "--json", "state,url,isCrossRepository")
+        if own := [pr for pr in prs if not pr["isCrossRepository"]]:
+            return "skip", f"{folder} belongs to {own[0]['url']}, which is {own[0]['state'].lower()}"
+        commits = run(["git", "rev-list", "--no-commit-header", "--format=%s",
+                       f"refs/remotes/origin/main..refs/heads/{branch}"], cwd=self.repo).stdout.splitlines()
+        self.finished = len(commits) == 1 and commits[0].endswith(f" (#{n})")
+        if self.finished:
+            return "launch", f"open the PR of the commit that a stopped launch left in {folder}, without a worker"
+        if commits or any(Path(folder).parent.glob(f"logs/{n}.stopped-*.patch")):
+            return "needs-owner", f"{folder} stays: {'it has unknown commits' if commits else 'a worker stopped again'}"
+        return "launch", f"save the changes that a stopped worker left in {folder}, remove it and launch again"
+
+    def resume(self, guarded):
+        """Open the PR of the left commit and return the launcher's report, or save the left changes and remove them."""
+        n, wt = self.issue["number"], Path(self.folder)
+        try:
+            if self.finished:
+                text = run(["git", "rev-list", "-1", "--no-commit-header", "--format=%b", self.branch], cwd=wt).stdout
+                mode, _, usage = text.removeprefix("Worker: ").partition(".")  # as work() wrote them
+                return launcher.publish(n, self.issue, wt, self.branch, mode, usage.strip(), guarded, self.deadline)
+            run(["git", "add", "-A"], cwd=wt)
+            diff = run(["git", "diff-index", "--cached", "--binary", "--no-ext-diff", "HEAD"], cwd=wt, text=False)
+            part = wt.parent / f"logs/{n}.stopped-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+            part.write_bytes(diff.stdout)
+            patch = part.rename(f"{part}.patch")  # only a whole patch gets this name
+            run(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "Changes of a stopped worker"], cwd=wt)
+            run(["git", "worktree", "remove", self.folder], cwd=self.repo, timeout=600)  # Git refuses if it holds more
+            run(["git", "branch", "-q", "-D", self.branch], cwd=self.repo)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:  # the next poll goes on after a timeout
+            if not launcher.NETWORK_ERROR.search(str(getattr(exc, "stderr", ""))):  # and after a network failure
+                self.label("issue", "needs-owner", homes_ready=True)
+            raise
+        self.record("saved", f"the changes in {wt}, which is removed with its branch", patch)
 
     def launch(self):
         def guarded(cmd, **kw):
@@ -38,14 +80,14 @@ class FixSteps:
 
         DEADLINE.set(self.deadline)
         try:
-            report = launcher.work(self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
-                                   start_point=self.start, engine=self.engine, deadline=self.deadline)
+            report = self.folder and self.resume(guarded) or launcher.work(
+                self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
+                start_point=self.start, engine=self.engine, deadline=self.deadline)
         except launcher.IssueChanged as exc:
             raise Stale(str(exc)) from exc
-        evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
         if f": {self.engine} " in report:  # the engine failed or made no changes
             raise RuntimeError(report)
-        self.record("opened", report, evidence / f"{self.issue['number']}.log")
+        self.record("opened", report, f"{self.repo}-wt/logs/{self.issue['number']}.log")
 
     @contextmanager
     def fix_round(self):

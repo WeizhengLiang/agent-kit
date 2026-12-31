@@ -1643,6 +1643,7 @@ def github(tmp_path, monkeypatch):
         found = [pr for pr in hub.prs if pr["headRefName"] == cmd[-1 if cmd[0] == "git" else cmd.index("--head") + 1]]
         return subprocess.CompletedProcess(cmd, 0, json.dumps(found) if cmd[:3] == LOOK else PR_URL + "\n", "")
     monkeypatch.setattr(run_workers, "sleep", hub.steps.append)
+    hub.run = run
     hub.launch = lambda: run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", "codex", "1"], run=run)
     return hub
 
@@ -1712,3 +1713,33 @@ def test_other_error_ends_the_step_at_once(github, capsys, step, error):
     assert github.launch() == 1
     assert github.steps == ["git push", "gh pr create"][:1 + (step == "gh pr create")]
     assert error in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("found", [True, False], ids=["PR on GitHub", "no PR on GitHub"])
+def test_commit_of_a_stopped_launch_uses_the_open_pr_of_its_branch(github, tmp_path, found):
+    """#235: GitHub can show the PR only after autopilot planned to open it. A PR from a fork does not count."""
+    branch, checked = "1-replay-a-hand-pokerkit", []
+    fork = {"url": "https://github.com/octo/repo/pull/29", "isCrossRepository": True, "headRefName": branch}
+    github.prs = [fork, *[fork | {"url": PR_URL, "isCrossRepository": False}] * found]
+    issue = {"title": "Replay a hand: PokerKit!", "body": "Allowed paths: workers/**"}
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "diff"]:
+            checked.append(cmd[2:4])
+        return github.run([*cmd, "--repo", "octo/repo"] if cmd[0] == "gh" else cmd, **kw)
+    line = run_workers.publish(1, issue, tmp_path / "repo-wt" / branch, branch, "codex exec", "Worker usage: 1.0 min.",
+                               run, 1e9)
+    assert line == f"#1: {PR_URL}" and checked == [[f"{branch}~", branch]]
+    assert github.steps == ["git push", "gh pr list", *["gh pr create"] * (not found)]
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_commit_holds_the_text_that_a_stopped_launch_needs_for_its_pr(tmp_path, monkeypatch, ready_claude_home, engine):
+    """#235: the usage line of a run cannot be worked out again after the launch stops."""
+    run, calls = fake()
+    monkeypatch.setattr(subprocess, "run", claude_worker(run))
+    assert run_workers.main(["--repo", str(tmp_path / "repo"), "--engine", engine, "1"]) == 0
+    message = next(c[-1] for c in calls if c[:2] == ["git", "commit"])
+    subject, text = message.split("\n\n", 1)
+    assert subject == "Replay a hand: PokerKit! (#1)" and "\n\nWorker usage: " in text
+    assert body_of(run).startswith(f"Closes #1.\n\n{text}\n\n## Worker report\n\n")

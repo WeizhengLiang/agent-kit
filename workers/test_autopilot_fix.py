@@ -1,6 +1,7 @@
 """Exercise issue launches and fix rounds: scope, evidence, the two-round budget and engine run slots."""
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -16,11 +17,13 @@ import autopilot as ap
 import run_workers
 import setup_claude_home
 from test_autopilot import (COMMIT, HEAD, MAIN, REPO, SECOND_COMMIT, UPDATED_AGAIN, URL, World, check, claude_world,
-                            inline_job, labels, ready_claude_home, ready_worker_home, runner_hubs, world)
+                            inline_job, labels, publish, ready_claude_home, ready_worker_home, relaunch, runner_hubs,
+                            stays, world)
 from test_autopilot import issue as make_issue
+from test_autopilot import pr as make_pr
 from test_new_hub import write_inventory
 from test_run_workers import PILOT_RUN, SEPARATED_RUN, hold_every_slot, stream
-from test_setup_claude_home import (held_slots, local_claude_runs, undenied_store_outside_the_root,
+from test_setup_claude_home import (REAL_RUN, held_slots, local_claude_runs, undenied_store_outside_the_root,
                                     watch_temp_folders)
 from test_setup_codex_home import NEXT_MODEL, TEST_MODELS, write_models_cache, write_test_stack
 
@@ -707,6 +710,340 @@ def test_owner_can_pause_a_fix_round_between_two_pushes(bad_network):
     assert w.waits == [5] and w.count("git push") == 1 and w.prs[0]["headRefOid"] == HEAD
     assert ["skip", "PR has needs-owner"] in [r[2:4] for r in w.rows()]
     assert ap.tags(w.prs[0]) == {ap.FIX_LABELS[0], "needs-owner"}
+
+
+class Killed(BaseException):
+    """The end of the hours, which kills an item's process and its worker."""
+
+
+def files(folder):
+    """What the files in folder hold and whether they can run, without Git's own."""
+    return {str(path.relative_to(folder)): (path.read_bytes(), os.access(path, os.X_OK))
+            for path in folder.rglob("*") if path.is_file() and ".git" not in path.relative_to(folder).parts}
+
+
+@pytest.fixture
+def left(claude_world, monkeypatch):
+    """The Claude world with real Git, a local origin and an offline GitHub. Each worker does the next of the works in
+    its worktree and then ends with exit. pushes and creates hold the errors of the next pushes and new PRs. The run
+    leaves a new PR alone, as it has needs-owner."""
+    w, origin = claude_world, claude_world.repo.parent / "origin.git"
+    w.prs, w.works, w.pushes, w.creates, w.bodies, w.exit = [], [], [], [], [], 0
+    w.folder, w.logs = (w.repo.parent / "project-wt" / name for name in ("1-task-1", "logs"))
+
+    def git(*args, cwd=w.repo):
+        return REAL_RUN(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(name, text):
+        path = w.repo / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+        git("add", "-A")
+        git("commit", "-q", "-m", f"Change {name}")
+        git("push", "-q", "origin", "main")
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "--bare", "-b", "main", str(origin))
+    # The last three are settings of an owner that change what git diff prints. No patch may follow them.
+    for key, value in {"user.name": "Kit Test", "user.email": "kit@example.invalid", "commit.gpgsign": "false",
+                       f"url.{origin}.insteadOf": f"{URL}.git", "diff.noprefix": "true", "color.ui": "always",
+                       "diff.external": "false"}.items():
+        git("config", key, value)
+    (w.repo / ".gitignore").write_text("*.cache\n")
+    (w.repo / "src").mkdir()
+    (w.repo / "src/gone.txt").write_text("gone\n")
+    w.first = commit("src/old.txt", "old\n")
+    hook = w.repo / ".git/hooks/pre-commit"  # which refuses the changes of half_done()
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\ntest ! -e src/data.bin\n")
+    hook.chmod(0o755)
+
+    def run(cmd, **kw):
+        cmd = [*map(str, cmd)]
+        if cmd[0] == "git" and "get-url" not in cmd:
+            w.calls.append(cmd)
+            if cmd[1] == "push" and w.pushes:
+                raise subprocess.CalledProcessError(128, cmd, stderr=w.pushes.pop(0))
+            return REAL_RUN(cmd, **kw)
+        if cmd[:3] != ["gh", "pr", "create"]:
+            done = w.run(cmd, **kw)
+            if cmd[:2] == ["claude", "-p"]:
+                done.returncode = w.exit
+            return done
+        w.calls.append(cmd)
+        w.bodies.append(kw["input"])
+        if w.creates:
+            raise subprocess.CalledProcessError(1, cmd, stderr=w.creates.pop(0))
+        w.prs.append(make_pr(headRefName=cmd[cmd.index("--head") + 1], labels=labels("needs-owner")))
+        return subprocess.CompletedProcess(cmd, 0, w.prs[-1]["url"], "")
+
+    def start(job, scratch):  # the item's own process knows only what the job's JSON holds
+        data = json.dumps(asdict(job))
+        return Context().run(lambda: inline_job(ap.Job(**json.loads(data)), scratch))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(run_workers, "monotonic", lambda: w.clock)
+    monkeypatch.setattr(run_workers, "sleep", lambda seconds: (setattr(w, "clock", w.clock + seconds), w.during_wait()))
+    w.execute = lambda *options: ap.main(["--repo", str(w.repo), "--interval", "1", *options], start_job=start)
+    w.during_wait = lambda: None
+    w.after_fix = lambda: w.works.pop(0)()
+    w.git, w.commit = git, commit
+    w.patches = lambda: sorted(w.logs.glob("*.stopped-*"))
+    w.issue_rows = lambda: [r[2:4] for r in w.rows() if r[1] == "issue#1" and r[2] != "started"]
+    return w
+
+
+def write(left, name, text="done\n"):
+    def work():
+        (left.folder / name).parent.mkdir(exist_ok=True)
+        (left.folder / name).write_text(text)
+    return work
+
+
+def half_done(left, end=None):
+    """A worker that stops after each kind of change. files() of its worktree then goes to left.stopped."""
+    def work():
+        wt = left.folder
+        (wt / "src/old.txt").write_text("changed, and staged\n")
+        left.git("add", "src/old.txt", cwd=wt)
+        (wt / "src/old.txt").write_text("changed again")
+        (wt / "src/gone.txt").unlink()
+        (wt / "outside é.txt").write_text("new, outside Allowed paths\r\n")
+        (wt / "src/data.bin").write_bytes(bytes(range(256)))
+        (wt / "src/empty").touch()
+        (wt / "src/tool.sh").write_text("#!/bin/sh\n")
+        (wt / "src/tool.sh").chmod(0o755)
+        left.stopped = files(wt)
+        if end:
+            raise end
+        left.exit = 1
+    return work
+
+
+def patched(left, tmp_path):
+    """The files of the one saved patch, applied to the commit that the stopped worker started from."""
+    [patch] = left.patches()
+    copy = tmp_path / "copy"
+    left.git("clone", "-q", str(left.repo), str(copy))
+    left.git("checkout", "-q", left.first, cwd=copy)
+    left.git("apply", str(patch), cwd=copy)
+    return files(copy)
+
+
+@pytest.mark.parametrize("step", ["push", "create"])
+def test_commit_of_a_stopped_launch_gets_its_pr_without_a_worker(left, step):
+    """#235, as for #221 on 2026-12-30: the worker finished, and the network failed for longer than the launch tries
+    again. The next poll fails on the same network, and the one after it opens the PR with the launch's own text."""
+    left.works = [write(left, "src/done.txt")]
+    failures = [NO_HOST if step == "push" else IO_TIMEOUT] * 8
+    setattr(left, "pushes" if step == "push" else "creates", failures)
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "failure", "launch", "opened", "skip", "skip"], rows
+    assert rows[2] == rows[4] == publish(left.folder) and rows[5][1] == f"#1: {URL}/pull/20"
+    assert len(left.prompts) == 1 and len(left.prs) == 1 and len(set(left.bodies)) == 1
+    assert left.bodies[0].startswith("Closes #1.\n\nWorker: claude -p.\n\nWorker usage: 0.0 min, 1 turns, ")
+    assert left.bodies[0].endswith("## Worker report\n\nfixed")
+    assert left.git("ls-remote", "origin", "1-task-1").split()[0] == left.git("rev-parse", "1-task-1")
+    assert left.git("diff", "--name-only", "main", "1-task-1") == "src/done.txt"
+    assert not left.patches() and left.folder.is_dir() and not ap.tags(left.issues[0]) & {"needs-owner"}
+
+
+@pytest.mark.parametrize("end", ["the hours", "the worker"])
+def test_unfinished_changes_are_saved_and_the_issue_starts_again_from_the_current_main(left, tmp_path, end):
+    left.works = [half_done(left, Killed() if end == "the hours" else None)]
+    if end == "the hours":
+        with pytest.raises(Killed):
+            left.execute()
+        main = left.commit("src/other.txt", "another PR\n")
+    else:
+        main = left.first
+
+    def second():
+        left.exit = 0
+        assert files(left.folder) == files(left.repo)  # nothing of the first worker
+        assert left.git("rev-parse", "HEAD", cwd=left.folder) == main
+        write(left, "src/done.txt")()
+    left.works.append(second)
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    [patch] = left.patches()
+    assert re.fullmatch(r"1\.stopped-\d{8}T\d{6}Z\.patch", patch.name)
+    assert [r for r in rows if r[0] != "failure"] == [
+        ["launch", "open, approved and unblocked"], relaunch(left.folder),
+        ["saved", f"the changes in {left.folder}, which is removed with its branch"],
+        ["opened", f"#1: {URL}/pull/20"], *[["skip", "open closing PR"]] * 2]
+    assert [r[4] for r in left.rows() if r[2] == "saved"] == [str(patch)]
+    assert patched(left, tmp_path) == left.stopped
+    assert len(left.prompts) == 2 and left.git("diff", "--name-only", "main", "1-task-1") == "src/done.txt"
+
+
+def test_worker_that_stopped_without_a_change_starts_again_once(left):
+    left.works, left.exit = [lambda: None] * 2, 1
+    assert left.execute() == 0
+    [patch] = left.patches()
+    assert patch.read_bytes() == b"" and len(left.prompts) == 2 and stays(left.folder) in left.issue_rows()
+
+
+def test_second_stop_waits_for_the_owner_and_keeps_the_folder(left):
+    """Also when the owner takes the label off again, in a later run."""
+    left.works = [half_done(left), write(left, "src/second.txt", "second\n")]
+    assert left.execute() == 0
+    [patch] = left.patches()
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "saved", "failure", "needs-owner", "label",
+                                    "skip"], rows
+    assert rows[5] == stays(left.folder) and str(left.folder) in rows[-1][1]
+    assert "needs-owner" in ap.tags(left.issues[0])
+    left.issues[0]["labels"] = labels("autopilot")
+    assert left.execute() == 0
+    assert left.issue_rows().count(stays(left.folder)) == 2 and "needs-owner" in ap.tags(left.issues[0])
+    assert len(left.prompts) == 2 and left.patches() == [patch]
+    assert sum(c[:3] == ["git", "worktree", "remove"] for c in left.calls) == 1
+    assert files(left.folder)["src/second.txt"][0] == b"second\n" and left.git("rev-parse", "1-task-1") == left.first
+
+
+def test_disk_that_is_full_removes_nothing_and_the_owner_can_start_it_again(left, monkeypatch, tmp_path):
+    left.works = [half_done(left)]
+    write_bytes = Path.write_bytes
+
+    def full(path, data):
+        write_bytes(path, data[:100] if ".stopped-" in path.name else data)
+        if ".stopped-" in path.name:
+            raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "write_bytes", full)
+        assert left.execute() == 0
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "label", "failure", "skip", "skip"], rows
+    assert "No space left on device" in rows[4][1] and str(left.folder) in rows[5][1]
+    assert files(left.folder) == left.stopped and left.git("rev-parse", "1-task-1") == left.first
+    assert not left.has("git", "worktree", "remove") and not left.has("git", "branch", "-q", "-D")
+    left.issues[0]["labels"] = labels("autopilot")
+
+    def second():
+        left.exit = 0
+        write(left, "src/done.txt")()
+    left.works = [second]
+    assert left.execute() == 0
+    assert len(left.prs) == 1 and patched(left, tmp_path) == left.stopped
+
+
+@pytest.mark.parametrize("commits", [True, False], ids=["with-a-commit", "without-a-commit"])
+def test_repository_in_the_folder_which_no_patch_can_hold_stops_the_removal(left, commits):
+    """A patch names only the commit of a repository that the worker made in its folder, and none of its files."""
+    def work():
+        nested = left.folder / "src/nested"
+        left.git("init", "-q", str(nested))
+        (nested / "kept.txt").write_text("kept\n")
+        if commits:
+            left.git("add", "-A", cwd=nested)
+            left.git("-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "-m", "x", cwd=nested)
+        left.exit = 1
+    left.works = [work]
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "label", "failure", "skip", "skip"], rows
+    assert ("submodules" if commits else "src/nested") in rows[4][1]
+    assert (left.folder / "src/nested/kept.txt").read_text() == "kept\n" and len(left.prompts) == 1
+    assert left.git("branch", "--list", "1-task-1")
+
+
+def test_commit_outside_the_allowed_paths_is_not_pushed(left):
+    """The owner changes the Allowed paths after the launch's commit. Such a folder does not end the whole run."""
+    left.works, left.pushes = [write(left, "src/done.txt")], [NO_HOST]
+    left.during_wait = lambda: left.issues[0].update(body=make_issue(paths="docs/**")["body"])
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    assert ["label", "issue#1 needs-owner"] in rows, rows
+    assert any(r[0] == "failure" and "'src/done.txt' is outside Allowed paths: docs/**" in r[1] for r in rows), rows
+    assert not left.prs and not left.git("ls-remote", "origin", "1-task-1") and left.folder.is_dir()
+
+
+@pytest.mark.parametrize("step", ["pushes", "creates"])
+def test_refused_commit_waits_for_the_owner_whatever_its_title_says(left, step):
+    """Only the answer of Git or GitHub shows a network failure. gh gets the title, which its error can repeat."""
+    left.issues[0]["title"] = "Retry after a connection reset"
+    left.folder = left.folder.with_name("1-retry-after-a-connection-reset")
+    left.works = [write(left, "src/done.txt")]
+    setattr(left, step, ["remote: Permission to octo/project.git denied"] * 2)
+    assert left.execute() == 0
+    rows = left.issue_rows()
+    assert [r[0] for r in rows] == ["launch", "failure", "launch", "label", "failure", "skip", "skip"], rows
+    assert rows[2] == publish(left.folder) and "denied" in rows[4][1] and len(left.prompts) == 1
+    left.issues[0]["labels"] = labels("autopilot")  # the owner repaired the access
+    assert left.execute() == 0 and len(left.prs) == 1 and len(left.prompts) == 1
+
+
+def state(left):
+    """Everything that a step could change: each file beside the checkout, the branches here and on origin, and the
+    labels."""
+    return (files(left.repo.parent), left.git("for-each-ref"), left.git("ls-remote", "origin"),
+            left.git("worktree", "list", "--porcelain"), json.dumps([left.issues, left.prs]))
+
+
+def leave(left, kind):
+    """Leave what a stopped launch of issue #1 leaves: its commit, unfinished changes, or those of a second stop."""
+    left.git("worktree", "add", "-q", "-b", "1-task-1", str(left.folder), "main")
+    left.logs.mkdir(exist_ok=True)
+    write(left, "src/done.txt")()
+    if kind == "commit":
+        left.git("add", "-A", cwd=left.folder)
+        left.git("commit", "-q", "-m", "Task 1 (#1)\n\nWorker: codex exec.\n\nWorker usage: 7.0 min.", cwd=left.folder)
+    elif kind == "second stop":
+        (left.logs / "1.stopped-20261230T101500Z.patch").touch()
+
+
+@pytest.mark.parametrize(("kind", "row"), [("commit", publish), ("changes", relaunch), ("second stop", stays)])
+def test_dry_run_shows_how_a_left_launch_goes_on_and_changes_nothing(left, capsys, kind, row):
+    leave(left, kind)
+    before = state(left)
+    assert left.dry() == 0
+    rows = [line.split("\t")[1:4] for line in capsys.readouterr().out.splitlines()]
+    assert [r for r in rows if r[0] != "queue"] == [["issue#1", *row(left.folder)]]
+    assert state(left) == before and not left.prompts
+
+
+@pytest.mark.parametrize("usage", ["Worker usage: 7.0 min.", ""], ids=["usage", "older-launcher"])
+def test_left_commit_of_another_engine_keeps_its_text_and_a_missing_report_says_so(left, usage):
+    """The commit names the engine and usage of the stopped launch, whatever engine this run builds with. A commit of
+    the launcher before #235 has no usage line."""
+    leave(left, "commit")
+    left.git("commit", "-q", "--amend", "-m", f"Task 1 (#1)\n\nWorker: codex exec.\n\n{usage}", cwd=left.folder)
+    assert left.execute() == 0
+    assert left.bodies == [f"Closes #1.\n\nWorker: codex exec.\n\n{usage}\n\n## Worker report\n\n(no report)"]
+    assert len(left.prs) == 1 and not left.prompts
+
+
+@pytest.mark.parametrize("why", ["closed PR", "merged PR", "running worker", "paused issue", "unknown commit"])
+@pytest.mark.parametrize("kind", ["commit", "changes", "second stop"])
+def test_autopilot_leaves_the_folder_of_other_work_alone(left, kind, why):
+    """A second worker that still runs has not stopped again, so its issue gets no needs-owner."""
+    leave(left, kind)
+    patches = left.patches()
+    if "PR" in why:
+        left.prs = [make_pr(headRefName="1-task-1", state=why.split()[0].upper())]
+    elif why == "running worker":
+        left.processes = f"claude -p --name {left.folder}\n"
+    elif why == "paused issue":
+        left.issues[0]["labels"] = labels("autopilot", "needs-owner")
+    else:
+        left.git("commit", "-q", "--allow-empty", "-m", "Work of a person", cwd=left.folder)
+    before = files(left.folder), left.git("for-each-ref"), left.git("ls-remote", "origin")
+    assert left.execute("--hours", "0.001") == 0
+    assert (files(left.folder), left.git("for-each-ref"), left.git("ls-remote", "origin")) == before
+    assert not left.prompts and left.patches() == patches and not left.bodies
+    assert ("needs-owner" in ap.tags(left.issues[0])) == (why in ("paused issue", "unknown commit"))
+    assert all(r[0] in ("skip", "wait", "needs-owner", "label") for r in left.issue_rows())
+
+
+def test_folder_outside_the_worktree_folder_stays_while_its_issue_starts(left):
+    outside = left.repo.parent / "own/1-mine"
+    left.git("worktree", "add", "-q", "-b", "1-mine", str(outside), "main")
+    (outside / "src/mine.txt").write_text("mine\n")
+    before = files(outside)
+    left.works = [write(left, "src/done.txt")]
+    assert left.execute() == 0
+    assert files(outside) == before and len(left.prs) == 1 and not left.patches()
 
 
 # The commands of a launch whose pushes all end with a network failure.

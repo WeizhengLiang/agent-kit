@@ -563,10 +563,8 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
             seconds = monotonic() - started
     if done.returncode != 0:
         return f"#{n}: {engine} exited {done.returncode}, see {log}"
-    if spec.json:
-        usage = claude_result(raw, result, seconds)
-    else:
-        usage = f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}."
+    usage = claude_result(raw, result, seconds) if spec.json else (
+        f"Worker usage: {seconds / 60:.1f} min, model {model}{tier}.")
 
     current = run(["git", "branch", "--show-current"], cwd=wt, check=True).stdout.strip()
     head, initial = run(["git", "rev-parse", "HEAD", f"{start_point}^{{commit}}"],
@@ -581,9 +579,16 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         _check_changed_paths(staged, allowed)
 
     mode = spec.label + (", pstack poteto-mode" if pstack else "")
-    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}."], cwd=wt, check=True)
+    run(["git", "commit", "-q", "-m", f"{issue['title']} (#{n})\n\nWorker: {mode}.\n\n{usage}"], cwd=wt, check=True)
+    return publish(n, issue, wt, branch, mode, usage, run, deadline, base, initial)
+
+
+def publish(n: int, issue: dict[str, str], wt: Path, branch: str, mode: str, usage: str, run: Run, deadline: float,
+            base: str = "main", initial: str = "") -> str:
+    """Push the launcher's commit and open its PR. Without initial, a stopped launch made it and maybe the PR too."""
+    allowed, result = _allowed_paths(issue["body"]), wt.parent / f"logs/{n}.result.md"
     if allowed:
-        _check_changed_paths(_changed_paths(wt, run, initial, branch), allowed)
+        _check_changed_paths(_changed_paths(wt, run, initial or f"{branch}~", branch), allowed)
     retry(lambda: run(["git", "push", "-q", "-u", "origin", branch], cwd=wt, check=True), deadline)
     report = result.read_text(encoding="utf-8") if result.exists() else "(no report)"
     body = f"Closes #{n}.\n\nWorker: {mode}.\n\n{usage}\n\n## Worker report\n\n{report}"
@@ -601,7 +606,7 @@ def work(n: int, repo: Path, pstack: bool, dry: bool, run: Run = _run, base: str
         prs = json.loads(run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json",
                               "url,isCrossRepository"], cwd=wt, check=True).stdout)
         return next((pr["url"] for pr in prs if not pr["isCrossRepository"]), None)
-    return f"#{n}: {retry(create, deadline, find)}"
+    return f"#{n}: {not initial and find() or retry(create, deadline, find)}"
 
 
 def main(argv: list[str] | None = None, run: Run = _run) -> int:
