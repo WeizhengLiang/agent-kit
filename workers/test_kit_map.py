@@ -489,8 +489,9 @@ def test_now_names_the_issues_of_workers_started_by_hand(kit, tools, product):
               python(launcher, "--repo", "api", "4"),
               f"claude -p --verbose --add-dir {product}/api-wt/4-add-users --name {product}/api-wt/4-add-users",
               f"codex exec -C {site}-wt/12-new-menu -o {site}-wt/logs/12.result.md -",
-              # A fix round's worker, in the step's own folder
-              f"claude -p --name {site}-wt/logs/item-ab12/worktree")
+              # The workers of fix rounds, in the step's own folder
+              f"claude -p --name {site}-wt/logs/item-ab12/worktree",
+              f"codex exec -C {site}-wt/logs/item-cd34/worktree -o {site}-wt/logs/item-cd34/fix.md -")
     assert now(kit, cwd=product) == {"Build": "octo/site issue #12, octo/site issue #15, octo/api issue #4"}
     assert now(kit) == {}
 

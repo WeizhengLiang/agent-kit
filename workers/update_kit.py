@@ -20,6 +20,8 @@ import setup_codex_home
 
 git = partial(command, "git", cwd=KIT)
 SHARED = "update_kit", "setup_claude_home", "setup_codex_home"  # they work on what every project uses
+# The --hub of a script that has this option. The text of --required-check can hold a --hub too.
+HUB = re.compile(r"(?m)^(?:daily|new_hub|cleanup_worktrees) (?:(?!--hub|--req)\S+ )*--hub[ =](/.+?)(?= --|$)")
 
 
 def other_copy(kit, folder, script, args):
@@ -37,16 +39,14 @@ def working(kit):
     while own := next((row for row in scripts if row[0] == pid and row[3] in ("update_kit", "daily")), None):
         pid = scripts.pop(scripts.index(own))[1]  # this update waits neither for itself nor for the job that started it
     work = sorted({row[3:] for row in scripts if not other_copy(kit, *row[2:])} | {("worker", str(w)) for w in worktrees})
-    named = re.findall(r"(?m)(?<!\S)--hub[ =](/.+?)(?= --|$)", "\n".join(args for _, args in work))
-    hubs = dict.fromkeys([*registered_hubs(kit), *map(Path, named)])
+    hubs = dict.fromkeys([*registered_hubs(kit), *map(Path, HUB.findall("\n".join(map(" ".join, work))))])
     # Only the hub that owns the kit runs the daily job, so a relative --hub of that job names it too.
     daily = [args for script, args in work if script == "daily" and not re.match("--hub[ =]/", args)]
     found = {"every project": [row for row in work if row[0] in SHARED]}
     for hub in hubs:
         names = [str(hub)]
         with suppress(*ERRORS):  # the folder alone names a project whose hub.toml cannot be read
-            config = read_hub(hub / "hub.toml")
-            names += [*config["repos"], *daily * config["kit_owner"]]
+            names += [*(config := read_hub(hub / "hub.toml"))["repos"], *daily * config["kit_owner"]]
         names = re.compile(rf"(?i)(?<![\w./-])({'|'.join(map(re.escape, names))})(?![\w.-])")
         label = hub if [other.name for other in hubs].count(hub.name) > 1 else hub.name
         found[label] = [row for row in work if row[0] not in SHARED and names.search(row[1])]

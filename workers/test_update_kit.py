@@ -14,6 +14,7 @@ import pytest
 
 import kit_map
 import new_hub
+import run_workers
 import setup_claude_home
 import setup_codex_home
 from test_new_hub import (CODEX_RULES, OWNER_HOOKS, calls, kit, offline, open_items_entry, remove_codex_items,  # noqa: F401
@@ -613,6 +614,40 @@ def test_each_project_with_work_has_one_line(machine):
                       *(f"claude -p --name {other}/other-wt/{n}-menu" for n in (3, 4)),
                       f"claude -p --name {busy}/busy-wt/13-menu")
     assert machine.update() == waits("busy project: autopilot, 2 workers", "other project: 2 workers")
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_the_worker_of_a_fix_round_counts(machine, monkeypatch, engine):
+    """Issue #238, item 3. autopilot_fix.py starts it with the launcher's command, in the folder of the item."""
+    monkeypatch.setattr(setup_codex_home, "run_model", lambda: "gpt-test")
+    hub, autopilot = machine.project("production"), machine.kit / "workers/autopilot.py"
+    item = hub / "production-wt/logs/item-d32_azgd"
+    fix = " ".join(run_workers.ENGINES[engine].command(item / "worktree", item / "fix.md", "/synthetic/uv cache"))
+    machine.processes(python(autopilot, "--repo", hub / "production"), python(autopilot, "--work-item", item), fix)
+    status, lines = machine.update()
+    print(*lines, sep="\n")
+    assert (status, lines) == waits(f"{hub.name}: autopilot, 1 worker")
+    machine.processes(fix, f"claude -p --name {hub}/production-wt/12-add-users")  # it can outlive its autopilot
+    assert machine.update() == waits(f"{hub.name}: 2 workers")
+
+
+@pytest.mark.parametrize(("script", "options", "line"), [
+    ("review_grade", "--logs {hub}/site-wt/logs escape --pr 7 --text {text}", "site project: the review grades"),
+    ("review_grade", "--logs {hub}/site-wt/logs escape --pr 7 --text={text}", "site project: the review grades"),
+    ("review_grade", "--logs {hub}/site-wt/logs grade pr7.json#f1 wrong --why {text}", "site project: the review grades"),
+    ("review_grade", "--logs site-wt/logs escape --pr 7 --text {text}", f"{UNNAMED}: the review grades"),
+    ("merge_pr", "--repo team/site --pr 7 --check {check}", "site project: a merge"),
+    ("new_hub", "--hub /synthetic/new --repo team/new --required-check {check}", "new: the project setup"),
+    ("new_hub", "--repo team/new --adopt --hub=/synthetic/new --required-check={check}", "new: the project setup"),
+    ("new_hub", "--required-check {check} --repo team/new --hub /synthetic/new", f"{UNNAMED}: the project setup"),
+    ("new_hub", "--hub ../new --repo team/new --required-check {check}", f"{UNNAMED}: the project setup")])
+def test_the_text_of_an_option_names_no_project(machine, script, options, line):
+    """Issue #238, item 4. A text can hold a --hub, a credential and the name of a project where nothing runs."""
+    hub, other = machine.project("site"), machine.project("other")
+    check = "Repro --hub /synthetic/demo token=synthetic"
+    options = options.format(hub=hub, check=check, text=f"{check} in {other} and team/other")
+    machine.processes(python(machine.kit / f"workers/{script}.py", options))
+    assert machine.update() == waits(line)
 
 
 def test_two_projects_with_one_folder_name_show_their_paths(machine):

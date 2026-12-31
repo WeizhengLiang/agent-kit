@@ -87,13 +87,14 @@ HOMES = {
     "claude-code": ("worker_claude_home", "settings.json", json.loads, ("model",)),
 }
 MERGED_PRS = 20  # the last merged PRs of each repo that show who did the work
-# The words of update_kit.py for each kit script that it waits for. SCRIPT finds one: its folder, name and arguments.
+# The words of update_kit.py for each kit script that it waits for. SCRIPT finds one, without a text that a user wrote.
 WORK = {"autopilot": "autopilot", "run_workers": "the worker launcher", "merge_pr": "a merge", "daily": "the daily job",
         "new_hub": "the project setup", "cleanup_worktrees": "the worktree cleanup", "update_kit": "another update",
         "review_eval": "a test of the reviewer", "review_grade": "the review grades",
         **dict.fromkeys(("setup_claude_home", "setup_codex_home"), "the setup of a worker home")}
 SCRIPT = re.compile(r"(?:.*[/ ])?[Pp]ython[\d.]*(?: -\S+)* ((?:.*/)?)(?!daily\.py(?! --hub))"
-                    rf"({'|'.join(WORK)})\.py(?: |$)(.*)")
+                    rf"({'|'.join(WORK)})\.py(?: |$)(.*?)(?: --(?:text|why)[ =].*|$)")
+FIX_WORKER = re.compile(r"(?:^|[/ ])(?:codex exec .*?-C|claude -p .*?--name) (/.+?/logs/item-\w+/worktree)(?:\s|$)")
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}  # their command lines can quote a kit command that does not run
 # The loop's step of a PR's running autopilot item, by the last of these actions in the audit log. A merge waits for the
 # PR's checks under "wait". The items that hand a PR to its owner come after its fix rounds.
@@ -198,10 +199,9 @@ def kit_processes():
         fields = line.split(None, 2)
         if len(fields) < 3 or Path(fields[2].split()[0]).name.lstrip("-") in SHELLS:
             continue
-        pid, parent, command = fields
-        if script := SCRIPT.match(command):
-            scripts.append((pid, parent, *script.groups()))
-        elif found := next(filter(None, (pattern.search(command) for pattern in WORKER_COMMANDS)), None):
+        if script := SCRIPT.match(command := fields.pop()):
+            scripts.append((*fields, *script.groups()))
+        elif found := next(filter(None, (pattern.search(command) for pattern in (*WORKER_COMMANDS, FIX_WORKER))), None):
             worktrees.append(Path(found[1]))
     return scripts, worktrees
 
@@ -256,7 +256,7 @@ def running(repos, launches=True):
                 add("Build", repo, *(f"issue #{n}" for n in numbers))
             elif script == "merge_pr" and re.search(rf"(?<!\S)--repo[ =]{re.escape(repo)}(?!\S)", args, re.I):
                 add("Merge", repo, *(f"PR #{n}" for n in re.findall(r"(?<!\S)--pr[ =](\d+)(?!\S)", args)))
-        # A launch with a relative --repo does not name its checkout, but its workers' worktrees do.
+        # A launch with a relative --repo does not name its checkout, but its workers' worktrees do. A fix is no launch.
         for worktree in worktrees:
             if worktree.parent == root and (number := re.match(r"(\d+)-", worktree.name)):
                 add("Build", repo, f"issue #{number[1]}")
