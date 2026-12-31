@@ -1,11 +1,12 @@
-"""Launch an issue worker, and run fix rounds on its PR within the two-round budget."""
+"""Launch an issue worker, go on after one that stopped, and run fix rounds on its PR within the two-round budget."""
 import subprocess
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from autopilot_github import DEADLINE, Stale, blockers, gh, remaining, run, tags
-from new_hub import FIX_LABELS
+from new_hub import FIX_LABELS, LIST_LIMIT, detail
 import run_workers as launcher
 
 
@@ -23,29 +24,58 @@ class FixSteps:
             if gh(self.repo, "issue", "view", dep, "--repo", self.remote, "--json", "state")["state"] != "CLOSED":
                 raise Stale(f"blocked by {dep}")
 
-    def launch(self):
-        def guarded(cmd, **kw):
-            # The launcher adds the worktree after it gets a run slot. During that wait the owner can pause
-            # or edit the issue, and a blocker can reopen.
-            if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] in (
-                    ["gh", "pr", "create"], ["git", "worktree", "add"]):
-                self.live()
-            if cmd[:3] == ["git", "worktree", "add"]:
-                self.require_unblocked()
-            if cmd[0] == "gh":
-                cmd = [*cmd, "--repo", self.remote]
-            return run(cmd, **kw)
+    def guarded(self, cmd, **kw):
+        """Run the launcher's cmd. While it waits, the owner can pause or edit the issue, and a blocker can reopen."""
+        if cmd[:2] in (["git", "commit"], ["git", "push"]) or cmd[:3] in (
+                ["gh", "pr", "create"], ["git", "worktree", "add"]):
+            self.live()
+        if cmd[:3] == ["git", "worktree", "add"]:
+            self.require_unblocked()
+        return run([*cmd, "--repo", self.remote] if cmd[0] == "gh" else cmd, **kw)
 
+    def go_on(self, folder, branch):
+        """Go on after a launch that stopped and left folder: open the PR of its commit, or move folder and branch away.
+        Return whether the issue can start again. Else its work goes on, or Stale says why not. A dry run has no log."""
+        n, wt = self.issue["number"], Path(folder)
+        with launcher.claim(n, Path(self.repo)) if self.log else nullcontext():
+            for pr in gh(self.repo, "pr", "list", "--repo", self.remote, "--head", branch, "--state", "all",
+                         "--limit", LIST_LIMIT, "--json", "state,url,isCrossRepository"):
+                if not pr["isCrossRepository"]:
+                    raise Stale(f"{folder} belongs to {pr['url']}, which is {pr['state'].lower()}")
+            stopped = wt.parent / f"stopped/{n}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+            try:
+                commits = run(["git", "log", "-z", "--format=%B", f"origin/main..{branch}"], cwd=self.repo).stdout
+                if [f" (#{n})\n\nWorker: " in text for text in commits.split("\0") if text] == [True]:
+                    self.record("opened", launcher.publish(n, self.issue, wt, f"{branch}~", self.guarded, self.deadline)
+                                if self.log else f"would open the PR of the commit that a stopped launch left in {wt}")
+                    return False
+                if (earlier := [*stopped.parent.glob(f"{n}-*")]) or commits:
+                    raise ValueError(f"a worker stopped again, after {earlier[0]}" if earlier else "unknown commits")
+                self.record("move", f"{folder}, where a worker stopped, to {stopped}")
+                if self.log:  # the branch first, so that the next poll finds the folder after a stop between the two
+                    stopped.parent.mkdir(exist_ok=True)
+                    run(["git", "branch", "-m", branch, f"stopped/{stopped.name}"], cwd=self.repo)
+                    run(["git", "worktree", "move", folder, str(stopped)], cwd=self.repo)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                if launcher.NETWORK_ERROR.search(str(getattr(exc, "stderr", ""))):  # the next poll tries again
+                    return self.record("failure", f"{folder} stays for now: {detail(exc)}")
+                if self.log:
+                    self.label("issue", "needs-owner", homes_ready=True)
+                raise Stale(f"{folder} stays and needs the owner: {detail(exc)}") from exc
+        return True
+
+    def launch(self):
         DEADLINE.set(self.deadline)
+        n, repo = self.issue["number"], Path(self.repo)
         try:
-            report = launcher.work(self.issue["number"], Path(self.repo), self.pstack, False, guarded, issue=self.issue,
-                                   start_point=self.start, engine=self.engine, deadline=self.deadline)
+            with launcher.claim(n, repo):
+                report = launcher.work(n, repo, self.pstack, False, self.guarded, issue=self.issue,
+                                       start_point=self.start, engine=self.engine, deadline=self.deadline)
         except launcher.IssueChanged as exc:
             raise Stale(str(exc)) from exc
-        evidence = Path(self.repo).parent / (Path(self.repo).name + "-wt") / "logs"
         if f": {self.engine} " in report:  # the engine failed or made no changes
             raise RuntimeError(report)
-        self.record("opened", report, evidence / f"{self.issue['number']}.log")
+        self.record("opened", report, f"{repo}-wt/logs/{n}.log")
 
     @contextmanager
     def fix_round(self):

@@ -18,8 +18,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from autopilot_ci import ci_state
-from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, approved, audit, blockers, gh, refs,
-                              remaining, require_homes, run, tags)
+from autopilot_github import (DEADLINE, ERRORS, ISSUE_FIELDS, PR_FIELDS, Stale, approved, audit, blockers, gh,
+                              refs, remaining, require_homes, run, tags)
 from autopilot_job import Job, worker
 from autopilot_merge import MERGE_WAIT_S
 from autopilot_review import sort_comments
@@ -137,10 +137,11 @@ class Queue:
         issues = {i["number"]: i for i in listed("issue", ISSUE_FIELDS)}
         prs = listed("pr", PR_FIELDS)
         linked = {n for p in prs if not p["isCrossRepository"] for n in refs(p, url)}
+        heads = {p["headRefName"] for p in prs if not p["isCrossRepository"]}
         forks = {n: p["number"] for p in prs if p["isCrossRepository"] for n in refs(p, url)}  # they reserve no paths
         worktrees = run(["git", "worktree", "list", "--porcelain"], cwd=self.repo).stdout
-        folders = {int(n): path for path, n in  # git lists a worktree's HEAD, then its branch
-                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD \S+\n)?branch refs/heads/(\d+)-", worktrees)
+        folders = {int(n): (path, branch) for path, branch, n in  # git lists a worktree's HEAD, then its branch
+                   re.findall(r"(?m)^worktree (.+)\n(?:HEAD .+\n)?branch refs/heads/((?:stopped/)?(\d+)-.*)", worktrees)
                    if Path(path).parent == worktree_root(Path(self.repo))}  # any other worktree is not a launch's
         busy = self.running.keys() | issue_check.running_issues(remote)  # the issues that take a worker slot
         # What a launch must not overlap: the paths of issues with a running step, an open PR or a launch worktree, also
@@ -163,7 +164,7 @@ class Queue:
                 if job.action != "needs-owner":  # a handoff to the owner changes no paths
                     # Each step needs usable Allowed paths. Only a launch checks for overlaps, also when no slot is
                     # free, so its row names the other issue.
-                    launcher._check_paths(n, body, list(taken) if launch else [])
+                    launcher._check_paths(n, body, [path for path in taken if launch and path[0] != n])
             except ValueError as exc:
                 job.record("skip", str(exc))
                 return
@@ -278,21 +279,22 @@ class Queue:
                 skips.append(f"open closing PR #{forks[n]} from a fork")
             elif n in linked:
                 skips = skips or ["open closing PR"]
-            elif n in folders and (skips or n not in busy):
-                skips.append(f"no open PR, but a launch worktree is left in {folders[n]}: " + (
-                    "worker already running" if n in busy else "workers/cleanup_worktrees.py removes it if its PR "
-                    "closed, else remove it and its branch by hand"))
+            elif n in folders and skips:
+                skips.append(f"a launch worktree is left in {folders[n][0]}" + ": worker already running" * (n in busy))
             if skips:
                 job.record("skip", "; ".join(skips))
                 continue
-            if n in busy:
+            if n in busy or n in folders and folders[n][1] in heads:
                 active = True
-                job.record("wait", "worker already running")
+                job.record("wait", "worker already running" if n in busy else "GitHub must link its open PR first")
                 continue
             try:
+                if n in folders and not job.go_on(*folders[n]):
+                    active = True
+                    continue
                 issue_check.check_used_by(remote, issue["body"])
                 dependencies = blockers(issue["body"])
-            except ValueError as exc:
+            except (ValueError, Stale) as exc:
                 job.record("skip", str(exc))
                 continue
             for dep in dependencies:
